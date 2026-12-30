@@ -1,0 +1,6 @@
+/target/
+.DS_Store
+/outputs/orbita/
+/outputs/pi-loop/
+/tests/offline/node_modules/
+!/AGENTS.md

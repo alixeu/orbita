@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 758" role="img" aria-labelledby="life-title life-desc">
+  <title id="life-title">普通会话与项目队列的执行边界</title>
+  <desc id="life-desc">普通会话可起草定义。用户保存、选择并派单后，项目队列冻结定义，核对候选并独立复核。缺失或损坏的快照阻止执行。交付后如有有效的交接回执，用户可选择新的工作流。</desc>
+  <defs>
+    <marker id="life-tip" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="8" refY="5" orient="auto-start-reverse"><path fill="#52667f" d="M0 0 10 5 0 10Z"/></marker>
+    <marker id="life-retry" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="8" refY="5" orient="auto-start-reverse"><path fill="#af5517" d="M0 0 10 5 0 10Z"/></marker>
+  </defs>
+  <rect width="720" height="758" rx="14" fill="#f6f8fb"/>
+  <g font-family="system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14" fill="#445871">
+    <text x="22" y="31" font-size="16" font-weight="600" fill="#12644e">普通会话 · 默认</text>
+    <text x="696" y="31" text-anchor="end">工作流库初始为空，也可直接对话</text>
+    <g fill="#fff" stroke="#b9c8d9">
+      <rect x="20" y="48" width="190" height="60" rx="9"/>
+      <rect x="251" y="48" width="218" height="60" rx="9" stroke="#80abe1" fill="#eaf3ff"/>
+      <rect x="510" y="48" width="190" height="60" rx="9" stroke="#78b39e" fill="#e5f6ef"/>
+    </g>
+    <g fill="none" stroke="#52667f" stroke-width="1.7" marker-end="url(#life-tip)">
+      <path d="M210 78H248"/><path d="M469 78H507"/>
+    </g>
+    <g text-anchor="middle">
+      <g font-size="16" font-weight="600" fill="#20344b">
+        <text x="115" y="73">chat::turn</text><text x="360" y="73" fill="#164f9a">在原目录工作</text><text x="605" y="73" fill="#12644e">回复用户</text>
+      </g>
+      <text x="115" y="94">新建会话或继续追问</text><text x="360" y="94">可协助起草与校验定义</text><text x="605" y="94">保留上下文，随时继续</text>
+    </g>
+    <text x="22" y="137">起草和校验不会派单。用户确认保存、选择副本并提交简报后，项目队列才接收这次请求。</text>
+    <path d="M22 158H698" stroke="#d1dbe4"/>
+    <text x="22" y="191" font-size="16" font-weight="600" fill="#164f9a">项目队列 · 显式派单</text>
+    <text x="696" y="191" text-anchor="end">派单冻结定义，恢复时核对原快照</text>
+  </g>
+  <g transform="translate(0 208)">
+  <g fill="none" stroke="#52667f" stroke-width="1.7" marker-end="url(#life-tip)">
+    <path d="M360 82V117"/><path d="M360 179V215"/><path d="M360 277V311"/>
+    <path d="M469 148H507"/><path d="M605 117V52H472"/>
+  </g>
+  <g fill="none" stroke="#af5517" stroke-width="1.7" marker-end="url(#life-retry)">
+    <path d="M251 246H212"/><path d="M115 215V52H248"/>
+  </g>
+  <g font-family="system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14" text-anchor="middle" fill="#445871">
+    <g stroke="#b9c8d9" fill="#fff">
+      <rect x="251" y="22" width="218" height="60" rx="9"/>
+      <rect x="251" y="117" width="218" height="62" rx="9" stroke="#80abe1" fill="#eaf3ff"/>
+      <rect x="510" y="117" width="190" height="62" rx="9" stroke="#bea5df" fill="#f4eeff"/>
+      <rect x="251" y="215" width="218" height="62" rx="9"/>
+      <rect x="20" y="215" width="189" height="62" rx="9" stroke="#e5b384" fill="#fff4e7"/>
+      <rect x="251" y="311" width="218" height="62" rx="9" stroke="#78b39e" fill="#e5f6ef"/>
+    </g>
+    <g font-size="16" font-weight="600" fill="#20344b">
+      <text x="360" y="47">核对任务快照</text><text x="360" y="142" fill="#164f9a">在任务工作树执行</text>
+      <text x="605" y="142" fill="#60418a">等待答复或子任务</text><text x="360" y="240">冻结并核对候选</text>
+      <text x="114" y="240" fill="#944813">退回原会话</text><text x="360" y="336" fill="#12644e">按约定交付</text>
+    </g>
+    <text x="360" y="68">确认来源和工作树</text><text x="360" y="164">模型工作与工具调用</text>
+    <text x="605" y="164">登记依赖，释放名额</text><text x="360" y="262">按声明检查并独立复核</text>
+    <text x="114" y="262">带上问题和原稿引用</text><text x="360" y="358">回传结果与证据</text>
+    <text x="568" y="40">有效答复到达</text><text x="180" y="40" fill="#944813">修订后再验</text>
+    <text x="374" y="201" text-anchor="start">已收齐材料</text><text x="374" y="300" text-anchor="start">满足交付条件</text>
+    <path d="M24 387H696" stroke="#d8e1eb"/><text x="360" y="410" fill="#993c19">快照缺失或校验失败时停止执行，保留记录供核查。当前文件不能替换原快照。</text>
+  </g>
+  </g>
+  <g font-family="system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14" fill="#445871">
+    <path d="M22 634H698" stroke="#d1dbe4"/>
+    <text x="22" y="661" font-size="16" font-weight="600" fill="#60418a">成功交付后 · 可选操作</text>
+    <text x="696" y="661" text-anchor="end">没有 offer_handoff 回执时，交付到此结束</text>
+    <g stroke="#bea5df" fill="#f4eeff">
+      <rect x="20" y="678" width="190" height="60" rx="9"/>
+      <rect x="251" y="678" width="218" height="60" rx="9"/>
+      <rect x="510" y="678" width="190" height="60" rx="9"/>
+    </g>
+    <g fill="none" stroke="#52667f" stroke-width="1.7" marker-end="url(#life-tip)">
+      <path d="M210 708H248"/><path d="M469 708H507"/>
+    </g>
+    <g text-anchor="middle">
+      <g font-size="16" font-weight="600" fill="#60418a">
+        <text x="115" y="703">after_workflow</text><text x="360" y="703">用户选择目标副本</text><text x="605" y="703">独立根任务</text>
+      </g>
+      <text x="115" y="724">登记 offer_handoff 回执</text><text x="360" y="724">填写简报并确认</text><text x="605" y="724">复核来源并冻结目标定义</text>
+    </g>
+  </g>
+</svg>

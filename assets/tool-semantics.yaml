@@ -1,0 +1,141 @@
+# Inputs enrich the registered schema. Receipts are selected host fields, never arbitrary paths.
+- id: read
+  source: pi
+  label: 读取文件
+  description: 从指定行开始读取文件，返回内容可能截断或包含图像。
+  effect: filesystem_read
+  triggers: [before, after]
+  inputs: [[path, 文件路径, path], [offset, 起始行, number], [limit, 最多行数, number]]
+- id: write
+  source: pi
+  label: 写入文件
+  description: 创建文件或覆盖现有内容，执行结果表示写入是否成功。
+  effect: filesystem_write
+  triggers: [before, after]
+  inputs: [[path, 写入路径, path], [content, 完整文件内容, text]]
+- id: edit
+  source: pi
+  label: 修改文件
+  description: 在原文件中精确匹配并替换互不重叠的片段。
+  effect: filesystem_write
+  triggers: [before, after]
+  inputs: [[path, 修改路径, path], [edits, 原文与替换内容, list]]
+- id: bash
+  source: pi
+  label: 执行命令
+  description: 按当前系统用户权限运行命令，可观察执行结果，禁止自动调用。
+  effect: local_process
+  triggers: [before, after]
+  inputs: [[command, 命令正文, text], [timeout, 超时秒数, number]]
+- id: grep
+  source: pi
+  label: 搜索文件内容
+  description: 按正则或原文查找匹配行，可限制文件范围及上下文行数。
+  effect: filesystem_read
+  triggers: [before, after]
+  inputs: [[pattern, 搜索内容, text], [path, 搜索位置, path], [glob, 文件筛选, text], [ignoreCase, 忽略大小写, toggle], [literal, 原文匹配, toggle], [context, 前后行数, number], [limit, 最多匹配数, number]]
+- id: find
+  source: pi
+  label: 查找文件
+  description: 按相对路径模式查找文件并限制结果数量。
+  effect: filesystem_read
+  triggers: [before, after]
+  inputs: [[pattern, 文件名模式, text], [path, 搜索目录, path], [limit, 最多结果数, number]]
+- id: ls
+  source: pi
+  label: 列出目录
+  description: 查看目录条目，省略路径时使用当前工作目录。
+  effect: filesystem_read
+  triggers: [before, after]
+  inputs: [[path, 目录, path], [limit, 最多条目数, number]]
+- id: delegate_task
+  source: orbita
+  label: 委派任务
+  description: 预留独立工作，结算和调度通过后才能启动。等待模式会让出执行名额，恢复后可查结果。
+  effect: reserve_task
+  triggers: [before, after]
+  inputs:
+    - [role, 受托角色, role]
+    - [title, 任务标题, text]
+    - [task, 任务说明, text]
+    - [mode, 等待方式, choice]
+    - [references, 按需读取的材料, list]
+  receipts:
+    - [mode, 实际等待方式, mode]
+    - [status, 委派状态, reservation]
+    - [task_id, 预留任务, task]
+    - [thread_id, 初始会话句柄, session]
+    - [recorded, 已正式登记, flag]
+    - [should_yield, 需要让出执行名额, flag]
+- id: task_status
+  source: orbita
+  label: 查询任务
+  description: 核对任务进度、子任务及可领取的结果。
+  effect: workflow_read
+  triggers: [before, after]
+  inputs: [[task_id, 查询任务, task]]
+  receipts: [[task_id, 任务编号, task], [work_state, 工作状态, state], [children, 子任务, private], [result, 工作成果, private]]
+- id: task_cancel
+  source: orbita
+  label: 取消任务
+  description: 仅沿有权取消的委派子树传播，核对实际取消范围。
+  effect: cancel_subtree
+  triggers: [before, after]
+  inputs: [[task_id, 目标任务, task], [reason, 取消原因, text]]
+  receipts: [[task_id, 目标任务, task], [status, 工作状态, state], [cancelled, 已取消的任务, private]]
+- id: thread_list
+  source: orbita
+  label: 查找会话
+  description: 在当前工作流内分页查找可见会话，启动后刷新以取得真实会话编号。
+  effect: workflow_read
+  triggers: [before, after]
+  inputs: [[task_id, 所属任务, task], [role, 执行角色, role], [query, 关键词, text], [offset, 跳过条数, number], [limit, 每页条数, number]]
+  receipts: [[threads, 会话列表, private], [total, 总条数, count], [next_offset, 下一页起点, count]]
+- id: thread_read
+  source: orbita
+  label: 阅读会话
+  description: 按消息、清单或成果读取授权内容，翻页沿用原版本。
+  effect: workflow_read
+  triggers: [before, after]
+  inputs: [[thread_id, 来源会话, session], [view, 阅读范围, choice], [message_id, 指定消息, identifier], [version, 分页版本, identifier], [offset, 跳过条数, number], [limit, 每页条数, number]]
+  receipts: [[messages, 消息记录, private], [todos, 待办事项, private], [result, 成果, private], [version, 版本, identifier], [next_offset, 下一页起点, count]]
+- id: thread_send
+  source: orbita
+  label: 发送会话消息
+  description: 发送进展、问题或回复。入队和请求引导均不证明对方已读，也不完成任务。
+  effect: mailbox_write
+  triggers: [before, after]
+  action: thread_send
+  inputs: [[to, 接收会话, session], [message, 消息内容, message], [reply_to, 回复的消息, identifier], [result_ref, 经核验的成果引用, identifier], [references, 相关材料, list]]
+  receipts: [[message_id, 消息编号, message_id], [to, 实际目标, session], [delivery, 受理方式, delivery], [route, 路由回执, private]]
+- id: request_decision
+  source: orbita
+  label: 请求用户决定
+  description: 登记一组待答问题，收齐用户答复后才可继续。
+  effect: decision_request
+  triggers: [before, after]
+  inputs: [[questions, 问题与选项, list]]
+  receipts: [[request_id, 请求编号, identifier], [waiting, 等待答复, flag], [answers, 答复, private]]
+- id: orchestrator_capabilities
+  source: orbita
+  label: 查询协作能力
+  description: 查看当前角色、可选角色、模型与本次会话注册的工具。
+  effect: workflow_read
+  triggers: [before, after]
+  receipts: [[role, 调用角色, role], [roles, 可选角色, private], [models, 模型列表, private], [tools, 当前工具, private], [delegation, 委派能力, private]]
+- id: notify_local
+  source: orbita
+  label: 发送本地通知
+  description: 命中规则时自动记录本地事件。脚本由宿主固定，事件类型由触发现场提供。
+  effect: local_notification
+  action: notify_local
+  inputs: [[recipient, 本地目标, choice]]
+  receipts: [[state, 通知状态, notification], [id, 审计编号, identifier], [event, 触发事件, event], [target, 通知目标, local], [sha256, 已核验脚本摘要, private]]
+- id: update_plan
+  source: orbita
+  label: 更新待办清单
+  description: 完整替换本会话清单，同一时间最多一项进行中。
+  effect: replace_plan
+  triggers: [before, after]
+  inputs: [[plan, 步骤与进度, list]]
+  receipts: [[todos, 已保存的清单, private]]

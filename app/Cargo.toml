@@ -1,0 +1,29 @@
+[package]
+name = "orbita-app"
+edition.workspace = true
+license-file.workspace = true
+publish = false
+
+[dependencies]
+orbita = { path = ".." }
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+pulldown-cmark.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+
+# Compile the embedded shaders on the device so builds need no Xcode Metal toolchain.
+gpui = { package = "gpui-kit", version = "=0.13.0", default-features = false, features = ["component", "assets", "gpui-fast"] }
+gpui-component = { version = "=0.13.0", default-features = false, features = ["gpui-fast"] }
+prism-ui = { version = "=0.5.0", default-features = false, features = ["gpui-fast"] }
+image = { version = "0.25", default-features = false, features = ["webp", "png"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "NSAccessibilityProtocols", "NSApplication", "NSResponder",
+    "NSRunningApplication", "NSView", "NSWindow", "objc2-quartz-core",
+] }
+raw-window-handle = "0.6"

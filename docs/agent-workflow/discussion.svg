@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 412" role="img" aria-labelledby="sync-title sync-desc">
+  <title id="sync-title">方案仍为 v2 时，如何持续更新同一篇 Discussion</title>
+  <desc id="sync-desc">保存计划时实际命中 github_sync，激活根编辑器。后续登记问题时，编辑器在用户回答前更新同一篇主帖。回答到达后，编辑员在原串回复并移除等待标记。远端确认后才推进同步进度。</desc>
+  <defs>
+    <marker id="sync-tip" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="8" refY="5" orient="auto-start-reverse"><path fill="#52667f" d="M0 0 10 5 0 10Z"/></marker>
+  </defs>
+  <rect width="720" height="412" rx="14" fill="#f6f8fb"/>
+  <g font-family="system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="14" fill="#465a73">
+    <rect x="12" y="154" width="696" height="92" rx="10" fill="#f0e9fc"/>
+    <g fill="none" stroke="#b6c5d6" stroke-width="1.6" stroke-dasharray="4 5"><path d="M116 61V355M352 61V355M594 61V355"/></g>
+    <g fill="#fff" stroke="#bdcbd9">
+      <rect x="18" y="17" width="196" height="44" rx="9"/>
+      <rect x="252" y="17" width="200" height="44" rx="9"/>
+      <rect x="489" y="17" width="210" height="44" rx="9"/>
+    </g>
+    <g fill="#203a58" font-weight="600" font-size="16"><text x="116" y="45">运行事件 · 方案 v2</text><text x="352" y="45">同一编辑会话</text><text x="594" y="45">同一篇 Discussion</text></g>
+    <g fill="none" stroke="#52667f" stroke-width="1.6" marker-end="url(#sync-tip)">
+      <path d="M209 105H254"/><path d="M449 105H485"/>
+      <path d="M209 198H254"/><path d="M449 198H485"/>
+      <path d="M209 291H254"/><path d="M449 291H485"/>
+      <path d="M594 321V350H352V325" stroke-dasharray="5 4"/>
+    </g>
+    <g fill="#f6f8fb"><rect x="22" y="79" width="187" height="52"/><rect x="255" y="79" width="194" height="52"/><rect x="487" y="79" width="216" height="53"/>
+      <rect x="22" y="265" width="187" height="52"/><rect x="255" y="265" width="194" height="52"/><rect x="487" y="265" width="216" height="53"/></g>
+    <g fill="#f0e9fc"><rect x="22" y="172" width="187" height="52"/><rect x="255" y="172" width="194" height="52"/><rect x="487" y="172" width="216" height="53"/></g>
+    <g font-weight="600" font-size="15" fill="#1b4e91">
+      <text x="116" y="100">41 保存计划</text><text x="352" y="100">激活根编辑器</text><text x="594" y="100">更新进度，新增评论</text>
+      <g fill="#654392"><text x="116" y="193">43 登记用户问题</text><text x="352" y="193">复用会话，读取问题</text><text x="594" y="193">主帖标记「等待决定」</text></g>
+      <g fill="#12644e"><text x="116" y="286">44 用户选择先体验</text><text x="352" y="286">续用会话，核对决定</text><text x="594" y="286">原串答复，移除等待</text></g>
+    </g>
+    <text x="116" y="123">命中 github_sync</text><text x="352" y="123">合并 42 的新质疑</text><text x="594" y="123">本地数据如何找回？</text>
+    <text x="116" y="216">等待时释放名额</text><text x="352" y="216">无需等待用户答复</text><text x="594" y="216">首次保存时要注册吗？</text>
+    <text x="116" y="309">原会话恢复工作</text><text x="352" y="309">正文版本仍为 v2</text><text x="594" y="309">补充选择理由与适用范围</text>
+    <rect x="369" y="337" width="208" height="24" rx="6" fill="#f6f8fb"/><text x="473" y="354">逐项回读并核验远端回执</text>
+    <path d="M24 371H696" stroke="#d8e1eb"/><text x="360" y="396">回执齐全后确认到事件 44。断线时先查原帖和原串，再补齐缺失的写入。</text>
+  </g>
+</svg>

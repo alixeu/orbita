@@ -1,0 +1,11 @@
+{
+  "docs": [{"path": "fix.md"}, {"path": "ok.md"}],
+  "inspection": {"broken_inbound_count": 1},
+  "review": {"checks": [{"path": "ok.md"}]},
+  "local": {"paths": ["fix.md"], "passed": [{"path": "ok.md", "depends_on": ["removed.md"]}]},
+  "after": [{"path": "fix.md", "text": "开始\n处理中\n结束\n"}],
+  "reads": [
+    {"type": "tool_execution_end", "toolName": "read", "isError": false,
+     "result": {"details": {"candidate_read": {"path": "fix.md", "first_line": 2, "last_line": 2}}}}
+  ]
+}

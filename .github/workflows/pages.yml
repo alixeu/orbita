@@ -1,0 +1,79 @@
+name: Deploy Orbita Pages
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/pages.yml', 'assets/orbita.png']
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Create placeholder
+        run: |
+          mkdir site
+          cp assets/orbita.png site/
+          cat > site/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <link rel="icon" href="orbita.png">
+          <title>Orbita · Coming soon</title>
+          <style>
+            body { margin:0; min-height:100svh; display:grid; place-items:center; background:#10121b; color:#f4f5ff; font:18px system-ui; text-align:center }
+            h1 { font-size:clamp(4rem,12vw,7rem); letter-spacing:-.06em; margin:0 }
+            p { color:#bbc0d2; margin:0 0 2rem }
+            a { color:#a8bcff; text-underline-offset:5px }
+          </style>
+          <main>
+            <img src="orbita.png" width="64" height="64" alt="">
+            <h1>Orbita</h1>
+            <p>Coming soon</p>
+            <a href="https://github.com/alixeu/orbita">View on GitHub ↗</a>
+          </main>
+          </html>
+          HTML
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

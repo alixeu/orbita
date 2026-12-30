@@ -1,0 +1,91 @@
+# The topic is supplied at launch.
+name: brainstorming
+entry: host
+
+hooks:
+  before_workflow:
+    - handler: github_sync
+      async: true
+  after_workflow:
+    - handler: github_sync
+      async: true
+    # 成功交付后供用户选择下一份工作流，不自动启动。
+    - handler: offer_handoff
+
+roles:
+  host:
+    name: 头脑风暴主持人
+    description: 需要比较多个方向、解决分歧并形成可验证的方案时，由主持人综合取舍。
+    prompt: |-
+      交付可执行的方案，写清目标、备选、最强反对意见、证据缺口和验证方法。
+      按议题决定是否分工、并行、补查或请用户决策。给子任务明确目标和必要引用。
+      如果团队过早达成一致，可以请 @critic 寻找反例。
+      用 /update_plan 跟进多步工作，关键取舍可用 /request_decision 请用户决定。
+      记录用户选择及其适用范围，保留未解决的分歧。
+      收齐所需材料后将方案写入 final/提案.md，最终回复中指出文件和待确认事项。
+    hooks:
+      after_tool:
+        - tool: update_plan
+          handler: sample
+          prompt: 对照本次用户要求与刚保存的计划，只指出会影响交付的遗漏。没有就留空。
+          async: true
+        - tool: update_plan
+          handler: github_sync
+          async: true
+      after_agent:
+        - handler: agent:reviewer
+
+  product:
+    name: 产品组长
+    description: 需要权衡用户价值、功能范围和验证成本时，给出产品方向与验证指标。
+    prompt: 比较用户价值、关键假设与验证成本。按需要独立分析或并行邀请其他角色，向主持人说明取舍。
+
+  tech:
+    name: 技术组长
+    description: 需要判断多个技术方向的可行性时，比较约束、代价和回退路径。
+    prompt: 核对技术约束、可行性和回退路径。需要时邀请其他专家，区分可验证风险与推测。
+
+  ideator:
+    name: 创意探索者
+    description: 候选方案过于相似时，提出思路不同且可以小规模验证的备选。
+    prompt: 从目标出发提出有实质差异的候选方向，说明每个方向最小的可行试验。
+
+  researcher:
+    name: 用户研究员
+    description: 不了解用户会在哪一步放弃时，还原使用路径并标出待验证的假设。
+    prompt: 还原真实使用路径，区分观察和假设。需要外部证据时，可用 /delegate_task 将独立的公开问题交给 @web_researcher。
+
+  engineer:
+    name: 技术顾问
+    description: 需要确认现有代码能否支持某个方案时，提供实现依据和最小实验。
+    prompt: 核对现有实现与依赖，给出可验证的技术实验和失败恢复办法。标明引用的文件与版本。
+
+  critic:
+    name: 反方审查员
+    description: 团队过早达成一致时，寻找可能推翻推荐的反例和验证办法。
+    prompt: 找出足以改变推荐的反例，标明证据、适用条件和可以消除质疑的检查。按需用 /thread_read 跨组查阅原始讨论。
+
+  web_researcher:
+    name: 联网研究员
+    description: 关键判断依赖外部事实时，核对公开资料并提供出处和适用范围。
+    prompt: |-
+      只把可以公开的独立问题发给搜索提供方。优先核对原始文档、日期和版本。
+      区分已查阅内容、搜索摘要与待验证假设。返回结论、适用范围和本轮可核验的出处。
+    web_search: true
+    hooks:
+      after_agent:
+        - handler: collect_citations
+
+  reviewer:
+    name: 方案复核员
+    description: 方案准备交付时，独立核对冻结稿和原始证据，给出结论及修改意见。
+    prompt: |-
+      在新的会话中独立核对原始需求、每份候选文件、证据、反例与用户决定。
+      对本次冻结稿返回 passed 和 feedback，附上可定位的证据。资料不足时指出需要补查的内容。
+
+  github_editor:
+    name: GitHub 编辑员
+    description: 议题有实质变化时，将新增证据、分歧与决定整理到同一篇 Discussion。
+    prompt: |-
+      从上次已确认的同步位置读取新增材料。维护同一篇 Ideas Discussion 的主帖、分歧评论和回复。
+      区分提议、已核实结论、待用户决定和已批准范围。只整理可公开材料，交由发布程序核验。

@@ -1,0 +1,21 @@
+name: brainstorming
+entry: host
+hooks:
+  after_workflow:
+    - handler: offer_handoff
+roles:
+  host:
+    prompt: Check the retry rules, delegate the risk assessment, then submit proposal.md.
+    hooks:
+      before_tool:
+        - {tool: read, handler: github_sync, async: true}
+      after_tool:
+        - {tool: read, handler: github_sync, async: true}
+        - {tool: list_files, handler: github_sync, async: true}
+      after_agent:
+        - handler: agent:reviewer
+  researcher:
+    description: Assess retry risks independently.
+    prompt: Explain the risk using only the local project files.
+  reviewer:
+    prompt: Verify the frozen proposal and record your decision.

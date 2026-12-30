@@ -1,0 +1,25 @@
+{
+  "state": {"research_outline": {"version": 1, "base": "frozen", "invariants": ["保留两条规则"]}},
+  "drafts": [
+    {
+      "content": {
+        "documents": [{"path": "proposal.md", "text": "先读回，再决定是否重试。"}],
+        "responses": [{"id": "unknown", "locations": [{"path": "proposal.md", "quote": "先读回"}]}]
+      },
+      "failed_operations": []
+    },
+    {
+      "content": {
+        "documents": [{"path": "proposal.md", "text": "先读回，再决定是否重试。"}],
+        "responses": [
+          {"id": "invariant-1", "locations": [{"path": "proposal.md", "quote": "先读回"}]},
+          {"id": "invariant-1", "locations": [
+            {"path": "proposal.md", "quote": "先读回"},
+            {"path": "proposal.md", "quote": "再决定是否重试"}
+          ]}
+        ]
+      },
+      "failed_operations": []
+    }
+  ]
+}

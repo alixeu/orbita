@@ -1,0 +1,197 @@
+name: orbita
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: orbita-linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: cargo fmt -p orbita --check
+      - run: cargo check --locked --all-targets
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: sh check.sh core
+      - name: Replay the public review and merge fixtures
+        shell: bash
+        run: |
+          cargo test --locked --offline --lib -- --ignored --exact \
+            brainstorming::evidence::tests::revision_replay_partial_reads_and_reuse \
+            pi::candidates::tests::replay_merge_response_repair | tee "$RUNNER_TEMP/replays.log"
+          grep -Fq 'test result: ok. 2 passed;' "$RUNNER_TEMP/replays.log"
+  product:
+    name: orbita
+    needs: [linux, repository-robots, offline-regressions]
+    runs-on: macos-26
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Check native frontend boundaries
+        run: |
+          test "$(uname -m)" = arm64
+          # Restrict direct frontend dependencies and product source. GPUI itself uses AppKit.
+          python3 - <<'PY'
+          import json, pathlib, re, subprocess
+          metadata = subprocess.check_output([
+              'cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1',
+              '--manifest-path', 'app/Cargo.toml',
+          ])
+          packages = {p['name']: p for p in json.loads(metadata)['packages']}
+          dependencies = packages['orbita-app']['dependencies']
+          deps = {d['name'] for d in dependencies}
+          appkit = {
+              'std', 'NSAccessibilityProtocols', 'NSApplication', 'NSResponder',
+              'NSRunningApplication', 'NSView', 'NSWindow', 'objc2-quartz-core',
+          }
+          native = {
+              'objc2': ('^0.6', True, set()),
+              'objc2-app-kit': ('^0.3', False, appkit),
+              'raw-window-handle': ('^0.6', True, set()),
+          }
+          renderer = {
+              'gpui-kit': ('gpui', '=0.13.0', {'component', 'assets', 'gpui-fast'}),
+              'gpui-component': (None, '=0.13.0', {'gpui-fast'}),
+              'prism-ui': (None, '=0.5.0', {'gpui-fast'}),
+          }
+          for d in dependencies:
+              name = d['name']
+              if name in native:
+                  if (d['source'] != 'registry+https://github.com/rust-lang/crates.io-index' or
+                      d['target'] != 'cfg(target_os = "macos")' or d['rename'] or d['kind'] or d['optional'] or
+                      (d['req'], d['uses_default_features'], set(d['features'])) != native[name]):
+                      raise SystemExit(f'Unexpected native dependency configuration: {d}')
+              elif name in renderer:
+                  if (d['source'] != 'registry+https://github.com/rust-lang/crates.io-index' or
+                      d['target'] or d['kind'] or d['optional'] or d['uses_default_features'] or
+                      (d['rename'], d['req'], set(d['features'])) != renderer[name]):
+                      raise SystemExit(f'Unexpected renderer configuration: {d}')
+              elif name.startswith(('gpui', 'prism-', 'objc', 'cocoa', 'webkit', 'wry', 'tauri')):
+                  raise SystemExit(f'Unexpected frontend dependency: {name}')
+          if not {'orbita', *renderer, *native} <= deps:
+              raise SystemExit(f'Missing desktop dependencies: {sorted(deps)}')
+          tree = subprocess.check_output([
+              'cargo', 'tree', '--locked', '-p', 'orbita-app', '-e', 'normal',
+              '--prefix', 'none', '--format', '{p} {f}',
+          ], text=True)
+          if not re.search(r'^gpui-fast-macos \S+ .*\bruntime_shaders\b', tree, re.M):
+              raise SystemExit('Missing macOS runtime shaders')
+          allowed = {
+              'desktop.rs': {'objc2', 'objc2_app_kit', 'NSApplication', 'NSApplicationActivationPolicy', 'MainThreadMarker', 'sharedApplication', 'activationPolicy', 'isActive'},
+          }
+          # Only the macOS background renderer may obtain a native view or prime AccessKit.
+          helpers = {
+              'appkit_view': {'appkit_view', 'NSView', 'raw_window_handle', 'HasWindowHandle',
+                              'RawWindowHandle', 'window_handle', 'ns_view'},
+              'background_frames': {'appkit_view', 'NSAccessibility', 'contentView',
+                                    'accessibilityChildren', 'setNeedsDisplay', 'displayIfNeeded'},
+          }
+          native_api = re.compile(r'\b(?:objc\w*|cocoa|webkit\w*|wry|tauri|NS[A-Z]\w*|(?:WK)?WebView\w*|' +
+                                  r'sharedWorkspace|accessibilityDisplayShouldReduceMotion|' +
+                                  '|'.join(set.union(*allowed.values(), *helpers.values())) + r')\b')
+          src = pathlib.Path('app/src')
+          for path in src.rglob('*'):
+              if path.parent == src and path.stem in {'capture', 'screens', 'surface', 'widgets'}:
+                  raise SystemExit(f'Legacy frontend module: {path}')
+              if path.suffix in {'.swift', '.m', '.mm', '.html'}:
+                  raise SystemExit(f'Unexpected frontend source: {path}')
+              if path.suffix == '.rs':
+                  permitted = allowed.get(str(path.relative_to(src)), set())
+                  source = path.read_text()
+                  scopes = []
+                  if path == src / 'desktop.rs':
+                      # rustfmt puts the closing brace of each top-level function in column one.
+                      for name, symbols in helpers.items():
+                          body = re.search(r'^#\[cfg\(target_os = "macos"\)\]\nfn ' + name + r'\(.*?^\}',
+                                           source, re.M | re.S)
+                          if body:
+                              scopes.append((body.start(), body.end(), symbols))
+                  for match in native_api.finditer(source):
+                      symbol = match.group()
+                      if symbol not in permitted and not any(
+                          start <= match.start() < end and symbol in symbols for start, end, symbols in scopes
+                      ):
+                          raise SystemExit(f'{path}: unexpected frontend API {symbol}')
+          PY
+      - run: cargo fmt --all --check
+      - run: cargo check --locked --workspace --all-targets
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.22.3'
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12.11'
+      - name: Build the desktop, run core and offline tests and verify the release
+        run: |
+          set -o pipefail
+          sh check.sh prepare
+          sh check.sh package | tee "$RUNNER_TEMP/desktop.log"
+          grep -Fxq 'PASS orbita startup project=none' "$RUNNER_TEMP/desktop.log"
+          grep -Fxq 'PASS orbita startup project=loaded' "$RUNNER_TEMP/desktop.log"
+          grep -Fxq 'PASS read-only signed DMG copy and detach' "$RUNNER_TEMP/desktop.log"
+          grep -Fxq 'PASS installed signatures, resources and runtime notices' "$RUNNER_TEMP/desktop.log"
+          grep -Fxq 'PASS installed Node, locked dependencies, Pi version and offline RPC get_state' "$RUNNER_TEMP/desktop.log"
+          grep -Fxq 'PASS installed orbita startup project=none' "$RUNNER_TEMP/desktop.log"
+          grep -Fxq 'PASS installed orbita startup project=loaded' "$RUNNER_TEMP/desktop.log"
+      - name: Replay the public review and merge fixtures
+        shell: bash
+        run: |
+          cargo test --locked --offline --lib -- --ignored --exact \
+            brainstorming::evidence::tests::revision_replay_partial_reads_and_reuse \
+            pi::candidates::tests::replay_merge_response_repair | tee "$RUNNER_TEMP/replays.log"
+          grep -Fq 'test result: ok. 2 passed;' "$RUNNER_TEMP/replays.log"
+      - name: Verify normal and compact packaged windows without activation
+        env:
+          ORBITA_SMOKE_RUNNER: ${{ runner.environment }}
+        run: |
+          log="$RUNNER_TEMP/packaged-smoke.log"
+          xcrun swift app/qa/smoke.swift | tee "$log"
+          grep -Eq '^PASS normal: visible 1280x800 native window for PID [0-9]+$' "$log"
+          grep -Eq '^PASS compact: visible 1000x650 native window for PID [0-9]+$' "$log"
+
+  repository-robots:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: node --test tests/activity.cjs
+      - name: Check GitHub dispatch, recovery and project synchronization
+        run: 'cargo test --locked --lib -- github::tests:: github::projects::tests::'
+  offline-regressions:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.22.3'
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12.11'
+      - run: python3 -EsB tests/test_role_session_eval.py
+      - name: Prepare the locked Pi and Rust integration fixtures
+        run: sh check.sh prepare
+      - name: Verify native tools, workspace operations, chat and workflows with offline Pi
+        run: sh check.sh offline

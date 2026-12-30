@@ -1,0 +1,929 @@
+use super::*;
+
+fn fit_line(
+    text: &str,
+    available: f32,
+    preferred: f32,
+    minimum: f32,
+    measure: impl Fn(&str, f32) -> f32,
+) -> (String, f32) {
+    let line = text.lines().next().unwrap_or_default();
+    let width = measure(line, preferred);
+    if width <= available && line == text {
+        return (line.to_owned(), preferred);
+    }
+    let size = (preferred * available / width.max(1.)).clamp(minimum, preferred);
+    if line == text && measure(line, size) <= available {
+        return (line.to_owned(), size);
+    }
+    let mut ends: Vec<_> = line.char_indices().map(|(i, _)| i).collect();
+    ends.push(line.len());
+    let prefix = |n: usize| format!("{}…", line[..n].trim_end());
+    let count = ends.partition_point(|&n| measure(&prefix(n), size) <= available);
+    if count == 0 {
+        (String::new(), size)
+    } else {
+        (prefix(ends[count - 1]), size)
+    }
+}
+
+fn positioned(rect: Rect) -> Div {
+    div()
+        .absolute()
+        .left(px(rect.x))
+        .top(px(rect.y))
+        .w(px(rect.w))
+        .h(px(rect.h))
+}
+impl Live {
+    pub(super) fn reset(&mut self) {
+        self.pan = (0., 0.);
+        self.zoom = 0.;
+        self.selected = None;
+        self.hover = None;
+        self.inspect = None;
+        self.drag = None;
+        self.hook_menu = None;
+    }
+    fn show_hooks(&mut self, owner: &str) {
+        if self.hook_menu.as_deref() != Some(owner) {
+            self.hook_index = 0;
+            self.hook_scroll.scroll_to_item(0);
+            self.hook_menu = Some(owner.to_owned());
+        }
+    }
+    fn effective_zoom(&self) -> f32 {
+        if self.zoom == 0. {
+            self.fit
+        } else {
+            self.zoom.max(self.fit.min(1.))
+        }
+    }
+    pub(super) fn zoom_by(&mut self, factor: f32, anchor: Option<Point<Pixels>>) {
+        let bounds = self.port.get();
+        let old = self.effective_zoom().max(0.0001);
+        let new = (old * factor).clamp(self.fit.min(1.), 2.5);
+        let center = bounds.center();
+        let offset = anchor.unwrap_or(center) - center;
+        self.pan.0 = (self.pan.0 - f32::from(offset.x)) * new / old + f32::from(offset.x);
+        self.pan.1 = (self.pan.1 - f32::from(offset.y)) * new / old + f32::from(offset.y);
+        self.zoom = new;
+        if self.fit <= 1. && new == self.fit {
+            self.reset()
+        }
+    }
+    fn transform(
+        &mut self,
+        width: f32,
+        height: f32,
+        (w, h): (f32, f32),
+        focus: Option<Rect>,
+    ) -> (f32, (f32, f32)) {
+        self.fit = ((w - 10.) / width)
+            .min((h - 10.) / height)
+            .clamp(0.0001, 1.25);
+        if focus.is_some() && self.zoom == 0. {
+            self.zoom = 1.18_f32.max(self.fit)
+        }
+        let z = self.effective_zoom();
+        // Keep the inspected node centered in the visible area, even when
+        // its lane moves or the viewport becomes wider than the graph.
+        if let Some(rect) = focus {
+            self.pan = (-rect.cx() * z, -rect.cy() * z);
+            return (
+                z,
+                (
+                    w / 2. - (rect.cx() + width / 2.) * z,
+                    h / 2. - (rect.cy() + height / 2.) * z,
+                ),
+            );
+        }
+        let offset_x = (w - width * z) / 2.;
+        let offset_y = (h - height * z) / 2.;
+        let limit_x = (-offset_x).max(0.);
+        let limit_y = (-offset_y).max(0.);
+        self.pan.0 = self.pan.0.clamp(-limit_x, limit_x);
+        self.pan.1 = self.pan.1.clamp(-limit_y, limit_y);
+        (z, (offset_x + self.pan.0, offset_y + self.pan.1))
+    }
+    fn focus_branch(&mut self, rect: Rect) {
+        self.selected = None;
+        self.zoom = 1.18_f32.max(self.fit);
+        self.pan = (
+            -rect.cx() * self.zoom,
+            -rect.cy() * self.zoom + 72. - f32::from(self.port.get().size.height) / 2.,
+        );
+    }
+    fn pan_by(&mut self, delta: Point<Pixels>) {
+        if delta.x != px(0.) || delta.y != px(0.) {
+            self.selected = None;
+            self.pan.0 += f32::from(delta.x);
+            self.pan.1 += f32::from(delta.y);
+        }
+    }
+}
+
+impl Desktop {
+    // A before_agent trigger can precede Pi startup. Inspect the receipt
+    // here and let its source/child links open actual launch records.
+    fn open_graph_hook(
+        &mut self,
+        target: &str,
+        trigger: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.live.hook_menu = None;
+        self.live.source = trigger.map(str::to_owned);
+        self.open_execution(target.to_owned(), window, cx);
+    }
+
+    pub(super) fn trace_graph(
+        &mut self,
+        lanes: &timeline::Lanes,
+        nodes: &[Node],
+        facts: &Records,
+        available: (f32, f32),
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> (AnyElement, AnyElement, Option<AnyElement>) {
+        let graph = &lanes.graph;
+        let p = self.palette;
+        let ended = self.model.run.as_ref().is_some_and(|run| run.terminal);
+        let size = self.live.port.get().size;
+        let (w, h) = if size.width > px(0.) && size.height > px(0.) {
+            (f32::from(size.width), f32::from(size.height))
+        } else {
+            available
+        };
+        let text_scale = f32::from(window.rem_size()) / BODY;
+        let relative_card = |i: usize| {
+            let r = graph.cards[i];
+            Rect {
+                x: r.x - graph.w / 2.,
+                y: r.y - graph.h / 2.,
+                ..r
+            }
+        };
+        if self.live.inspect.is_none() {
+            self.live.selected = None;
+        }
+        let focus = self
+            .live
+            .selected
+            .as_ref()
+            .and_then(|target| nodes.iter().position(|n| &n.id == target))
+            .filter(|&i| graph.cards[i].w > 0.)
+            .map(relative_card);
+        let (z, origin) = self.live.transform(graph.w, graph.h, (w, h), focus);
+        let scale = |r: Rect| Rect {
+            x: r.x * z + origin.0,
+            y: r.y * z + origin.1,
+            w: r.w * z,
+            h: r.h * z,
+        };
+        let mut jumps = row()
+            .id("branch-focus")
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
+            .gap(px(3.));
+        for &(i, _) in &graph.lanes {
+            let rect = relative_card(i);
+            jumps = jumps.child(
+                row()
+                    .id(("branch", i))
+                    .role(Role::Button)
+                    .aria_label(format!("定位分支 {}", nodes[i].title))
+                    .px(px(6.))
+                    .h(px(26.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .gap(px(5.))
+                    .flex_none()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.hover))
+                    .child(avatar(self.model.recording_face(&nodes[i].role), 17.))
+                    .child(
+                        label(nodes[i].title.clone(), CAPTION, p.ink)
+                            .max_w(px(74.))
+                            .truncate(),
+                    )
+                    .on_click(cx.listener(move |d, _, _, c| {
+                        d.live.focus_branch(rect);
+                        d.live.hover = None;
+                        c.notify()
+                    })),
+            );
+        }
+        let mut tools = row().flex_1().min_w_0().child(jumps);
+        for (key, icon, title) in [
+            ("-", "minus", "缩小关系图"),
+            ("1", "", "恢复原始大小"),
+            ("+", "plus", "放大关系图"),
+            ("0", "focus", "显示完整关系图"),
+        ] {
+            let item = if key == "1" {
+                let percent = format!("{:.0}%", z * 100.);
+                button("trace-100", percent.clone(), p, false)
+                    .aria_label(format!("当前缩放 {percent}，{title}（100%）"))
+                    .tooltip(timeline::tooltip(title.to_owned()))
+                    .w(rems(3.6))
+                    .px(px(5.))
+                    .border_0()
+                    .text_color(p.ink)
+                    .bg(transparent_black())
+            } else {
+                live_icon(format!("trace-{key}"), icon, title, p)
+            };
+            tools = tools.child(item.on_click(cx.listener(move |d, _, w, c| {
+                if key == "1" {
+                    d.live.zoom_by(1. / z, None);
+                    c.notify()
+                } else {
+                    d.live_key(key, w, c);
+                }
+            })));
+        }
+        let hover = nodes
+            .iter()
+            .position(|n| self.live.inspect.is_none() && Some(&n.id) == self.live.hover.as_ref());
+        let inspected = nodes
+            .iter()
+            .position(|n| self.live.inspect.as_ref() == Some(&n.id));
+        let path = hover
+            .or(inspected)
+            .map(|i| graph.path(i))
+            .unwrap_or_default();
+        let trail = hover.map(|i| {
+            let mut text = String::new();
+            for &j in &path {
+                if let Some(parent) = graph.parents[j] {
+                    text.push_str(if facts.ids[j].engine_review() {
+                        " → 复核 → "
+                    } else if nodes[j].role == nodes[parent].role && nodes[j].kind == "agent" {
+                        " ↻ "
+                    } else {
+                        " → "
+                    });
+                }
+                text.push_str(&nodes[j].title);
+            }
+            label(
+                format!(
+                    "{} · {} · {}",
+                    status(&nodes[i].status, p).0,
+                    compact_id(facts.id(i, &nodes[i])),
+                    text
+                ),
+                CAPTION,
+                p.muted,
+            )
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .into_any_element()
+        });
+        let mut wires = vec![];
+
+        let mut is_lane = vec![false; nodes.len()];
+        let mut upstream = vec![false; nodes.len()];
+        for &i in &path {
+            upstream[i] = true;
+        }
+        let mut branches = vec![false; nodes.len()];
+        for &parent in graph.parents.iter().flatten() {
+            branches[parent] = true;
+        }
+        let mut bands = div().absolute().size_full();
+        for &(i, band) in &graph.lanes {
+            is_lane[i] = true;
+            if !branches[i] {
+                continue;
+            }
+            bands = bands.child(
+                positioned(scale(band))
+                    .rounded(px(16. * z))
+                    .bg(p.well.opacity(0.42))
+                    .border_1()
+                    .border_color(if upstream[i] {
+                        p.accent.opacity(0.45)
+                    } else {
+                        p.line
+                    }),
+            );
+        }
+        if window.last_input_was_keyboard()
+            && self.live.inspect.is_none()
+            && let Some(&i) = lanes.rows.iter().find(|&&i| {
+                self.live.focus[&nodes[i].id]
+                    .1
+                    .as_ref()
+                    .is_some_and(|h| h.is_focused(window))
+            })
+        {
+            self.live.show_hooks(&nodes[i].id);
+        }
+        let dark = cx.prism().is_dark();
+        let mut cards = div().absolute().size_full();
+        let mut menu_anchor = None;
+        for &i in &lanes.rows {
+            let n = &nodes[i];
+            let r = scale(graph.cards[i]);
+            let dim = hover.is_some() && !upstream[i];
+            let arrival = self.live.arrival(&n.id);
+            if let Some(j) = graph.parents[i] {
+                let parent = scale(graph.cards[j]);
+                let color = if upstream[i] { p.accent } else { p.muted };
+                let lane = is_lane[i];
+                wires.push(Wire {
+                    from: parent,
+                    to: r,
+                    color: color.opacity(arrival).opacity(if dim {
+                        if dark { 0.50 } else { 0.16 }
+                    } else if upstream[i] {
+                        1.
+                    } else if dark {
+                        0.72
+                    } else {
+                        0.64
+                    }),
+                    lane,
+                });
+            }
+            if r.x + r.w < 0. || r.x > w || r.y + r.h < 0. || r.y > h {
+                continue;
+            }
+            let root = graph.parents[i].is_none();
+            let selected = inspected == Some(i);
+            let selected_hook = inspected.filter(|j| lanes.hooks[i].contains(j));
+            let focus = hover == Some(i)
+                || selected
+                || selected_hook.is_some()
+                || self.live.hook_menu.as_ref() == Some(&n.id);
+            let face = self.model.recording_face(&n.role);
+            let edge = if focus {
+                p.focus
+            } else if lanes.activated[i] {
+                p.accent
+            } else if !ended && matches!(n.status.as_str(), "failed" | "interrupted") {
+                status(&n.status, p).2
+            } else if root {
+                p.accent.opacity(0.36)
+            } else {
+                p.line
+            };
+            let id = n.id.clone();
+            let border = if focus { p.focus_width } else { 1. };
+            let (padding, gap, portrait) = if r.w < 135. || graph.cards[i].w < 200. {
+                (5. * z, 4. * z, 24. * z)
+            } else {
+                (10. * z, 8. * z, 33. * z)
+            };
+            let hooks = &lanes.hooks[i];
+            let marker_side = (24. * z).max(18.).min(r.h * 0.5);
+            let controls = if !hooks.is_empty() {
+                marker_side
+            } else if !ended {
+                16. * z
+            } else {
+                0.
+            };
+            let inner = (r.w - 2. * (padding + border)).max(1.);
+            let available =
+                (inner - portrait - gap - controls - if controls > 0. { gap } else { 0. }).max(1.);
+            let measure = |text: &str, size: f32| {
+                let mut style = window.text_style();
+                style.font_weight = FontWeight::SEMIBOLD;
+                f32::from(
+                    window
+                        .text_system()
+                        .layout_line(
+                            text,
+                            window.rem_size() * (size / BODY),
+                            &[style.to_run(text.len())],
+                            None,
+                        )
+                        .width,
+                )
+            };
+            let mut card = positioned(r)
+                .id(SharedString::from(format!("trace-{}", n.id)))
+                .role(Role::Button)
+                .opacity(0.55 + 0.45 * arrival)
+                .track_focus(&self.live.focus[&n.id].0)
+                .focus(move |s| s.border_color(p.focus).bg(p.selected))
+                .on_key_down(cx.listener({
+                    let key = n.id.clone();
+                    move |d, event: &KeyDownEvent, w, c| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            c.stop_propagation();
+                            d.live.hook_menu = None;
+                            d.open_execution(key.clone(), w, c);
+                        }
+                    }
+                }))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .px(px(padding))
+                .overflow_hidden()
+                .rounded(px(14. * z))
+                .bg(if focus {
+                    p.card.blend(p.accent_fill.opacity(0.10))
+                } else if dim {
+                    p.bg
+                } else {
+                    p.card
+                })
+                .when(!dim && z >= 0.45, |s| {
+                    let tint = if focus {
+                        p.accent_fill.opacity(0.22)
+                    } else {
+                        p.shadow.opacity(0.52)
+                    };
+                    s.shadow(vec![
+                        BoxShadow::new(px(0.), px(2. * z), tint).blur_radius(px(8. * z)),
+                    ])
+                })
+                .border(px(border))
+                .border_color(edge)
+                .when(lanes.activated[i], |s| s.border_dashed())
+                .when(self.live.inspect.is_some() && !focus, |s| {
+                    s.hover(move |s| s.bg(p.hover))
+                })
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_hover(cx.listener(move |d, inside: &bool, _, cx| {
+                    if *inside {
+                        d.live.hover = Some(id.clone())
+                    } else if d.live.hover.as_ref() == Some(&id) {
+                        d.live.hover = None
+                    }
+                    cx.notify()
+                }));
+            let id = n.id.clone();
+            card = card.on_click(cx.listener(move |d, _, w, c| {
+                d.live.hook_menu = None;
+                d.open_execution(id.clone(), w, c);
+            }));
+
+            let mut summary = self.session_summary(n, facts, i);
+            if let Some(j) = graph.parents[i] {
+                let relation = if facts.ids[i].engine_review() {
+                    "复核"
+                } else if !n.role.is_empty() && nodes[j].role == n.role {
+                    "自调用"
+                } else {
+                    "委派"
+                };
+                summary.push_str(&format!("\n{relation} · 来自 {}", nodes[j].title));
+            }
+            if n.attempt > 1 {
+                summary.push_str(&format!("\n第{}次", n.attempt));
+            }
+            let data = facts.ids[i].execution();
+            if let Some(tokens) = data["tokens"].as_u64() {
+                let scope = if data["partial"] == true {
+                    "已报告"
+                } else {
+                    "合计"
+                };
+                summary.push_str(&format!("\n{scope} {tokens} Token"));
+                if let Some(read) = data["cache_read"].as_u64() {
+                    summary.push_str(&format!(" · 缓存读取 {read}"));
+                }
+            }
+            if let (Some(used), Some(window)) = (
+                data["context_tokens"].as_u64(),
+                data["context_window"].as_u64(),
+            ) {
+                summary.push_str(&format!("\n上下文 {used} / {window}"));
+            }
+            for &j in hooks {
+                summary.push('\n');
+                summary.push_str(&facts.hook_summary(j, nodes));
+            }
+            card = card
+                .aria_label(summary.clone())
+                .when(self.live.hook_menu.is_none(), |s| {
+                    s.tooltip(timeline::tooltip(summary))
+                });
+
+            // Keep usage separate from the identity column so a marker never
+            // truncates the context figure. At overview scale retain only lines
+            // that fit intact. Hover, focus and AX always carry the full record.
+            let metrics = facts.ids[i].metrics();
+            let unit = z.max(0.8 / text_scale);
+            let usage_size = if metrics.is_empty() || r.h < 50. {
+                0.
+            } else {
+                let preferred = (12. * unit).min(14. * z / text_scale);
+                preferred * (inner / measure(&metrics, preferred).max(1.)).min(1.)
+            };
+            let show_usage = usage_size * text_scale >= 8.5;
+            let usage_height = if show_usage {
+                usage_size * text_scale * 1.45
+            } else {
+                0.
+            };
+            let capacity = (r.h - 2. * border - 8. * z - usage_height).max(z) / (1.45 * text_scale);
+            let session = &facts.ids[i].session;
+            let subtitle = format!("#{}", compact_id(session));
+            let preferred_id = (12. * unit).min(capacity * 0.45);
+            let id_size =
+                preferred_id * (available / measure(&subtitle, preferred_id).max(1.)).min(1.);
+            let show_session = !session.is_empty() && id_size * text_scale >= 9.;
+            let title_room = if show_session {
+                capacity - id_size
+            } else {
+                capacity
+            };
+            let (title, fs) = fit_line(
+                &n.title,
+                available,
+                (15. * unit).min(title_room),
+                (11. * unit).min(title_room),
+                measure,
+            );
+            let mut identity = row()
+                .w_full()
+                .gap(px(gap))
+                .child(avatar(face, portrait))
+                .child(
+                    col()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            label(title, fs, p.ink)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate(),
+                        )
+                        .when(show_session, |s| {
+                            s.child(label(subtitle, id_size, p.muted).truncate())
+                        }),
+                );
+            if controls > 0. {
+                identity = identity.child(
+                    col()
+                        .flex_none()
+                        .w(px(controls))
+                        .items_center()
+                        .when(!ended, |s| s.child(timeline::activity_icon(n, 16. * z, p)))
+                        .when(!hooks.is_empty(), |s| s.child(div().h(px(marker_side)))),
+                );
+            }
+            card = card
+                .when(selected, |s| s.child(motion::SelectionMark(p.focus)))
+                .child(if selected {
+                    motion::enter(identity, "selected-execution", Entrance::Row)
+                } else {
+                    identity.into_any_element()
+                })
+                .when(show_usage, |s| {
+                    s.child(
+                        label(metrics, usage_size, p.muted)
+                            .text_center()
+                            .whitespace_nowrap(),
+                    )
+                });
+            if !ended && let Some((done, total)) = facts.ids[i].plan_progress() {
+                let inset = px(15. * z);
+                card = card.child(
+                    div()
+                        .absolute()
+                        .bottom(px(2. * z))
+                        .left(inset)
+                        .right(inset)
+                        .h(px((2. * z).max(1.)))
+                        .rounded_full()
+                        .bg(p.line)
+                        .child(timeline::todo_fill(n, done, total, p)),
+                );
+            }
+            cards = cards.child(card);
+            if let Some(handle) = &self.live.focus[&n.id].1 {
+                let owner = n.id.clone();
+                let trigger = owner.clone();
+                let expanded = self.live.hook_menu.as_ref() == Some(&n.id);
+                // A sibling button keeps the session and Hook independent AX
+                // targets and prevents a marker click from opening the session.
+                let anchor = Rect {
+                    x: r.x + r.w - padding - border - marker_side,
+                    y: r.cy() - (usage_height + marker_side) / 2. + if ended { 0. } else { 8. * z },
+                    w: marker_side,
+                    h: marker_side,
+                };
+                if expanded {
+                    menu_anchor = Some((i, anchor));
+                }
+                let marker = positioned(anchor)
+                    .id(("hook-mark", i))
+                    .opacity(0.55 + 0.45 * arrival)
+                    .role(Role::Button)
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(CONTROL_RADIUS * z))
+                    .bg(if expanded || selected_hook.is_some() {
+                        p.soft
+                    } else {
+                        transparent_black()
+                    })
+                    .child({
+                        let icon = label("🎣", marker_side * 0.68 / text_scale, p.ink).flex_none();
+                        if let Some(j) = selected_hook {
+                            motion::enter(
+                                icon,
+                                SharedString::from(format!("chosen-{}", nodes[j].id)),
+                                Entrance::Row,
+                            )
+                        } else {
+                            icon.into_any_element()
+                        }
+                    })
+                    .aria_label(format!("查看 {} 的 {} 条 Hook 回执", n.title, hooks.len()))
+                    .aria_expanded(expanded)
+                    .track_focus(handle)
+                    .focus(move |s| s.border_1().border_color(p.accent))
+                    .on_key_down(cx.listener({
+                        let owner = n.id.clone();
+                        let targets = hooks
+                            .iter()
+                            .map(|&j| (nodes[j].id.clone(), facts.ids[j].trigger.clone()))
+                            .collect::<Vec<_>>();
+                        move |d, event: &KeyDownEvent, w, c| {
+                            let key = event.keystroke.key.as_str();
+                            let open = d.live.hook_menu.as_ref() == Some(&owner);
+                            match key {
+                                "escape" if open => {
+                                    d.live.hook_menu = None;
+                                    w.focus(&d.live.focus[&owner].0, c);
+                                }
+                                "tab" if open => {
+                                    d.live.hook_menu = None;
+                                    c.notify();
+                                    return;
+                                }
+                                "enter" | "space" if open => {
+                                    let (target, trigger) =
+                                        &targets[d.live.hook_index.min(targets.len() - 1)];
+                                    d.open_graph_hook(target, trigger.as_deref(), w, c);
+                                }
+                                "down" | "up" if open => {
+                                    d.live.hook_index = if key == "up" {
+                                        d.live.hook_index.saturating_sub(1)
+                                    } else {
+                                        (d.live.hook_index + 1).min(targets.len() - 1)
+                                    };
+                                }
+                                "enter" | "space" | "down" => {
+                                    d.live.show_hooks(&owner);
+                                }
+                                _ => return,
+                            }
+                            if d.live.hook_menu.is_some() {
+                                d.live.hook_scroll.scroll_to_item(d.live.hook_index);
+                            }
+                            c.stop_propagation();
+                            c.notify();
+                        }
+                    }))
+                    .hover(move |s| s.bg(p.hover))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_move(|e, _, cx| {
+                        if !e.dragging() {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_hover(cx.listener(move |d, inside: &bool, _, c| {
+                        if *inside {
+                            d.live.show_hooks(&owner);
+                            c.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |d, _, _, c| {
+                        c.stop_propagation();
+                        d.live.show_hooks(&trigger);
+                        c.notify();
+                    }));
+                cards = cards.child(marker);
+            }
+        }
+        if let Some((i, anchor)) = menu_anchor {
+            let menu_width = (344. * text_scale).min(w);
+            let below = h - anchor.y - anchor.h;
+            let above = anchor.y;
+            let menu_height = (280. * text_scale).min(below.max(above)).min(h);
+            let anchor = div()
+                .absolute()
+                .left(px((anchor.cx() - menu_width / 2.).clamp(0., w - menu_width)))
+                .when(below >= menu_height, |s| {
+                    s.top(px((anchor.y + anchor.h).max(0.)))
+                })
+                .when(below < menu_height, |s| {
+                    s.bottom(px((h - anchor.y).max(0.)))
+                });
+            let mut menu = sheet(p)
+                .id("hook-events")
+                .aria_label("Hook 触发记录")
+                .track_scroll(&self.live.hook_scroll)
+                .border_1()
+                .border_color(p.line)
+                .w(px(menu_width))
+                .max_h(px(menu_height))
+                .overflow_y_scroll()
+                .p(px(5.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_move(|_, _, cx| cx.stop_propagation());
+            for (position, &j) in lanes.hooks[i].iter().enumerate() {
+                let target = nodes[j].id.clone();
+                let trigger = facts.ids[j].trigger.clone();
+                let number = facts.id(j, &nodes[j]);
+                let relation = if facts.parent[i] == Some(j) {
+                    "启动本会话"
+                } else if facts.parent[j] == Some(i) {
+                    "本会话触发"
+                } else {
+                    "关联回执"
+                };
+                let time =
+                    hook_time_summary(&nodes[j], stamp(nodes[j].at.saturating_sub(facts.start)));
+                let summary = facts.hook_summary(j, nodes);
+                let role = self
+                    .model
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.roles.iter().find(|role| role.id == nodes[j].role))
+                    .map_or(nodes[j].role.as_str(), |role| role.name.as_str());
+                let (stage, handler) = hook_labels(&nodes[j], role, &facts.ids[j]);
+                menu = menu.child(
+                    menu_option(action_row(format!("trigger-{target}")), p)
+                        .aria_label(format!("Hook 回执 {summary} · {relation}"))
+                        .tooltip(timeline::tooltip(summary))
+                        .relative()
+                        .bg(row_selection(p, position == self.live.hook_index))
+                        .when(position == self.live.hook_index, |s| {
+                            s.child(motion::SelectionMark(p.focus))
+                        })
+                        .py(px(7.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    row()
+                                        .gap(px(7.))
+                                        .child(
+                                            label(number.to_owned(), CAPTION, p.accent)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .flex_none(),
+                                        )
+                                        .child(label(time, CAPTION, p.muted).truncate())
+                                        .child(div().flex_1())
+                                        .child(label(relation, CAPTION, p.muted).flex_none()),
+                                )
+                                .child(label(stage, BODY, p.ink).truncate())
+                                .child(label(handler, CAPTION, p.muted).truncate()),
+                        )
+                        .on_click(cx.listener(move |d, _, window, cx| {
+                            cx.stop_propagation();
+                            d.open_graph_hook(&target, trigger.as_deref(), window, cx);
+                        })),
+                );
+            }
+            cards = cards.child(motion::enter(
+                anchor.child(menu),
+                SharedString::from(format!("hook-menu-{}", nodes[i].id)),
+                Entrance::Popover,
+            ));
+        }
+        let wires = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                for wire in wires {
+                    wire.paint(bounds.origin, z, window)
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        let port = div()
+            .id("trace-port")
+            .relative()
+            .min_h_0()
+            .flex_1()
+            .overflow_hidden()
+            .cursor(CursorStyle::OpenHand)
+            .child(measured(self.live.port.clone(), cx))
+            .child(bands)
+            .child(wires)
+            .child(cards)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|d, e: &MouseDownEvent, _, c| {
+                    if e.click_count == 2 {
+                        if d.live.zoom > d.live.fit {
+                            d.live.reset()
+                        } else {
+                            d.live
+                                .zoom_by((1.1 / d.live.fit).max(1.6), Some(e.position))
+                        }
+                    } else {
+                        d.live.hook_menu = None;
+                        d.live.drag = Some(e.position)
+                    }
+                    c.notify()
+                }),
+            )
+            .on_mouse_move(cx.listener(|d, e: &MouseMoveEvent, _, c| {
+                if d.live.hook_menu.take().is_some() {
+                    c.notify();
+                }
+                if e.dragging()
+                    && let Some(last) = d.live.drag
+                {
+                    d.live.drag = Some(e.position);
+                    d.live.pan_by(e.position - last);
+                    d.live.hover = None;
+                    c.notify()
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|d, _, _, _| d.live.drag = None),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|d, _, _, _| d.live.drag = None),
+            )
+            .on_scroll(cx.listener(|d, e: &ScrollEvent, _, c| {
+                d.live.hook_menu = None;
+                let delta = e.delta.pixel_delta(px(22.));
+                if e.modifiers.control || e.modifiers.platform {
+                    d.live
+                        .zoom_by((f32::from(delta.y) * 0.009).exp(), Some(e.position))
+                } else {
+                    d.live.pan_by(delta)
+                }
+                c.notify();
+                c.stop_propagation()
+            }));
+        (tools.into_any_element(), port.into_any_element(), trail)
+    }
+}
+
+struct Wire {
+    from: Rect,
+    to: Rect,
+    color: Hsla,
+    lane: bool,
+}
+impl Wire {
+    fn paint(self, origin: Point<Pixels>, z: f32, window: &mut Window) {
+        let (a, b) = (self.from, self.to);
+        let mut builder = PathBuilder::stroke(px((1.4 * z).clamp(1., 2.)));
+        let pt = |x: f32, y: f32| origin + point(px(x), px(y));
+        let (tip, dx, dy) = if (a.cy() - b.cy()).abs() < 0.01 {
+            let sign = (b.cx() - a.cx()).signum();
+            builder.move_to(pt(a.cx() + sign * a.w / 2., a.cy()));
+            (pt(b.cx() - sign * b.w / 2., b.cy()), sign, 0.)
+        } else if self.lane {
+            let y = (b.y + a.y + a.h) / 2.;
+            builder.move_to(pt(a.cx(), a.y + a.h));
+            builder.cubic_bezier_to(pt(b.cx(), b.y - 9. * z), pt(a.cx(), y), pt(b.cx(), y));
+            (pt(b.cx(), b.y), 0., 1.)
+        } else if b.x >= a.x - 0.01 && b.x + b.w <= a.x + a.w + 0.01 && b.y - a.y - a.h <= 17. * z {
+            builder.move_to(pt(b.cx(), a.y + a.h));
+            (pt(b.cx(), b.y), 0., 1.)
+        } else {
+            let rail = a.x.min(b.x) - 14. * z;
+            builder.move_to(pt(a.x, a.cy()));
+            let bend = 8. * z;
+            builder.curve_to(pt(rail, a.cy() + bend), pt(rail, a.cy()));
+            builder.line_to(pt(rail, b.cy() - bend));
+            builder.curve_to(pt(rail + bend, b.cy()), pt(rail, b.cy()));
+            (pt(b.x, b.cy()), 1., 0.)
+        };
+        builder.line_to(tip);
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, self.color)
+        }
+        let mut arrow = PathBuilder::stroke(px((1.7 * z).max(0.8)));
+        let length = (6. * z).max(2.5);
+        let wing = |sign: f32| {
+            tip + point(
+                px((-dx + dy * sign * 0.48) * length),
+                px((-dy + dx * sign * 0.48) * length),
+            )
+        };
+        arrow.move_to(wing(1.));
+        arrow.line_to(tip);
+        arrow.line_to(wing(-1.));
+        if let Ok(path) = arrow.build() {
+            window.paint_path(path, self.color)
+        }
+    }
+}

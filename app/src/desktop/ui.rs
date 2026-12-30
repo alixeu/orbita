@@ -1,0 +1,355 @@
+pub(super) mod motion;
+use crate::avatars;
+use gpui::{base::A11yDisabledExt, prelude::*, *};
+use prism_ui::{ActivePrism, Material, Realization, SurfaceRole, ToHsla, tokens::ensure_contrast};
+use std::{borrow::Cow, collections::BTreeMap, sync::LazyLock};
+
+pub(crate) struct Assets;
+
+pub(crate) const PAGE_PAD: f32 = 24.;
+pub(crate) const SECTION_GAP: f32 = 16.;
+pub(crate) const TITLE: f32 = 22.;
+pub(crate) const BODY: f32 = 13.;
+pub(crate) const CAPTION: f32 = 12.;
+pub(crate) const CONTROL_RADIUS: f32 = 7.;
+pub(crate) const FIELD_RADIUS: f32 = 8.;
+
+// Only glyphs absent from Kit’s Lucide catalog live in the app bundle.
+static ICONS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
+    let paths: BTreeMap<&str, String> =
+        serde_json::from_str(include_str!("../../assets/icons/lucide.json"))
+            .expect("Invalid bundled Lucide catalog");
+    paths.into_iter().map(|(name, body)| {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"#);
+        (format!("icons/{name}.svg"), svg)
+    }).collect()
+});
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(svg) = ICONS.get(path) {
+            return Ok(Some(Cow::Borrowed(svg.as_bytes())));
+        }
+        assets::AllAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut paths = assets::AllAssets.list(path)?;
+        paths.extend(
+            ICONS
+                .keys()
+                .filter(|p| p.starts_with(path))
+                .cloned()
+                .map(SharedString::from),
+        );
+        Ok(paths)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Palette {
+    pub dark: bool,
+    pub glass: bool,
+    pub bg: Hsla,
+    pub panel: Hsla,
+    pub card: Hsla,
+    pub ink: Hsla,
+    pub muted: Hsla,
+    pub faint: Hsla,
+    pub line: Hsla,
+    /// Text and icons on neutral surfaces.
+    pub accent: Hsla,
+    /// Solid primary controls paired with on_accent.
+    pub accent_fill: Hsla,
+    pub on_accent: Hsla,
+    pub soft: Hsla,
+    pub selected: Hsla,
+    pub hover: Hsla,
+    pub ok: Hsla,
+    pub warn: Hsla,
+    pub danger: Hsla,
+    pub overlay: Hsla,
+    pub scrim: Hsla,
+    pub reduce_motion: bool,
+    pub(super) well: Hsla,
+    pub(super) control: Hsla,
+    pressed: Hsla,
+    primary_tint: Hsla,
+    highlight: Hsla,
+    control_height: f32,
+    row_height: f32,
+    popover_radius: f32,
+    focus_offset: f32,
+    pub(super) disabled: Hsla,
+    pub(super) focus: Hsla,
+    pub(super) focus_width: f32,
+    pub(super) shadow: Hsla,
+}
+
+pub(crate) fn palette(cx: &App) -> Palette {
+    let prism = cx.prism();
+    let c = prism.colors();
+    let geometry = prism.tokens().geometry;
+    let dark = prism.is_dark();
+    let high = prism.capabilities().accessibility.increase_contrast;
+    // Sheets share the scrollable GPUI layer with their scrim. Let Prism
+    // resolve Reduce Transparency and the user's solid surface preference.
+    let role = SurfaceRole::Popover;
+    let sheet = prism.resolve_material(Material::Translucent, role, role.default_placement(), None);
+    let (overlay, glass) = match sheet.realization {
+        Realization::Translucent { fill }
+            if !high && prism.default_material(role) != Material::Solid =>
+        {
+            (fill.mix(c.overlay, 0.5), true)
+        }
+        _ => (c.overlay, false),
+    };
+
+    // Account for a selected row under the press tint, including the
+    // brightest content that can show through a dark sheet.
+    let base = if dark {
+        overlay.over(prism_ui::Rgba::WHITE)
+    } else {
+        c.surface_sunken
+    };
+    let selected = c.accent.with_alpha(if high { 0.30 } else { 0.16 });
+    let pressed = c.pressed_layer.with_alpha(c.pressed_layer.a * 0.8);
+    let active = pressed.over(selected.over(base));
+    let legible = |color| {
+        let color = if high {
+            ensure_contrast(color, base, 7.)
+        } else {
+            color
+        };
+        ensure_contrast(color, active, 4.5).hsla()
+    };
+    let primary_tint = if c.on_accent.is_dark() {
+        c.knob
+    } else {
+        c.media_scrim
+    };
+    Palette {
+        dark,
+        glass,
+        bg: c.background.hsla(),
+        panel: c.surface.hsla(),
+        card: c.surface_raised.hsla(),
+        ink: c.text.hsla(),
+        muted: legible(c.text_secondary.mix(c.text, if dark { 0.40 } else { 0.06 })),
+        faint: legible(c.text_tertiary),
+        line: c.separator.hsla(),
+        accent: legible(c.accent_text),
+        accent_fill: c.accent.hsla(),
+        on_accent: c.on_accent.hsla(),
+        soft: c.accent_subtle.hsla(),
+        selected: selected.hsla(),
+        hover: c.hover_layer.hsla(),
+        ok: legible(c.success.text),
+        warn: legible(c.warning.text),
+        danger: legible(c.danger.text),
+        overlay: overlay.hsla(),
+        scrim: c.scrim.hsla(),
+        reduce_motion: prism.motion().reduce_motion || cx.reduce_motion(),
+        well: c.surface_sunken.hsla(),
+        control: c.control.hsla(),
+        pressed: pressed.hsla(),
+        primary_tint: primary_tint.hsla(),
+        highlight: c.highlight.hsla(),
+        disabled: ensure_contrast(c.text_disabled, c.control, 3.).hsla(),
+        control_height: geometry.control_md,
+        row_height: geometry.row_height,
+        popover_radius: geometry.popover_radius,
+        focus: c.focus_ring.with_alpha(1.).hsla(),
+        focus_width: geometry.focus_ring_width,
+        focus_offset: geometry.focus_ring_offset,
+        shadow: c.shadow.hsla(),
+    }
+}
+
+pub(crate) fn row() -> Div {
+    div().flex().flex_row().items_center()
+}
+
+pub(crate) fn col() -> Div {
+    div().flex().flex_col()
+}
+
+// Kit sets one rem to the scaled Prism body size. Keep canvas geometry in pixels.
+fn text_length(design_px: f32) -> Rems {
+    rems(design_px / BODY)
+}
+
+pub(crate) fn label(text: impl Into<SharedString>, size: f32, color: Hsla) -> Div {
+    let height = match size {
+        TITLE => 28.,
+        BODY => 18.,
+        CAPTION => 16.,
+        _ => (size * 1.4).round(),
+    };
+    div()
+        .text_size(text_length(size))
+        .line_height(text_length(height))
+        .text_color(color)
+        .child(text.into())
+}
+
+pub(crate) fn heading(text: impl Into<SharedString>, p: Palette) -> Div {
+    label(text, TITLE, p.ink).font_weight(FontWeight::SEMIBOLD)
+}
+
+pub(crate) fn field(p: Palette) -> Div {
+    div().min_w_0().rounded(px(FIELD_RADIUS)).bg(p.well)
+}
+
+pub(crate) fn divider(p: Palette) -> Div {
+    div().w_full().h(px(1.)).flex_none().bg(p.line)
+}
+
+pub(crate) fn row_selection(p: Palette, selected: bool) -> Hsla {
+    if selected {
+        p.selected
+    } else {
+        transparent_black()
+    }
+}
+
+pub(crate) fn sheet(p: Palette) -> Div {
+    col()
+        .min_w_0()
+        .min_h_0()
+        .occlude()
+        .rounded(px(p.popover_radius))
+        .bg(p.overlay)
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(12.), p.shadow.opacity(0.8)).blur_radius(px(32.)),
+            BoxShadow::new(px(0.), px(2.), p.shadow.opacity(0.45)).blur_radius(px(6.)),
+            BoxShadow::new(px(0.), px(1.), p.highlight).inset(),
+        ])
+}
+
+pub(crate) fn avatar(index: usize, size: f32) -> AnyElement {
+    let Some(portrait) = avatars::portrait(index) else {
+        return div().size(px(size)).flex_none().into_any_element();
+    };
+    img(portrait)
+        .size(px(size))
+        .flex_none()
+        .rounded_full()
+        .object_fit(ObjectFit::Cover)
+        .into_any_element()
+}
+
+pub(crate) fn glyph(name: &str, size: f32, color: Hsla) -> AnyElement {
+    svg()
+        .path(format!("icons/{name}.svg"))
+        .size(px(size))
+        .flex_none()
+        .text_color(color)
+        .into_any_element()
+}
+
+pub(super) fn action_row(id: impl Into<SharedString>) -> Stateful<Div> {
+    row().id(id.into())
+}
+
+fn interactive(element: Stateful<Div>, p: Palette) -> Stateful<Div> {
+    let band = |color, spread| BoxShadow::new(px(0.), px(0.), color).spread_radius(px(spread));
+    element
+        .role(Role::Button)
+        .tab_index(0)
+        .cursor_pointer()
+        .focus_visible(move |s| {
+            // Separate the ring from a primary button of the same hue.
+            s.shadow(vec![
+                band(p.focus, p.focus_width + p.focus_offset),
+                band(p.bg, p.focus_offset),
+            ])
+        })
+}
+
+pub(super) fn menu_option(element: Stateful<Div>, p: Palette) -> Stateful<Div> {
+    motion::feedback(interactive(element, p), p.hover, p.pressed)
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .min_h(px(p.row_height))
+        .rounded(px(CONTROL_RADIUS))
+        .px(px(10.))
+        .active(move |s| s.bg(p.selected))
+}
+
+pub(crate) fn button(
+    id: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    p: Palette,
+    primary: bool,
+) -> Stateful<Div> {
+    button_enabled(id, text, p, primary, true)
+}
+
+pub(super) fn button_enabled(
+    id: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    p: Palette,
+    primary: bool,
+    enabled: bool,
+) -> Stateful<Div> {
+    let text = text.into();
+    let button = action_row(id)
+        .flex_none()
+        .justify_center()
+        .h(px(p.control_height))
+        .rounded(px(CONTROL_RADIUS))
+        .px(px(12.))
+        .gap(px(6.))
+        .whitespace_nowrap()
+        .text_size(text_length(BODY))
+        .line_height(text_length(18.))
+        .font_weight(FontWeight::MEDIUM);
+    if !enabled {
+        // Keep the outer builder available to callers. Only the label exposes
+        // a button node, with Kit's disabled flag and no focus stop.
+        let label = div()
+            .id("disabled-label")
+            .role(Role::Button)
+            .aria_label(text.clone())
+            .child(text)
+            .a11y_disabled(true);
+        return button
+            .bg(p.control)
+            .text_color(p.disabled)
+            .cursor_default()
+            .child(label);
+    }
+    let button = interactive(button, p).aria_label(text.clone());
+    let button = if primary {
+        // Darken behind a light label and brighten behind a dark one.
+        // Prism's accent hover can otherwise erase the resting contrast.
+        let hover = p.primary_tint.alpha(0.08);
+        let pressed = p.primary_tint.alpha(0.16);
+        motion::feedback(button, hover, pressed)
+            .bg(p.accent_fill)
+            .text_color(p.on_accent)
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(1.), p.shadow.opacity(0.55)).blur_radius(px(2.)),
+                BoxShadow::new(px(0.), px(1.), p.highlight.alpha(0.2)).inset(),
+            ])
+            .active(move |s| s.bg(p.accent_fill.blend(hover)))
+    } else {
+        motion::feedback(button, p.hover, p.pressed)
+            .bg(p.control)
+            .text_color(p.ink)
+            .active(move |s| s.bg(p.control.blend(p.hover)))
+    };
+    button.child(text)
+}
+
+pub(crate) fn icon_button(id: impl Into<SharedString>, name: &str, p: Palette) -> Stateful<Div> {
+    motion::feedback(interactive(action_row(id), p), p.hover, p.pressed)
+        .size(px(p.control_height))
+        .flex_none()
+        .justify_center()
+        .rounded_full()
+        .active(move |s| s.bg(p.selected))
+        .child(glyph(name, 16., p.ink))
+}

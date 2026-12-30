@@ -1,0 +1,91 @@
+# Exact upstream files. Revisions are from the locked archives except where noted.
+# objc2 LICENSE.md links MIT terms. MIT.txt is identical in AccessKit and SeaHash.
+# The two existing app supplements ship separately. Archive paths refer to entries in Rust.txt.
+[texts]
+"AccessKit-LICENSE.chromium" = "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308"
+"MIT.txt" = "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+"gpui-kit-0.13.0-Apache-2.0.txt" = "d1b0449e5478c574ba4f686c2656df7fe77d66821a61f8b6ed3378a58ed9a811"
+"lyon-MIT.txt" = "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e"
+"mac-0.1.1/README.md" = "8edb7a912d295acf1e1cfeafdd19a6813a63b301c7bbfda3c67f65509bd8d8cc"
+"objc2-LICENSE.md" = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+"objc2-MIT.txt" = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
+"pathfinder-MIT.txt" = "0621878e61f0d0fda054bcbe02df75192c28bde1ecc8289cbd86aeba2dd72720"
+"prism-ui-0.5.0-MIT.txt" = "fba4d5e6a23c3a5dff7167b4ec299477c7919e6e75afe46d74ca7c64c83fa5fb"
+"profiling-MIT.txt" = "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333"
+"rust-i18n-4.2.4/LICENSE" = "d6fde6c28ecbccfc7f6d97c0badbb14bbea2cc8f5e81a8c1537204bdfed9a6d5"
+"svg_fmt-MIT.txt" = "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1"
+"taffy-MIT.txt" = "f97daf1a0124413dccf399a4e6626b4b74acd05282f80b6d64ac82225650b77a"
+
+[packages]
+# https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-MIT
+# https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE.chromium
+"accesskit-0.24.1" = ["MIT.txt", "AccessKit-LICENSE.chromium"]
+# https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT
+# https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE.chromium
+"accesskit_consumer-0.38.0" = ["MIT.txt", "AccessKit-LICENSE.chromium"]
+"accesskit_macos-0.26.3" = ["MIT.txt", "AccessKit-LICENSE.chromium"]
+# https://raw.githubusercontent.com/madsmtm/objc2/b4167b582b2f75f9a1be75495c41b765344fd03c/LICENSE.md
+"block2-0.6.2" = ["objc2-LICENSE.md", "MIT.txt"]
+# https://raw.githubusercontent.com/madsmtm/objc2/8852b424193ca41602281b3d7540d7c8ed51e49a/LICENSE.md
+"dispatch2-0.3.1" = ["objc2-LICENSE.md", "MIT.txt"]
+# https://raw.githubusercontent.com/longbridge/gpui-kit/24bbe05a8345e463355792e6d070f2269aec2e7a/LICENSE-APACHE
+"gpui-kit-0.13.0" = ["gpui-kit-0.13.0-Apache-2.0.txt"]
+# https://raw.githubusercontent.com/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-MIT
+"lyon_geom-1.0.20" = ["lyon-MIT.txt"]
+# https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-MIT
+"lyon_path-1.0.19" = ["lyon-MIT.txt"]
+# Release matches the archive. README declares options but has no standalone terms.
+# https://raw.githubusercontent.com/reem/rust-mac/66afc663b68a65633ea165c742b5a9c6734581c2/README.md
+"mac-0.1.1" = ["mac-0.1.1/README.md", "MIT.txt"]
+# https://raw.githubusercontent.com/madsmtm/objc2/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt
+"objc-sys-0.3.5" = ["objc2-MIT.txt"]
+# https://raw.githubusercontent.com/madsmtm/objc2/5237cbf081d04ef75a1f6a207b4018e7c1ae7438/LICENSE.txt
+"objc2-0.5.3" = ["objc2-MIT.txt"]
+# https://raw.githubusercontent.com/madsmtm/objc2/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md
+"objc2-0.6.5" = ["objc2-LICENSE.md", "MIT.txt"]
+# https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt
+"objc2-app-kit-0.2.2" = ["objc2-MIT.txt"]
+# https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md
+"objc2-app-kit-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+"objc2-cloud-kit-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+"objc2-core-data-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+"objc2-core-foundation-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+"objc2-core-graphics-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+"objc2-core-image-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+"objc2-core-services-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+"objc2-core-text-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+"objc2-core-video-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+# https://raw.githubusercontent.com/madsmtm/objc2/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md
+"objc2-encode-4.1.0" = ["objc2-LICENSE.md", "MIT.txt"]
+# https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt
+"objc2-foundation-0.2.2" = ["objc2-MIT.txt"]
+# https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md
+"objc2-foundation-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+"objc2-metal-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+"objc2-quartz-core-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+"objc2-security-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+"objc2-uniform-type-identifiers-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+"objc2-user-notifications-0.3.2" = ["objc2-LICENSE.md", "MIT.txt"]
+# Upstream release verified against Cargo.toml.orig and every src file.
+# https://raw.githubusercontent.com/servo/pathfinder/1cd5966d3d7c3d395b6886d1ed63eb7b306f9be3/LICENSE-MIT
+"pathfinder_geometry-0.5.1" = ["pathfinder-MIT.txt"]
+# https://raw.githubusercontent.com/servo/pathfinder/c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0/LICENSE-MIT
+"pathfinder_simd-0.5.7" = ["pathfinder-MIT.txt"]
+# https://raw.githubusercontent.com/luisfarfan/prism-ui/7d401674afa8316e9d634fc535ae768f8c7edc69/LICENSE-MIT
+"prism-components-0.5.0" = ["prism-ui-0.5.0-MIT.txt"]
+"prism-materials-0.5.0" = ["prism-ui-0.5.0-MIT.txt"]
+"prism-motion-0.5.0" = ["prism-ui-0.5.0-MIT.txt"]
+"prism-platform-0.5.0" = ["prism-ui-0.5.0-MIT.txt"]
+"prism-tokens-0.5.0" = ["prism-ui-0.5.0-MIT.txt"]
+"prism-ui-0.5.0" = ["prism-ui-0.5.0-MIT.txt"]
+# https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT
+"profiling-1.0.18" = ["profiling-MIT.txt"]
+# https://raw.githubusercontent.com/longbridge/rust-i18n/5f3ea5ba03395f2f2908e3587e01788cfdfd3555/LICENSE
+"rust-i18n-support-4.2.4" = ["rust-i18n-4.2.4/LICENSE"]
+# Direct child of the release commit, adding the omitted MIT license.
+# https://gitlab.redox-os.org/redox-os/seahash/-/raw/3088c5c912b70b586d27bf553fbe964e025a2c89/LICENSE
+"seahash-4.1.0" = ["MIT.txt"]
+# https://raw.githubusercontent.com/nical/rust_debug/93f414cd572b5c2781df93dbdc068ed13443d05a/LICENSE
+"svg_fmt-0.4.5" = ["svg_fmt-MIT.txt"]
+# https://raw.githubusercontent.com/DioxusLabs/taffy/d0ab9cf7344d702d2d24774d31e5237bde989c14/LICENSE
+"taffy-0.16.1" = ["taffy-MIT.txt"]
