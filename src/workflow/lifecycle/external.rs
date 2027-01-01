@@ -156,7 +156,12 @@ fn reserve(
         let previous = db.meta(&name)?;
         if !previous.is_null() {
             ensure!(
-                valid && previous["target"] == target && previous["event"] == event,
+                valid
+                    && previous["id"] == id(rt, key)
+                    && previous["target"] == target
+                    && previous["event"] == event
+                    && previous["sha256"]
+                        == crate::workflow::semantics::local_notification().script_sha256,
                 "Notification key conflict"
             );
             return Ok((previous, false));
@@ -369,6 +374,17 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(20));
         }
+        let key = reservations[0]["data"]["hook_key"].as_str().unwrap();
+        let completed = audit(&rt, key)?;
+        assert_eq!(completed["id"], reservations[0]["data"]["notification"]);
+        assert_eq!(
+            fs::read_to_string(notification_path(&rt, key))?,
+            "local after_tool\n"
+        );
+        assert_eq!(dispatch(&rt, key, "local", "after_tool")?, completed);
+        let copied = record(&rt, "different-key");
+        rt.store.set_meta(&copied, &completed)?;
+        assert!(dispatch(&rt, "different-key", "local", "after_tool").is_err());
         rt.stop.store(true, std::sync::atomic::Ordering::Release);
         assert!(dispatch(&rt, "stopped", "local", "after_tool").is_err());
         assert_eq!(audit(&rt, "stopped")?["state"], "cancelled");
@@ -385,10 +401,7 @@ mod tests {
         assert_eq!(audit(&rt, "failed")?["state"], "failed");
         assert_eq!(fs::read_to_string(&output)?, "preserved");
         fs::remove_file(&output)?;
-        rt.store.set_meta(
-            &record(&rt, "interrupted"),
-            &json!({"state":"reserved","target":"local","event":"after_tool"}),
-        )?;
+        reserve(&rt, "interrupted", "local", "after_tool", |_| Ok(()))?;
         drop(rt);
         let rt = runtime(dir.path())?;
         for key in ["failed", "interrupted"] {

@@ -60,6 +60,44 @@ impl Request<'_> {
             parent.work_state != WorkState::Cancelled && parent.depth < u8::MAX,
             "Invalid source thread for agent hook"
         );
+        // The hook chain covers other hooks. Walk the persisted assignment
+        // ancestry too, so a delegation followed by a hook cannot reset limits.
+        let caller = string(self.context, "workflow_role")?;
+        if self.phase == PHASE {
+            // A before_agent hook runs before its parent records pi_session.
+            // The scheduler has already bound the child role and session.
+            let owned: bool = db.scalar(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE kind='workflow_hook_agent_started'
+                 AND task_id=?1 AND revision=?2 AND data->>'orch_node_id'=?3
+                 AND data->>'session_id'=?4 AND data->>'role'=?5)",
+                (
+                    &task.id,
+                    task.revision,
+                    &parent.node_id,
+                    string(self.context, "session_id")?,
+                    caller,
+                ),
+            )?;
+            ensure!(owned, "Hook caller does not own the source session");
+        } else if parent.parent_id.is_some() {
+            ensure!(
+                crate::workflow::threads::workflow_role(db, task, &parent)?.as_deref()
+                    == Some(caller),
+                "Hook source role does not own the parent thread"
+            );
+        } else {
+            let role = match self.phase {
+                "before_workflow" | "after_workflow" => {
+                    Some(string(task_definition(task)?, "entry")?.to_owned())
+                }
+                phase => crate::workflow::roles::resolve(task, phase, self.context)?,
+            };
+            ensure!(
+                role.as_deref() == Some(caller),
+                "Hook caller does not own the source phase"
+            );
+        }
+        crate::workflow::roles::check_self_call(db, task, Some(&parent), self.role)?;
         let node = dag::upsert_research_node(
             db,
             task,

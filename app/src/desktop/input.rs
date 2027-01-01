@@ -133,7 +133,7 @@ impl Owner {
 impl Editor {
     fn current(&self, model: &Model, key: Key) -> bool {
         Owner::current(model, key).as_ref() == Some(&self.owner)
-            && self.committed == model.value(key)
+            && self.committed == model.editor_value(key)
     }
 
     fn commit(&mut self, model: &mut Model, key: Key, changed: bool, cx: &App) -> bool {
@@ -227,7 +227,9 @@ fn subscriptions<M: InputModeKind>(
             editor.selection = selection(&state, cx);
             if key == Key::Message {
                 let refresh = previous != editor.selection;
-                if !super::prediction::eligible(&editor.committed, editor.selection.clone()) {
+                if state.read(cx).selections().len() != 1
+                    || !super::prediction::eligible(&editor.committed, editor.selection.clone())
+                {
                     this.cancel_prediction(cx);
                 }
                 this.check_quick(cx);
@@ -354,7 +356,7 @@ impl Desktop {
             return div().into_any_element();
         };
         let template_height = self.template_height(key, window);
-        let value = self.model.value(key);
+        let value = self.model.editor_value(key);
         if !self.inputs.0.get(&key).is_some_and(|e| {
             e.owner == owner
                 && e.committed == value

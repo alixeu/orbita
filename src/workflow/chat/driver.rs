@@ -47,11 +47,13 @@ impl Budget {
             .is_some_and(|(_, s)| s.flag().load(Ordering::Acquire))
     }
 
-    fn stream(&self, thread: &str, run: &Run) -> Option<&ChatStream> {
-        self.stream
-            .as_ref()
-            .filter(|(id, _)| id == thread || run.member.as_ref().is_some_and(|m| m.direct))
-            .map(|(_, s)| s)
+    fn stream(&self, thread: &str, run: &Run) -> Option<ChatStream> {
+        let (root, stream) = self.stream.as_ref()?;
+        if let Some(member) = run.member.as_ref().filter(|m| m.direct) {
+            Some(stream.assistant(thread, member))
+        } else {
+            (root == thread).then(|| stream.clone())
+        }
     }
 
     fn load(repo: &Path) -> Result<Self> {
@@ -70,12 +72,19 @@ impl Budget {
     }
 }
 
-// Keep Pi execution and host acceptance separate. No arguments, output, IDs or
-// model-generated text enter the display record.
-fn work_tools(db: &Db<'_>, thread: &str, run: &str, completed: &Value) -> Result<Vec<Value>> {
+// Keep Pi execution and host acceptance separate. Project only the operator's
+// plan and output sizes, never raw arguments, tool output or transport IDs.
+fn work_tools(
+    db: &Db<'_>,
+    thread: &str,
+    run: &str,
+    completed: &Value,
+    stream: Option<&ChatStream>,
+) -> Result<Vec<Value>> {
     let mut receipts: Vec<Value> = db.column(
         "SELECT json_object('id',json_extract(data,'$.call_id'),'parent',json_extract(data,'$.parent_call_id'),
-            'name',json_extract(data,'$.name')) FROM events WHERE kind='chat_tool' AND run_id=?1
+            'name',json_extract(data,'$.name'),
+            'plan',CASE WHEN json_extract(data,'$.name')='update_plan' THEN json_extract(data,'$.result.plan') END) FROM events WHERE kind='chat_tool' AND run_id=?1
             AND json_extract(data,'$.thread_id')=?2 ORDER BY id", params![run,thread])?;
     // Children finish before the script. Group by parent even for interleaved scripts.
     let mut children = std::collections::HashMap::<&str, Vec<&Value>>::new();
@@ -98,25 +107,34 @@ fn work_tools(db: &Db<'_>, thread: &str, run: &str, completed: &Value) -> Result
         let receipt = receipts.iter().position(|r| {
             r["id"] == call["id"] && r["parent"] == call["parent"] && r["name"] == call["name"]
         });
-        if let Some(index) = receipt {
-            receipts.remove(index);
+        let receipt = receipt.map(|index| receipts.remove(index));
+        let mut row = work_tool(call, receipt.as_ref());
+        if let Some(bytes) = call["id"].as_str().and_then(|id| stream?.output_bytes(id)) {
+            row["output_bytes"] = json!(bytes);
         }
-        rows.push(work_tool(call, receipt.is_some()));
+        rows.push(row);
     }
-    rows.extend(receipts.iter().map(|call| work_tool(call, true)));
+    rows.extend(receipts.iter().map(|call| work_tool(call, Some(call))));
     Ok(rows)
 }
 
-fn work_tool(call: &Value, accepted: bool) -> Value {
-    let name = call["name"]
+fn display_tool_name(value: &Value) -> &str {
+    value
         .as_str()
         .filter(|name| {
-            *name == "codemode"
+            crate::pi::NATIVE_TOOLS.contains(name)
                 || crate::workflow::semantics::catalog()
                     .is_ok_and(|catalog| catalog.contains_key(*name))
         })
-        .unwrap_or("tool");
-    json!({"name":name,"status":call["status"],"nested":call["parent"].is_string(),"accepted":accepted})
+        .unwrap_or("tool")
+}
+
+fn work_tool(call: &Value, receipt: Option<&Value>) -> Value {
+    let mut row = json!({"name":display_tool_name(&call["name"]),"status":call["status"],"nested":call["parent"].is_string(),"accepted":receipt.is_some()});
+    if let Some(plan) = receipt.and_then(|r| r["plan"].as_array()) {
+        row["plan"] = json!(plan);
+    }
+    row
 }
 
 fn validated_model(model: Option<&str>) -> Result<Option<&str>> {
@@ -313,6 +331,7 @@ impl Chat {
                 break;
             };
             let stream = budget.stream(thread, &run);
+            let stream = stream.as_ref();
             let (result, elapsed) = self.execute(thread, &run, budget, stream);
             let (settled, again) = self.settle(thread, &run, direct, stream, result, elapsed)?;
             output = Some(settled);
@@ -335,7 +354,7 @@ impl Chat {
 
         if let Some(stream) = stream {
             // A single foreground turn can span several Pi runs.
-            stream.take_preview();
+            stream.begin_run();
         }
         let result = if invited && stream.is_some_and(|s| s.flag().load(Ordering::Acquire)) {
             Err(anyhow::anyhow!("Execution was interrupted."))
@@ -356,6 +375,7 @@ impl Chat {
         elapsed: u128,
     ) -> Result<(Value, bool)> {
         let invited = run.member.as_ref().is_some_and(|m| m.direct);
+        let mut receipt = None;
         let again = self.store.write(|db| {
             if let Ok(output) = &mut result {
                 let tools = output
@@ -369,7 +389,8 @@ impl Chat {
                         "chat_work",
                         json!({
                             "elapsed_ms":elapsed, "continued":!run.user_input,
-                            "tools":work_tools(db,thread,&run.id,&tools)?,
+                            "tools":work_tools(db,thread,&run.id,&tools,stream)?,
+                            "progress":stream.map(ChatStream::progress).unwrap_or_default(),
                             "usage":output["usage"]
                         }),
                     )?;
@@ -391,11 +412,22 @@ impl Chat {
                 if invited {
                     let state = Thread::for_run(db, thread, &run.id)?;
                     cancel_invitation(db, &state, run.user_input)?;
+                    receipt = Some(("cancelled".to_owned(), None));
                     return Ok(false);
                 }
             }
-            finish(db, thread, &run.id, &result, direct)
+            let again = finish(db, thread, &run.id, &result, direct)?;
+            if invited && stream.is_some() {
+                let state = Thread::load(db, thread)?;
+                let task = db.get(state.task_id.as_deref().context("Missing invited task.")?)?;
+                let text = task.data.get("result").and_then(|v| v["text"].as_str());
+                receipt = Some((task.phase, text.map(str::to_owned)));
+            }
+            Ok(again)
         })?;
+        if let (Some(stream), Some((phase, text))) = (stream, receipt) {
+            stream.settled(phase, text.as_deref());
+        }
         let mut settled = result?;
         settled["user_input"] = json!(run.user_input);
         Ok((settled, again))
@@ -423,12 +455,10 @@ impl Chat {
         std::thread::scope(|scope| {
             let workers: Vec<_> = runs
                 .iter()
-                .enumerate()
-                .map(|(index, (id, run))| {
+                .map(|(id, run)| {
                     scope.spawn(move || {
                         let stream = budget.stream(id, run);
-                        let sibling = stream.filter(|_| index != 0).map(ChatStream::sibling);
-                        let stream = sibling.as_ref().or(stream);
+                        let stream = stream.as_ref();
                         let (result, elapsed) = self.execute(id, run, budget, stream);
                         // Journal replies as they settle, independently of recipient order.
                         let settled = self.settle(id, run, false, stream, result, elapsed);
@@ -563,7 +593,7 @@ impl Chat {
                 }
             }
         }
-        self.store.read(|db| history(db, thread))
+        self.projected_history(thread)
     }
 
     pub(super) fn turn(
@@ -604,7 +634,7 @@ impl Chat {
         })?;
         let mut updates = Ok(Vec::new());
         if !new && self.store.meta(&format!("chat_handoff:{thread}"))? == true {
-            updates = match handoff::updates(&self.repo, thread) {
+            updates = match handoff::updates_in(&self.repo, thread, &self.home) {
                 Ok(changes) => Ok(self.record_updates(thread, changes, "update")?),
                 Err(error) => Err(error),
             };
@@ -620,7 +650,7 @@ impl Chat {
         } else {
             None
         };
-        let mut output = self.store.read(|db| history(db, thread))?;
+        let mut output = self.projected_history(thread)?;
         match updates {
             Ok(fresh) if !fresh.is_empty() => output["workflow_updates"] = Value::Array(fresh),
             Err(error) => output["workflow_error"] = json!(crate::redact(&format!("{error:#}"))),

@@ -9,6 +9,7 @@ pub(super) fn setup(repo: &Path) -> Result<Chat> {
     private_directory(&store.directory.join("sessions"))?;
     Ok(Chat {
         repo: repo.to_owned(),
+        home: repo.to_owned(),
         store,
         invoke: fake,
     })
@@ -421,7 +422,7 @@ fn library_team_freezes_project_aliases_without_advertising_them_to_agents() -> 
     let snapshot = crate::workflow::config::inline(Path::new("team.json"),&json!({
         "name":"Group","entry":"first","roles":{
             "first":{"name":"One","prompt":"private","model":"review","tools":{"read":"private guidance"}},
-            "second":{"prompt":"private","model":"review","thinking":"off","tools":{}},
+            "second":{"prompt":"private","model":"review","thinking":"off","tools":{"edit":"private edit guidance"}},
             "third":{"prompt":"private","tools":{}}
         }
     }).to_string())?;
@@ -440,10 +441,15 @@ fn library_team_freezes_project_aliases_without_advertising_them_to_agents() -> 
     let roles = &initial["team"]["roles"];
     assert_eq!(
         roles[0],
-        json!({"id":"first","name":"One","model":"fixture/role","thinking":"low"})
+        json!({"id":"first","name":"One","model":"fixture/role","thinking":"low","access":"read_only"})
     );
     assert_eq!(roles[1]["thinking"], "off");
-    assert_eq!(roles[2], json!({"id":"third","name":"third"}));
+    assert_eq!(roles[1]["access"], "write");
+    assert_eq!(
+        roles[2],
+        json!({"id":"third","name":"third","access":"reply"})
+    );
+    assert!(!roles.to_string().contains("private"));
     fs::write(
         &settings,
         "[pi.agents.review]\nmodel='fixture/changed'\nthinking='high'\n",
@@ -982,6 +988,8 @@ fn chat_team_is_explicit_and_reopened_assistants_keep_their_instructions() -> Re
     let chat = setup(temp.path())?;
     let first = chat.turn(Some(owner), None, Some("pick expert"), None, false)?;
     assert_eq!(first["team"], initial["team"]);
+    // Older template members omit tools, which enables the default native catalog.
+    assert_eq!(first["team"]["roles"][0]["access"], "shell");
     assert_eq!(first["tasks"][0]["role_name"], "Reviewer");
     let child = string(&first["tasks"][0], "thread_id")?;
     assert!(chat.set_team(Some(child), None).is_err());
@@ -1367,6 +1375,206 @@ fn promoted_report_rejects_corrupt_receipts_and_accepts_legacy_messages() -> Res
     })
 }
 
+fn handoff_chat(repo: &Path, home: &Path) -> Result<Chat> {
+    fs::create_dir(repo)?;
+    crate::test_support::init_repo(repo)?;
+    fs::write(
+        repo.join(".loop.toml"),
+        "[project]\nallowed_paths=['src/**']\n[checks.test]\nargv=['true']\n",
+    )?;
+    Chat::open_in(repo, home)
+}
+
+#[test]
+fn source_history_projects_an_ordinary_handoff_without_rewriting_the_quote() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let home = root.join("home");
+    let repo = root.join("repo");
+    let chat = handoff_chat(&repo, &home)?;
+    let thread = start(&chat)?;
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workflows/brainstorming.yaml");
+    let reply = id();
+    let brief = format!("# Quoted reply · {thread} · {reply}\nOriginal answer");
+    let (rt, receipt) = handoff::launch(&repo, &thread, &brief, &path, false, &home, |_| {
+        chat.store.write(|db| {
+            let state = Thread::root(db, &thread)?;
+            db.set_meta(&format!("chat_handoff:{thread}"), &json!(true))?;
+            for message in [
+                json!({"role":"assistant","message_id":reply,"text":"Original answer"}),
+                json!({"role":"user","message_id":id(),"text":brief}),
+                json!({"role":"user","message_id":id(),"text":brief,"workflow":path}),
+            ] {
+                state.event(db, "chat_message", message)?;
+            }
+            Ok(())
+        })
+    })?;
+    let task = string(&receipt, "task_id")?.to_owned();
+    chat.record_updates(&thread, vec![receipt.clone()], "task")?;
+    let original = chat.store.read(|db| history(db, &thread))?;
+    rt.store.write(|db| {
+        let queued = db.get(&task)?;
+        db.test_transition(
+            &queued,
+            "done",
+            "workflow_ended",
+            queued.data.clone(),
+            json!({}),
+        )?;
+        Ok(())
+    })?;
+    assert!(rt.store.get(&task)?.terminal());
+    let view = source_history_in(&repo, &home, &thread, &thread)?;
+    assert_eq!(view["related_workflows"][0]["phase"], "done");
+    assert_eq!(view["messages"], original["messages"]);
+    assert_eq!(view["messages"][1]["text"], brief);
+    let quote =
+        |row: &Value, owner: &str| workflow_reply_quote(owner, row["workflow"].is_string(), &brief);
+    assert_eq!(quote(&view["messages"][1], &thread), None);
+    assert_eq!(quote(&view["messages"][2], &id()), None);
+    assert_eq!(
+        quote(&view["messages"][2], &thread),
+        Some((reply.as_str(), "Original answer"))
+    );
+    assert_eq!(chat.store.read(|db| history(db, &thread))?, original);
+
+    // A refresh error after committing the team must not invite a second save.
+    rt.store
+        .write(|db| db.set_meta("project_root", &json!(root)))?;
+    let saved = chat.set_team(Some(&thread), None)?;
+    assert!(saved["workflow_error"].is_string());
+    assert!(saved["related_workflows"][0]["phase"].is_null());
+    assert_eq!(saved["messages"], original["messages"]);
+
+    // Even a copied chat receipt with the same IDs cannot import the phase
+    // from a different project or register this checkout on a read.
+    let other = root.join("other");
+    let copied = handoff_chat(&other, &home)?;
+    copied.store.write(|db| {
+        Thread::create(db, &other, thread.clone())?.save(db)?;
+        db.set_meta(&format!("chat_handoff:{thread}"), &json!(true))
+    })?;
+    copied.record_updates(&thread, vec![receipt], "task")?;
+    let isolated = source_history_in(&other, &home, &thread, &thread)?;
+    assert_eq!(isolated["related_workflows"][0]["task_id"], task);
+    assert!(isolated["related_workflows"][0]["phase"].is_null());
+    assert!(!other.join(".git/pi-loop-id").exists());
+    Ok(())
+}
+
+#[test]
+fn source_history_reads_current_todo_without_recording_a_turn() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let home = root.join("home");
+    let repo = root.join("repo");
+    let chat = handoff_chat(&repo, &home)?;
+    let thread = start(&chat)?;
+    chat.store.write(|db| {
+        let mut state = Thread::root(db, &thread)?;
+        state.plan = vec![json!({"step":"build","status":"pending"})];
+        state.save(db)?;
+        db.set_meta(&format!("chat_handoff:{thread}"), &json!(true))
+    })?;
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workflows/brainstorming.yaml");
+    let item = json!({"index":0,"step":"build","boundary":0});
+    let launch = |previous: Option<(&str, i64)>| {
+        let (rt, receipt) = handoff::launch_intent(
+            &repo,
+            &thread,
+            "brief",
+            &path,
+            false,
+            &home,
+            handoff::Intent::Todo(&item, previous),
+            |_| Ok(()),
+        )?;
+        let task = rt.store.get(string(&receipt, "task_id")?)?;
+        chat.record_updates(&thread, vec![receipt], "task")?;
+        Ok::<_, anyhow::Error>((rt, task))
+    };
+    let read = || source_history_in(&repo, &home, &thread, &thread);
+    let stored = || {
+        chat.store.read(|db| {
+            let count: i64 = db.scalar("SELECT count(*) FROM events", [])?;
+            Ok((history(db, &thread)?, count))
+        })
+    };
+    let (rt, first) = launch(None)?;
+    let before_stop = stored()?;
+    rt.stop_workflow(&first.id, first.revision)?;
+    let stopped = read()?;
+    assert_eq!(stopped["related_workflows"][0]["phase"], "cancelled");
+    assert_eq!(stopped["plan"][0]["status"], "pending");
+    assert_eq!(stored()?, before_stop);
+
+    let (rt, retry) = launch(Some((&first.id, first.revision)))?;
+    let original = stored()?;
+    for phase in ["failed", "done"] {
+        rt.store.write(|db| {
+            db.execute("UPDATE tasks SET phase=? WHERE id=?", [phase, &retry.id])?;
+            Ok(())
+        })?;
+        let view = read()?;
+        assert_eq!(view["related_workflows"][0]["task_id"], retry.id);
+        assert_eq!(view["related_workflows"][0]["phase"], phase);
+        let status = if phase == "done" {
+            "completed"
+        } else {
+            "pending"
+        };
+        assert_eq!(view["plan"], json!([{"step":"build","status":status}]));
+        assert_eq!(view["messages"], original.0["messages"]);
+        assert_eq!(read()?, view);
+        assert_eq!(stored()?, original);
+        let saved = chat.set_team(Some(&thread), None)?;
+        assert_eq!(saved["plan"], view["plan"]);
+        assert_eq!(saved["related_workflows"], view["related_workflows"]);
+        assert_eq!(saved["messages"], original.0["messages"]);
+        assert_eq!(stored()?.1, original.1);
+    }
+    // Replacing a plan item and restoring the same text starts a new item.
+    chat.store.write(|db| {
+        let mut state = Thread::root(db, &thread)?;
+        for step in ["replacement", "build"] {
+            state.version += 1;
+            state.plan[0]["step"] = json!(step);
+            state.event(
+                db,
+                "chat_tool",
+                json!({"name":"update_plan","result":{"version":state.version,"plan":state.plan}}),
+            )?;
+        }
+        state.save(db)
+    })?;
+    assert_eq!(read()?["plan"][0]["status"], "pending");
+
+    // A stopped root remains navigable only through its own unique handoff.
+    rt.store.write(|db| {
+        let task = db.get(&first.id)?;
+        let source = || rt.workflow_source_thread_in(db, &task);
+        assert_eq!(source()?.as_deref(), Some(thread.as_str()));
+        let binding = db
+            .event_bodies(&first.id, None, "workflow_handoff", 1)?
+            .remove(0);
+        for field in ["project_id", "source_thread", "source_dir"] {
+            let mut changed = binding.clone();
+            changed[field] = json!(id());
+            db.execute(
+                "UPDATE events SET data=? WHERE task_id=? AND kind='workflow_handoff'",
+                params![changed, first.id],
+            )?;
+            assert_eq!(source()?, None);
+        }
+        db.event("workflow_handoff", binding, Some(&task), None)?;
+        assert!(source().is_err());
+        Ok(())
+    })
+}
+
 #[test]
 fn source_history_is_read_only_and_scoped_to_the_project_and_root() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -1402,6 +1610,29 @@ fn source_history_is_read_only_and_scoped_to_the_project_and_root() -> Result<()
     assert!(read(root, &other).is_err());
     assert!(read(child, child).is_err());
     assert!(read(child, root).is_err());
+    let activity = |dir: &Path, ids: &[String]| activity::latest_messages_in(dir, &home, ids);
+    let known = [root.to_owned(), other.clone(), id()];
+    let times = activity(&repo, &known)?;
+    assert_eq!(times.len(), 1);
+    assert!(times[root] > 0 && times[root] <= now());
+    assert!(activity(&repo, &[child.to_owned()]).is_err());
+    assert!(activity(&home, &known).is_err());
+    chat.store.write(|db| {
+        let mut second = Thread::root(db, &other)?;
+        second.message(db, "user", "first", json!({}))?;
+        second.message(db, "assistant", "latest", json!({}))?;
+        db.execute(
+            "UPDATE events SET created_at=CASE json_extract(data,'$.role')
+             WHEN 'user' THEN 200 ELSE 100 END WHERE kind='chat_message'
+             AND json_extract(data,'$.thread_id')=?",
+            [&other],
+        )?;
+        Ok(())
+    })?;
+    let refreshed = activity(&repo, &known)?;
+    assert_eq!(refreshed.len(), 2);
+    assert_eq!(refreshed[root], times[root]);
+    assert_eq!(refreshed[&other], 100);
     assert!(source_history_in(&home, &home, root, child).is_err());
     assert_eq!(fs::read_dir(home.join("chats"))?.count(), 1);
 
@@ -1481,6 +1712,18 @@ fn independent_delegation_replays_and_reports_exactly_once() -> Result<()> {
     assert_eq!(tasks[0].spec["task"], "check");
     assert_eq!(tasks[0].phase, "completed");
     let child = string(&tasks[0].data, "thread_id")?;
+    chat.store.read(|db| {
+        let root = Thread::root(db, &thread)?;
+        let list = root.list(db, &json!({"query":"independent"}))?;
+        assert_eq!(list["threads"][0]["thread_id"], child);
+        assert_eq!(list["threads"][0]["title"], "Independent check");
+        let detail = root.read(db, &json!({"thread_id":child,"view":"messages"}))?;
+        assert_eq!(detail["title"], "Independent check");
+        let history = display_history(db, root.related(db, child)?)?;
+        assert_eq!(history["title"], "Independent check");
+        assert_eq!(history["task_id"], tasks[0].id);
+        Ok(())
+    })?;
     assert!(
         chat.turn(Some(child), None, Some("first"), None, false)
             .is_err()

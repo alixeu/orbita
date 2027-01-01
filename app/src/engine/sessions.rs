@@ -5,9 +5,29 @@ pub use orbita::workflow::chat::{InvitationContext, todo_links};
 use serde_json::Value;
 use std::path::Path;
 
+// Keep the public plan rows unchanged. Only bind identities from this same
+// snapshot, and let older history remain readable without dispatch authority.
+fn decode_chat(mut snapshot: Value) -> Result<Chat> {
+    let boundaries = snapshot["todo_boundaries"].take();
+    let mut chat: Chat = serde_json::from_value(snapshot)?;
+    let boundaries = boundaries.as_array().filter(|b| b.len() == chat.plan.len());
+    for (index, row) in chat.plan.iter_mut().enumerate() {
+        row["boundary"] = boundaries.map_or(Value::Null, |values| values[index].clone());
+    }
+    Ok(chat)
+}
+
 pub fn source_history(dir: &Path, root: &str, source: &str) -> Result<Chat> {
     let history = chat::source_history(dir, root, source).context("无法读取来源会话。")?;
-    Ok(serde_json::from_value(history)?)
+    decode_chat(history)
+}
+
+pub fn latest_messages(
+    dir: &Path,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, i64>> {
+    anyhow::ensure!(dir.canonicalize()? == dir, "项目目录已更改。");
+    chat::latest_messages(dir, ids)
 }
 
 pub fn team_template(path: &Path) -> Result<Value> {
@@ -20,7 +40,7 @@ pub fn set_team(
     selection: Option<(&Value, &[String])>,
 ) -> Result<Chat> {
     let history = chat::set_team(dir, thread, selection).context("无法更新会话团队。")?;
-    Ok(serde_json::from_value(history)?)
+    decode_chat(history)
 }
 
 pub fn set_library_team(
@@ -31,7 +51,7 @@ pub fn set_library_team(
 ) -> Result<Chat> {
     let history =
         chat::set_library_team(dir, thread, snapshot, ids).context("无法应用协作库成员。")?;
-    Ok(serde_json::from_value(history)?)
+    decode_chat(history)
 }
 
 pub enum Reply {
@@ -60,7 +80,7 @@ pub fn turn(
 ) -> Result<Reply> {
     // Reserve a thread so a failed first send can resume persisted input.
     let new: Option<Chat> = if id.is_none() {
-        Some(serde_json::from_value(chat::turn(
+        Some(decode_chat(chat::turn(
             dir, None, None, None, None, false,
         )?)?)
     } else {
@@ -87,8 +107,8 @@ pub fn turn(
         Input::Resume => stream.turn(dir, thread, model, None, None, suggest),
     };
     match result {
-        Ok(ChatOutcome::Completed(data)) => Ok(Reply::Turn(serde_json::from_value(data)?, None)),
-        Ok(ChatOutcome::Stopped(data)) => Ok(Reply::Stopped(serde_json::from_value(data)?)),
+        Ok(ChatOutcome::Completed(data)) => Ok(Reply::Turn(decode_chat(data)?, None)),
+        Ok(ChatOutcome::Stopped(data)) => Ok(Reply::Stopped(decode_chat(data)?)),
         Err(error) => match new {
             Some(chat) => Ok(Reply::Turn(chat, Some(error))),
             None => Err(error),

@@ -39,9 +39,8 @@ impl Live {
     pub(super) fn reset(&mut self) {
         self.pan = (0., 0.);
         self.zoom = 0.;
-        self.selected = None;
+        self.center_inspected = false;
         self.hover = None;
-        self.inspect = None;
         self.drag = None;
         self.hook_menu = None;
     }
@@ -107,7 +106,7 @@ impl Live {
         (z, (offset_x + self.pan.0, offset_y + self.pan.1))
     }
     fn focus_branch(&mut self, rect: Rect) {
-        self.selected = None;
+        self.center_inspected = false;
         self.zoom = 1.18_f32.max(self.fit);
         self.pan = (
             -rect.cx() * self.zoom,
@@ -116,7 +115,7 @@ impl Live {
     }
     fn pan_by(&mut self, delta: Point<Pixels>) {
         if delta.x != px(0.) || delta.y != px(0.) {
-            self.selected = None;
+            self.center_inspected = false;
             self.pan.0 += f32::from(delta.x);
             self.pan.1 += f32::from(delta.y);
         }
@@ -165,14 +164,19 @@ impl Desktop {
                 ..r
             }
         };
-        if self.live.inspect.is_none() {
-            self.live.selected = None;
-        }
-        let focus = self
+        let inspected = self
             .live
-            .selected
+            .inspect
             .as_ref()
-            .and_then(|target| nodes.iter().position(|n| &n.id == target))
+            .and_then(|id| nodes.iter().position(|n| &n.id == id));
+        let hover = self
+            .live
+            .hover
+            .as_ref()
+            .filter(|_| self.live.inspect.is_none())
+            .and_then(|id| nodes.iter().position(|n| &n.id == id));
+        let focus = inspected
+            .filter(|_| self.live.center_inspected)
             .filter(|&i| graph.cards[i].w > 0.)
             .map(relative_card);
         let (z, origin) = self.live.transform(graph.w, graph.h, (w, h), focus);
@@ -244,12 +248,6 @@ impl Desktop {
                 }
             })));
         }
-        let hover = nodes
-            .iter()
-            .position(|n| self.live.inspect.is_none() && Some(&n.id) == self.live.hover.as_ref());
-        let inspected = nodes
-            .iter()
-            .position(|n| self.live.inspect.as_ref() == Some(&n.id));
         let path = hover
             .or(inspected)
             .map(|i| graph.path(i))
@@ -326,6 +324,7 @@ impl Desktop {
         let dark = cx.prism().is_dark();
         let mut cards = div().absolute().size_full();
         let mut menu_anchor = None;
+        let mut portraits = std::collections::HashMap::new();
         for &i in &lanes.rows {
             let n = &nodes[i];
             let r = scale(graph.cards[i]);
@@ -333,7 +332,13 @@ impl Desktop {
             let arrival = self.live.arrival(&n.id);
             if let Some(j) = graph.parents[i] {
                 let parent = scale(graph.cards[j]);
-                let color = if upstream[i] { p.accent } else { p.muted };
+                let color = if upstream[i] {
+                    p.accent
+                } else if !ended && matches!(n.status.as_str(), "done" | "failed" | "waiting") {
+                    status(&n.status, p).2
+                } else {
+                    p.muted
+                };
                 let lane = is_lane[i];
                 wires.push(Wire {
                     from: parent,
@@ -360,13 +365,22 @@ impl Desktop {
                 || selected
                 || selected_hook.is_some()
                 || self.live.hook_menu.as_ref() == Some(&n.id);
-            let face = self.model.recording_face(&n.role);
+            let face = *portraits
+                .entry(n.role.as_str())
+                .or_insert_with(|| self.model.recording_face(&n.role));
             let edge = if focus {
                 p.focus
             } else if lanes.activated[i] {
                 p.accent
-            } else if !ended && matches!(n.status.as_str(), "failed" | "interrupted") {
-                status(&n.status, p).2
+            } else if !ended
+                && matches!(
+                    n.status.as_str(),
+                    "failed" | "interrupted" | "waiting" | "error" | "done"
+                )
+            {
+                status(&n.status, p)
+                    .2
+                    .opacity(if n.status == "done" { 0.50 } else { 0.9 })
             } else if root {
                 p.accent.opacity(0.36)
             } else {
@@ -381,9 +395,10 @@ impl Desktop {
             };
             let hooks = &lanes.hooks[i];
             let marker_side = (24. * z).max(18.).min(r.h * 0.5);
+            let show_status = records::status_icon_visible(n, ended);
             let controls = if !hooks.is_empty() {
                 marker_side
-            } else if !ended {
+            } else if show_status {
                 16. * z
             } else {
                 0.
@@ -427,7 +442,7 @@ impl Desktop {
                 .justify_center()
                 .px(px(padding))
                 .overflow_hidden()
-                .rounded(px(14. * z))
+                .rounded(px(18. * z))
                 .bg(if focus {
                     p.card.blend(p.accent_fill.opacity(0.10))
                 } else if dim {
@@ -442,7 +457,8 @@ impl Desktop {
                         p.shadow.opacity(0.52)
                     };
                     s.shadow(vec![
-                        BoxShadow::new(px(0.), px(2. * z), tint).blur_radius(px(8. * z)),
+                        BoxShadow::new(px(0.), px(1.), p.ink.opacity(0.10)).inset(),
+                        BoxShadow::new(px(0.), px(3. * z), tint).blur_radius(px(10. * z)),
                     ])
                 })
                 .border(px(border))
@@ -481,24 +497,6 @@ impl Desktop {
             if n.attempt > 1 {
                 summary.push_str(&format!("\n第{}次", n.attempt));
             }
-            let data = facts.ids[i].execution();
-            if let Some(tokens) = data["tokens"].as_u64() {
-                let scope = if data["partial"] == true {
-                    "已报告"
-                } else {
-                    "合计"
-                };
-                summary.push_str(&format!("\n{scope} {tokens} Token"));
-                if let Some(read) = data["cache_read"].as_u64() {
-                    summary.push_str(&format!(" · 缓存读取 {read}"));
-                }
-            }
-            if let (Some(used), Some(window)) = (
-                data["context_tokens"].as_u64(),
-                data["context_window"].as_u64(),
-            ) {
-                summary.push_str(&format!("\n上下文 {used} / {window}"));
-            }
             for &j in hooks {
                 summary.push('\n');
                 summary.push_str(&facts.hook_summary(j, nodes));
@@ -506,20 +504,34 @@ impl Desktop {
             card = card
                 .aria_label(summary.clone())
                 .when(self.live.hook_menu.is_none(), |s| {
-                    s.tooltip(timeline::tooltip(summary))
+                    s.hoverable_tooltip(move |window, cx| {
+                        let summary = summary.clone();
+                        gpui_component::tooltip::Tooltip::element(move |window, _| {
+                            let viewport = window.viewport_size();
+                            col()
+                                .id("execution-hover-summary")
+                                .w(px(328.).min(viewport.width * 0.75))
+                                .max_h(px(360.).min(viewport.height * 0.7))
+                                .overflow_y_scroll()
+                                .py_2()
+                                .child(label(summary.clone(), CAPTION, p.ink).flex_none())
+                        })
+                        .build(window, cx)
+                    })
                 });
 
-            // Keep usage separate from the identity column so a marker never
-            // truncates the context figure. At overview scale retain only lines
-            // that fit intact. Hover, focus and AX always carry the full record.
-            let metrics = facts.ids[i].metrics();
+            let usage = facts.ids[i]
+                .card_metrics()
+                .map(|(tokens, rest)| match rest {
+                    Some(rest) => format!("{tokens} · {rest}"),
+                    None => tokens,
+                });
             let unit = z.max(0.8 / text_scale);
-            let usage_size = if metrics.is_empty() || r.h < 50. {
-                0.
-            } else {
-                let preferred = (12. * unit).min(14. * z / text_scale);
-                preferred * (inner / measure(&metrics, preferred).max(1.)).min(1.)
-            };
+            let preferred = (12. * unit).min(14. * z / text_scale);
+            let usage_room = (inner - if hooks.is_empty() { 0. } else { marker_side }).max(1.);
+            let usage_size = usage.as_ref().map_or(0., |text| {
+                preferred * (usage_room / measure(text, preferred).max(1.)).min(1.)
+            });
             let show_usage = usage_size * text_scale >= 8.5;
             let usage_height = if show_usage {
                 usage_size * text_scale * 1.45
@@ -568,7 +580,9 @@ impl Desktop {
                         .flex_none()
                         .w(px(controls))
                         .items_center()
-                        .when(!ended, |s| s.child(timeline::activity_icon(n, 16. * z, p)))
+                        .when(show_status, |s| {
+                            s.child(timeline::activity_icon(n, 16. * z, p))
+                        })
                         .when(!hooks.is_empty(), |s| s.child(div().h(px(marker_side)))),
                 );
             }
@@ -580,13 +594,18 @@ impl Desktop {
                     identity.into_any_element()
                 })
                 .when(show_usage, |s| {
-                    s.child(
-                        label(metrics, usage_size, p.muted)
-                            .text_center()
-                            .whitespace_nowrap(),
-                    )
+                    let line = row()
+                        .w(px(usage_room))
+                        .h(px(usage_height))
+                        .justify_center()
+                        .child(
+                            label(usage.unwrap(), usage_size, p.muted)
+                                .text_center()
+                                .whitespace_nowrap(),
+                        );
+                    s.child(line)
                 });
-            if !ended && let Some((done, total)) = facts.ids[i].plan_progress() {
+            if !ended && let Some(fraction) = facts.ids[i].progress_fraction(n) {
                 let inset = px(15. * z);
                 card = card.child(
                     div()
@@ -597,7 +616,7 @@ impl Desktop {
                         .h(px((2. * z).max(1.)))
                         .rounded_full()
                         .bg(p.line)
-                        .child(timeline::todo_fill(n, done, total, p)),
+                        .child(timeline::todo_fill(n, fraction, p)),
                 );
             }
             cards = cards.child(card);
@@ -609,7 +628,7 @@ impl Desktop {
                 // targets and prevents a marker click from opening the session.
                 let anchor = Rect {
                     x: r.x + r.w - padding - border - marker_side,
-                    y: r.cy() - (usage_height + marker_side) / 2. + if ended { 0. } else { 8. * z },
+                    y: r.y + r.h - marker_side - 5. * z,
                     w: marker_side,
                     h: marker_side,
                 };
@@ -631,7 +650,12 @@ impl Desktop {
                         transparent_black()
                     })
                     .child({
-                        let icon = label("🎣", marker_side * 0.68 / text_scale, p.ink).flex_none();
+                        let side = marker_side * (16. / 24.);
+                        let icon = div().size(px(side)).flex_none().child(glyph(
+                            "orbita-hook",
+                            side,
+                            p.ink,
+                        ));
                         if let Some(j) = selected_hook {
                             motion::enter(
                                 icon,
@@ -725,19 +749,22 @@ impl Desktop {
                 .when(below < menu_height, |s| {
                     s.bottom(px((h - anchor.y).max(0.)))
                 });
-            let mut menu = sheet(p)
-                .id("hook-events")
-                .aria_label("Hook 触发记录")
-                .track_scroll(&self.live.hook_scroll)
-                .border_1()
-                .border_color(p.line)
+            // Keep the material and border outside the indexed receipt list.
+            // The whole frame must intercept pointer movement, including its edge.
+            let frame = named_sheet(p, "hook-events-frame")
                 .w(px(menu_width))
                 .max_h(px(menu_height))
-                .overflow_y_scroll()
-                .p(px(5.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_move(|_, _, cx| cx.stop_propagation());
+            let mut menu = col()
+                .id("hook-events")
+                .aria_label("Hook 触发记录")
+                .min_h_0()
+                .w_full()
+                .track_scroll(&self.live.hook_scroll)
+                .overflow_y_scroll()
+                .p(px(5.));
             for (position, &j) in lanes.hooks[i].iter().enumerate() {
                 let target = nodes[j].id.clone();
                 let trigger = facts.ids[j].trigger.clone();
@@ -758,6 +785,7 @@ impl Desktop {
                     .as_ref()
                     .and_then(|s| s.roles.iter().find(|role| role.id == nodes[j].role))
                     .map_or(nodes[j].role.as_str(), |role| role.name.as_str());
+                let (state, _, color) = status(&nodes[j].status, p);
                 let (stage, handler) = hook_labels(&nodes[j], role, &facts.ids[j]);
                 menu = menu.child(
                     menu_option(action_row(format!("trigger-{target}")), p)
@@ -786,7 +814,17 @@ impl Desktop {
                                         .child(label(relation, CAPTION, p.muted).flex_none()),
                                 )
                                 .child(label(stage, BODY, p.ink).truncate())
-                                .child(label(handler, CAPTION, p.muted).truncate()),
+                                .child(
+                                    row()
+                                        .gap_2()
+                                        .child(
+                                            label(handler, CAPTION, p.muted)
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate(),
+                                        )
+                                        .child(label(state, CAPTION, color).flex_none()),
+                                ),
                         )
                         .on_click(cx.listener(move |d, _, window, cx| {
                             cx.stop_propagation();
@@ -795,7 +833,7 @@ impl Desktop {
                 );
             }
             cards = cards.child(motion::enter(
-                anchor.child(menu),
+                anchor.overflow_hidden().child(frame.child(menu)),
                 SharedString::from(format!("hook-menu-{}", nodes[i].id)),
                 Entrance::Popover,
             ));

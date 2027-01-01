@@ -3,14 +3,16 @@ use crate::Runtime;
 
 /// Confirm a workflow for the current ordinary chat's unfinished plan item.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_todo_with_admission(
+pub fn launch_todo_with_admission<'a>(
     repo: &Path,
     thread: &str,
     brief: &str,
-    path: &Path,
+    path: impl Into<handoff::Selection<'a>>,
     require_publication: bool,
     index: usize,
     expected_step: &str,
+    expected_boundary: i64,
+    retry_of: Option<(&str, i64)>,
     check: impl FnOnce(&Runtime) -> Result<()>,
 ) -> Result<(Runtime, Value)> {
     launch_in(
@@ -22,14 +24,16 @@ pub fn launch_todo_with_admission(
         require_publication,
         index,
         expected_step,
+        expected_boundary,
+        retry_of,
         check,
     )
 }
 
 // A plan revision can change another row or just its status. Only a removal
 // or replacement at this position starts a new identity, even if text returns.
-fn identity(db: &Db<'_>, state: &Thread, index: usize, step: &str) -> Result<Value> {
-    let boundary: i64 = db.scalar(
+fn boundary(db: &Db<'_>, state: &Thread, index: usize, step: &str) -> Result<i64> {
+    Ok(db.scalar(
         "SELECT coalesce(max(json_extract(data,'$.result.version')),0) FROM events
          WHERE kind='chat_tool' AND json_extract(data,'$.thread_id')=?1
          AND json_extract(data,'$.name')='update_plan'
@@ -41,7 +45,11 @@ fn identity(db: &Db<'_>, state: &Thread, index: usize, step: &str) -> Result<Val
             format!("$.result.plan[{index}].step"),
             step
         ],
-    )?;
+    )?)
+}
+
+fn identity(db: &Db<'_>, state: &Thread, index: usize, step: &str) -> Result<Value> {
+    let boundary = boundary(db, state, index, step)?;
     Ok(json!({"index":index,"step":step,"boundary":boundary}))
 }
 
@@ -78,6 +86,16 @@ pub(super) fn effective_plan(db: &Db<'_>, state: &Thread) -> Result<Vec<Value>> 
     Ok(plan)
 }
 
+// Only display snapshots carry the identity used by desktop confirmation.
+pub(super) fn boundaries(db: &Db<'_>, state: &Thread) -> Result<Vec<i64>> {
+    state
+        .plan
+        .iter()
+        .enumerate()
+        .map(|(index, row)| boundary(db, state, index, string(row, "step")?))
+        .collect()
+}
+
 fn current_item(db: &Db<'_>, state: &Thread, index: usize, step: &str) -> Result<Value> {
     let item = state.plan.get(index).context("Unknown plan item.")?;
     ensure!(
@@ -92,15 +110,17 @@ fn current_item(db: &Db<'_>, state: &Thread, index: usize, step: &str) -> Result
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_in(
+fn launch_in<'a>(
     repo: &Path,
     home: &Path,
     thread: &str,
     brief: &str,
-    path: &Path,
+    path: impl Into<handoff::Selection<'a>>,
     require_publication: bool,
     index: usize,
     expected_step: &str,
+    expected_boundary: i64,
+    retry_of: Option<(&str, i64)>,
     check: impl FnOnce(&Runtime) -> Result<()>,
 ) -> Result<(Runtime, Value)> {
     ensure!(!brief.trim().is_empty(), "Empty workflow brief.");
@@ -109,6 +129,10 @@ fn launch_in(
     let item = chat
         .store
         .read(|db| current_item(db, &Thread::root(db, thread)?, index, expected_step))?;
+    ensure!(
+        item["boundary"] == expected_boundary,
+        "Plan item changed. Refresh the plan before confirming."
+    );
     let (rt, task) = handoff::launch_intent(
         &chat.repo,
         thread,
@@ -116,7 +140,7 @@ fn launch_in(
         path,
         require_publication,
         home,
-        handoff::Intent::Todo(&item),
+        handoff::Intent::Todo(&item, retry_of),
         |rt| {
             check(rt)?;
             chat.store.write(|db| {
@@ -153,9 +177,10 @@ fn links_in(repo: &Path, thread: &str, home: &Path) -> Result<Vec<Value>> {
             };
             if let Some(index) = matches_item(db, &state, item)? {
                 links.push(json!({
-                    "index":index, "step":item["step"], "task_id":update["task_id"],
+                    "index":index, "step":item["step"], "boundary":item["boundary"],
+                    "task_id":update["task_id"], "revision":update["revision"],
                     "phase":update["phase"], "completed":update["phase"] == "done" && update["retry_hold"] != "unavailable",
-                    "retry_hold":update["retry_hold"]
+                    "retry_hold":update["retry_hold"], "reason":update["reason"]
                 }));
             }
         }
@@ -207,7 +232,15 @@ fn todo_reopens_retries_and_rejects_stale_items() -> Result<()> {
         ];
         state.save(db)
     })?;
-    let launch = |index, step: &str| {
+    let read_boundary = || {
+        chat.store.read(|db| {
+            history(db, &thread)?["todo_boundaries"][0]
+                .as_i64()
+                .context("Missing plan item boundary")
+        })
+    };
+    let original_boundary = read_boundary()?;
+    let confirm = |index, step: &str, boundary, retry_of: Option<(&str, i64)>| {
         launch_in(
             &repo,
             &home,
@@ -217,7 +250,18 @@ fn todo_reopens_retries_and_rejects_stale_items() -> Result<()> {
             false,
             index,
             step,
+            boundary,
+            retry_of,
             |_| Ok(()),
+        )
+    };
+    let launch = |index, step: &str| confirm(index, step, original_boundary, None);
+    let retry_task = |task: &Task| {
+        confirm(
+            0,
+            "build",
+            original_boundary,
+            Some((&task.id, task.revision)),
         )
     };
     assert!(launch(0, "old").is_err());
@@ -255,7 +299,7 @@ fn todo_reopens_retries_and_rejects_stale_items() -> Result<()> {
     };
     let assert_held = |task: &Task, reason: &str| -> Result<()> {
         let before = task_count()?;
-        let error = launch(0, "build")
+        let error = retry_task(task)
             .err()
             .context("Unexpected second attempt")?;
         assert!(error.to_string().contains(&task.id), "{error:#}");
@@ -292,7 +336,7 @@ fn todo_reopens_retries_and_rejects_stale_items() -> Result<()> {
             assert_eq!(links.len(), 1, "Missing link after losing {field}");
             assert_eq!(links[0]["task_id"], saved.id);
             assert_eq!(links[0]["retry_hold"], "unconfirmed_exit");
-            assert!(launch(0, "build").is_err());
+            assert!(retry_task(&saved).is_err());
         }
         Ok(saved)
     })?;
@@ -300,7 +344,7 @@ fn todo_reopens_retries_and_rejects_stale_items() -> Result<()> {
         links_in(&repo, &thread, &home)?[0]["retry_hold"],
         "unavailable"
     );
-    assert!(launch(0, "build").is_err());
+    assert!(retry_task(&stopped).is_err());
     phase(&first, "done")?;
     let damaged = links_in(&repo, &thread, &home)?;
     assert_eq!(damaged[0]["phase"], "done");
@@ -331,6 +375,8 @@ fn todo_reopens_retries_and_rejects_stale_items() -> Result<()> {
             false,
             0,
             "build",
+            original_boundary,
+            Some((&stopped.id, stopped.revision)),
             |_| anyhow::bail!("Admission denied")
         )
         .is_err()
@@ -339,7 +385,23 @@ fn todo_reopens_retries_and_rejects_stale_items() -> Result<()> {
         links_in(&repo, &thread, &home)?[0]["task_id"],
         first["task_id"]
     );
-    let (_, second) = launch(0, "build")?;
+    let before_retry = task_count()?;
+    let stale_first = launch(0, "build");
+    assert_eq!(task_count()?, before_retry);
+    assert!(stale_first.is_err());
+    assert!(
+        confirm(
+            0,
+            "build",
+            original_boundary,
+            Some((&stopped.id, stopped.revision + 1))
+        )
+        .is_err()
+    );
+    assert_eq!(task_count()?, before_retry);
+    let (_, second) = retry_task(&stopped)?;
+    assert_eq!(retry_task(&stopped)?.1["task_id"], second["task_id"]);
+    assert_eq!(task_count()?, before_retry + 1);
     assert_ne!(first["task_id"], second["task_id"]);
     phase(&first, "done")?;
     let links = links_in(&repo, &thread, &home)?;
@@ -385,12 +447,23 @@ fn todo_reopens_retries_and_rejects_stale_items() -> Result<()> {
             &blocked,
             "blocked",
             "operator_needed",
-            json!({"block":{"reason":"task_budget"}}),
+            json!({"block":{"reason":"task_budget","message":"private command output"}}),
             json!({}),
         )
     })?;
     assert!(links_in(&repo, &thread, &home)?[0]["retry_hold"].is_null());
-    let (_, retry) = launch(0, "build")?;
+    let blocked_links = links_in(&repo, &thread, &home)?;
+    assert!(blocked_links[0]["reason"].is_string());
+    assert!(
+        !blocked_links[0]
+            .to_string()
+            .contains("private command output")
+    );
+    assert!(retry_task(&stopped).is_err());
+    assert_eq!(task_count()?, before_retry + 1);
+    let (_, retry) = retry_task(&blocked)?;
+    assert!(retry_task(&stopped).is_err());
+    assert_eq!(task_count()?, before_retry + 2);
     assert_ne!(second["task_id"], retry["task_id"]);
     phase(&retry, "done")?;
     assert_eq!(links_in(&repo, &thread, &home)?[0]["completed"], true);
@@ -401,7 +474,10 @@ fn todo_reopens_retries_and_rejects_stale_items() -> Result<()> {
     )?;
     chat.store.read(|db| {
         let restored = history(db, &thread)?;
-        assert_eq!(restored["plan"][0]["status"], "completed");
+        assert_eq!(
+            restored["plan"][0],
+            json!({"step":"build","status":"completed"})
+        );
         let related = restored["related_workflows"].as_array().unwrap();
         assert_eq!(related.len(), 3);
         for (task, phase) in [(&first, "done"), (&second, "blocked"), (&retry, "done")] {
@@ -485,5 +561,18 @@ fn todo_reopens_retries_and_rejects_stale_items() -> Result<()> {
         state.save(db)
     })?;
     assert!(links_in(&repo, &thread, &home)?.is_empty());
+    let before = task_count()?;
+    let stale = launch(0, "build");
+    assert_eq!(task_count()?, before);
+    assert!(stale.is_err());
+    let fresh = read_boundary()?;
+    assert_ne!(fresh, original_boundary);
+    let (_, replacement) = confirm(0, "build", fresh, None)?;
+    assert_eq!(
+        replacement["task_id"],
+        confirm(0, "build", fresh, None)?.1["task_id"]
+    );
+    assert_eq!(task_count()?, before + 1);
+    assert_eq!(links_in(&repo, &thread, &home)?[0]["boundary"], fresh);
     Ok(())
 }

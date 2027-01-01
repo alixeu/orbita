@@ -109,7 +109,7 @@ impl Config {
         // Pi accepts fuzzy selectors and clamps unsupported levels. Recheck the
         // exact global choice before sending any writing context to a provider.
         if !self.model.is_empty() {
-            let catalog = super::provider::catalog()?;
+            let catalog = super::provider::prediction_catalog(stop)?;
             let levels = catalog
                 .get(&self.model)
                 .context("预测模型不可用，请重新读取模型。")?;

@@ -7,6 +7,11 @@ use drawing::{Axis, Kind, Wire};
 use history::History;
 use orbita_app::engine::Event;
 
+struct HookDecoration<'a> {
+    hooks: &'a [usize],
+    inspected: Option<usize>,
+}
+
 /// A mailbox row is a pending execution only until its launch or settlement.
 /// Scope the lookup to a frozen task revision and assignment generation.
 pub(super) fn executions(run: &orbita_app::engine::Run) -> Vec<Node> {
@@ -40,22 +45,34 @@ pub(super) fn executions(run: &orbita_app::engine::Run) -> Vec<Node> {
             _ => {}
         }
     }
+    pending.retain(|scope, (link, _)| {
+        !launched.contains(&(*scope, link.generation))
+            && (link.generation.is_some() || !parents.contains_key(scope))
+    });
+    if pending.is_empty() {
+        return nodes;
+    }
+
+    // Borrow projected IDs only for this snapshot. The journal page belongs
+    // to the selected task and the first matching entry takes precedence.
+    let projected: HashSet<_> = nodes.iter().map(|n| n.id.as_str()).collect();
+    let mut page = HashMap::new();
+    for (i, e) in run.events.iter().enumerate() {
+        page.entry((run.id.as_str(), e.revision, e.id)).or_insert(i);
+    }
     let mut queued = pending.into_iter().collect::<Vec<_>>();
     queued.sort_by_key(|(_, (_, e))| e.id);
+    let mut additions = Vec::with_capacity(queued.len());
+    let mut seen = HashSet::new();
     for (scope, (link, e)) in queued {
-        if launched.contains(&(scope, link.generation))
-            || parents.contains_key(&scope) && link.generation.is_none()
-        {
-            continue;
-        }
         let id = format!("{}:{}", link.task, e.id);
-        if nodes.iter().any(|n| n.id == id) {
+        if projected.contains(id.as_str()) || !seen.insert((scope.0, e.id)) {
             continue;
         }
         let parent = parents
             .get(&(scope.0, scope.1, link.parent_node.as_str()))
             .cloned();
-        nodes.push(Node {
+        additions.push(Node {
             id,
             parent,
             role: e.role.clone(),
@@ -69,10 +86,11 @@ pub(super) fn executions(run: &orbita_app::engine::Run) -> Vec<Node> {
             at: e.at,
             end: None,
             detail: e.detail.clone(),
-            event: run.events.iter().position(|item| item.id == e.id),
+            event: page.get(&(scope.0, scope.1, e.id)).copied(),
             attempt: 1,
         });
     }
+    nodes.extend(additions);
     nodes
 }
 
@@ -218,7 +236,15 @@ impl Lanes {
             }
         }
         for list in &mut hooks {
-            list.sort_by_key(|&j| (nodes[j].at, j));
+            // Use the creation event, even when Node.event points at a later receipt.
+            list.sort_by_key(|&j| {
+                let n = &nodes[j];
+                let event =
+                    n.id.rsplit_once(':')
+                        .filter(|(task, _)| !task.ends_with(":local"))
+                        .and_then(|(_, id)| id.parse::<i64>().ok());
+                (n.at, event, j)
+            });
             list.dedup();
         }
         let graph = cache.resolve(nodes, &rows, &parents, &activated);
@@ -253,14 +279,20 @@ pub(super) fn activity_icon(n: &Node, size: f32, p: Palette) -> AnyElement {
     .into_any_element()
 }
 
-pub(super) fn todo_fill(n: &Node, done: usize, total: usize, p: Palette) -> AnyElement {
-    let fraction = done as f32 / total as f32;
+pub(super) fn todo_fill(n: &Node, fraction: f32, p: Palette) -> AnyElement {
     let fill = div().h_full().rounded_full().bg(p.ok);
     if working(n) {
         motion::TodoFill { fill, fraction }.into_any_element()
     } else {
         fill.w(relative(fraction)).into_any_element()
     }
+}
+
+fn timeline_metrics(identity: &records::Identity) -> (Option<String>, Option<String>) {
+    identity
+        .card_metrics()
+        .map(|(tokens, context)| (Some(tokens), context))
+        .unwrap_or_default()
 }
 
 impl Desktop {
@@ -305,8 +337,12 @@ impl Desktop {
                 let state = match t["status"].as_str() {
                     Some("completed") if ended => "已完成",
                     Some("completed") => "✓ 已完成",
+                    Some("in_progress") if ended => "未完成 · 运行终止时仍在进行",
                     Some("in_progress") => "◉ 进行中",
-                    _ => "○ 待办",
+                    Some("pending") if ended => "未完成 · 运行终止时仍待办",
+                    Some("pending") => "○ 待办",
+                    _ if ended => "未完成 · 运行终止时状态未知",
+                    _ => "○ 状态未知",
                 };
                 lines.push(format!("{state}  {text}"));
             }
@@ -344,11 +380,12 @@ impl Desktop {
         &self,
         n: &Node,
         identity: &records::Identity,
-        hooks: &[usize],
-        inspected: Option<usize>,
+        hook_decoration: HookDecoration<'_>,
         axis: Axis,
         child: bool,
+        activated: bool,
     ) -> Div {
+        let HookDecoration { hooks, inspected } = hook_decoration;
         let p = self.palette;
         let run = self.model.run.as_ref().unwrap();
         let selected = self.live.inspect.as_ref() == Some(&n.id);
@@ -363,31 +400,23 @@ impl Desktop {
             .map(|r| &r.name)
             .filter(|s| !s.is_empty())
             .unwrap_or(&n.role);
-        // The compact lane leaves little room once the avatar and hook badge
-        // are present. Distinguish repeated roles by their assigned task.
-        let compact = left < 250. * text_scale && role.chars().count() > 11 && !n.title.is_empty();
-        let title = if compact && n.title != *role {
-            format!("{} · {role}", n.title)
-        } else if role.is_empty() {
-            n.title.clone()
+        // The avatar identifies the role; the title distinguishes repeated runs.
+        let title = if n.title.is_empty() {
+            role.as_str()
         } else {
-            role.clone()
+            n.title.as_str()
         };
-        let metrics = identity.metrics();
-        let subtitle = if metrics.is_empty() {
-            compact_id(&identity.session)
-        } else {
-            metrics
-        };
+        let metrics = timeline_metrics(identity);
         let inset = if child { 34. } else { 9. };
         let mut card = row()
             .relative()
             .gap(px(6.))
             .px(px(7.))
             .w(px((left - inset - 10.).max(1.)))
-            .h(px(axis.height - 10.))
+            .h(px(axis.height - if run.terminal { 6. } else { 10. }))
             .rounded(px(11.))
             .border_1()
+            .when(activated, |s| s.border_dashed())
             .border_color(if selected { p.focus } else { p.line })
             .bg(if selected {
                 p.card.blend(p.soft)
@@ -412,7 +441,12 @@ impl Desktop {
                                     .truncate(),
                             )
                             .when(!hooks.is_empty(), |s| {
-                                let icon = label("🎣", CAPTION, p.muted).flex_none();
+                                let side = 16. * text_scale;
+                                let icon = div().size(px(side)).flex_none().child(glyph(
+                                    "orbita-hook",
+                                    side,
+                                    p.muted,
+                                ));
                                 if let Some(j) = inspected.filter(|j| hooks.contains(j)) {
                                     s.child(motion::enter(
                                         icon.rounded(px(5.)).bg(p.soft),
@@ -423,16 +457,19 @@ impl Desktop {
                                     s.child(icon)
                                 }
                             })
-                            .when(!run.terminal, |s| {
+                            .when(records::status_icon_visible(n, run.terminal), |s| {
                                 s.child(activity_icon(n, 14. * text_scale, p))
                             }),
                     )
-                    .when(!subtitle.is_empty(), |s| {
-                        s.child(label(subtitle, 11., p.muted).truncate())
+                    .when_some(metrics.0.clone(), |s, tokens| {
+                        s.child(label(tokens, 10. * text_scale, p.muted).truncate())
+                    })
+                    .when_some(metrics.1.clone(), |s, context| {
+                        s.child(label(context, 10. * text_scale, p.muted).truncate())
                     }),
             );
         if !run.terminal
-            && let Some((done, total)) = identity.plan_progress()
+            && let Some(fraction) = identity.progress_fraction(n)
         {
             card = card.child(
                 div()
@@ -443,7 +480,7 @@ impl Desktop {
                     .h(px(3.))
                     .rounded_full()
                     .bg(p.line)
-                    .child(todo_fill(n, done, total, p)),
+                    .child(todo_fill(n, fraction, p)),
             );
         }
 
@@ -644,7 +681,7 @@ impl Desktop {
                 row().w(px(left)).flex_none().pl_3().pr_2().gap_2().child(
                     label(
                         history.stopped.map_or_else(
-                            || "角色与任务".to_owned(),
+                            || "角色与任务 · 连线表示依赖".to_owned(),
                             |at| format!("调度已取消 · {}", elapsed(at)),
                         ),
                         CAPTION,
@@ -670,7 +707,8 @@ impl Desktop {
     ) -> AnyElement {
         let p = self.palette;
         let run = self.model.run.as_ref().unwrap();
-        let history = History::new(run, lanes, nodes);
+        let pending = self.model.pending(Page::Run);
+        let history = History::new(run, lanes, nodes, !pending.is_empty());
         let duration = history.last.saturating_sub(history.first).max(1);
         let span = (duration >> self.live.time_zoom).max(1);
         let limit = duration - span;
@@ -686,11 +724,50 @@ impl Desktop {
             end: start.saturating_add(span),
             left,
             width: (workspace - left - 12.).max(1.),
-            height: (64. * text_scale).ceil(),
+            height: (if run.terminal { 52. } else { 64. } * text_scale).ceil(),
             bar: (26. * text_scale).ceil(),
         };
         let elapsed = |at: i64| stamp(at.saturating_sub(history.first));
         let (scale, grid) = self.timeline_scale(axis, &history, cx);
+        let view = cx.entity_id();
+        let scale = scale.when(history.ticking, |scale| {
+            // A parked task may have no scheduler wakeup. Retain one redraw
+            // timer only while this ruler is mounted, without polling the store.
+            scale.child(
+                canvas(
+                    move |_, window, cx| {
+                        window.with_global_id("timeline-clock".into(), |id, window| {
+                            window.with_element_state(id, |previous, window| {
+                                let subscription = previous.unwrap_or_else(|| {
+                                    let start = move |cx: &App| {
+                                        cx.spawn(async move |cx| {
+                                            loop {
+                                                cx.background_executor()
+                                                    .timer(std::time::Duration::from_secs(1))
+                                                    .await;
+                                                cx.update(|cx| cx.notify(view));
+                                            }
+                                        })
+                                    };
+                                    let mut timer = window.is_visible().then(|| start(cx));
+                                    window.observe_window_visibility(move |_, window, cx| {
+                                        if window.is_visible() {
+                                            timer.get_or_insert_with(|| start(cx));
+                                            cx.notify(view);
+                                        } else {
+                                            timer = None;
+                                        }
+                                    })
+                                });
+                                ((), subscription)
+                            })
+                        })
+                    },
+                    |_, _, _, _| (),
+                )
+                .absolute(),
+            )
+        });
 
         let list = col()
             .id("timeline-rows")
@@ -751,12 +828,39 @@ impl Desktop {
             }
 
             let mut track = axis.rail(&grid, p);
-            let mut summary = self.session_summary(n, facts, i);
+            let timing = match activity.finish {
+                Some(end) if end >= n.at => {
+                    let duration = stamp(end.saturating_sub(n.at));
+                    if n.end.is_none() && working(n) && !run.terminal {
+                        format!("开始 {} · 已运行 {duration}", elapsed(n.at))
+                    } else {
+                        format!(
+                            "开始 {} · 结束 {} · 时长 {duration}",
+                            elapsed(n.at),
+                            elapsed(end)
+                        )
+                    }
+                }
+                _ => format!("记录时间 {} · 暂无结束时间", elapsed(n.at)),
+            };
+            let relation = parent.map_or_else(
+                || "无上游连线".to_owned(),
+                |j| format!("依赖于 {} · {}", nodes[j].role, nodes[j].title),
+            );
+            let mut summary = format!(
+                "{timing}\n{relation}\n{}",
+                self.session_summary(n, facts, i)
+            );
             // Mask the dependency layer, then paint recorded wait stripes
             // and the translucent interval above it in their original order.
-            let interval = axis.span(n.at, activity.finish.unwrap_or(n.at));
+            let end = activity.finish.unwrap_or(n.at);
+            let interval = (n.at <= axis.end && end >= axis.start && end >= n.at)
+                .then(|| (axis.x(n.at), axis.x(end) - axis.x(n.at)));
+            let short = interval
+                .filter(|&(_, width)| width < 8. * text_scale)
+                .map(|_| axis.x(if end <= axis.end { end } else { n.at }));
             let base = p.bg.alpha(1.);
-            if let Some((x, width)) = interval {
+            if let Some((x, width)) = interval.filter(|&(_, width)| width > 0.) {
                 track = track.child(
                     div()
                         .absolute()
@@ -779,56 +883,74 @@ impl Desktop {
                     .rsplit_once(" · ")
                     .filter(|(_, suffix)| suffix.starts_with("第 ") && suffix.ends_with(" 次"))
                     .map_or(n.title.as_str(), |(_, suffix)| suffix);
-                track = track.child(
-                    row()
-                        .id(SharedString::from(format!("interval-{id}")))
-                        .absolute()
-                        .top(px((axis.height - axis.bar) / 2.))
-                        .left(px(x))
-                        .w(px(width))
-                        .h(px(axis.bar))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(if selected {
-                            p.focus
-                        } else {
-                            color.opacity(0.55)
-                        })
-                        .bg(if width < 8. {
-                            Background::from(color.opacity(0.78))
-                        } else {
-                            linear_gradient(
-                                90.,
-                                linear_color_stop(
-                                    color.opacity(if selected { 0.30 } else { 0.20 }),
-                                    0.,
-                                ),
-                                linear_color_stop(color.opacity(0.10), 1.),
-                            )
-                        })
-                        .overflow_hidden()
-                        .when(inside, |s| {
-                            s.child(
-                                label(caption.to_owned(), CAPTION, p.ink)
-                                    .px(px(7.))
-                                    .truncate(),
-                            )
-                        }),
-                );
-                if !inside {
-                    let after = axis.width - x - width;
+                if width > 0. {
                     track = track.child(
-                        label(n.title.clone(), CAPTION, p.ink)
-                            .bg(base)
-                            .rounded(px(4.))
-                            .px(px(2.))
+                        row()
+                            .id(SharedString::from(format!("interval-{id}")))
                             .absolute()
-                            .top(px((axis.height - CAPTION * 1.45 * text_scale) / 2.))
-                            .max_w(px((after.max(x) - 8.).max(0.)))
-                            .truncate()
-                            .when(after >= x, |s| s.left(px(x + width + 6.)))
-                            .when(after < x, |s| s.right(px(axis.width - x + 6.))),
+                            .top(px((axis.height - axis.bar) / 2.))
+                            .left(px(x))
+                            .w(px(width))
+                            .h(px(axis.bar))
+                            .rounded(px(8.))
+                            .when(width >= 2., |s| s.border_1())
+                            .border_color(if selected {
+                                p.focus
+                            } else {
+                                color.opacity(0.55)
+                            })
+                            .bg(if width < 8. {
+                                Background::from(color.opacity(0.78))
+                            } else {
+                                linear_gradient(
+                                    90.,
+                                    linear_color_stop(
+                                        color.opacity(if selected { 0.30 } else { 0.20 }),
+                                        0.,
+                                    ),
+                                    linear_color_stop(color.opacity(0.10), 1.),
+                                )
+                            })
+                            .overflow_hidden()
+                            .when(inside, |s| {
+                                s.child(
+                                    label(caption.to_owned(), CAPTION, p.ink)
+                                        .px(px(7.))
+                                        .truncate(),
+                                )
+                            }),
                     );
+                }
+                if !inside {
+                    // Keep the caption in the free space beside the interval.
+                    // A parked session can spend most of the lane waiting.
+                    let mut before = x;
+                    let mut after = axis.width - x - width;
+                    for &(start, end) in &activity.waits {
+                        if let Some((left, span)) = axis.span(start, end) {
+                            if left < x {
+                                before = before.min((x - left - span).max(0.));
+                            }
+                            if left + span > x + width {
+                                after = after.min((left - x - width).max(0.));
+                            }
+                        }
+                    }
+                    let available = before.max(after) - 8.;
+                    if available >= 24. * text_scale {
+                        track = track.child(
+                            label(caption.to_owned(), CAPTION, p.ink)
+                                .bg(base)
+                                .rounded(px(4.))
+                                .px(px(2.))
+                                .absolute()
+                                .top(px((axis.height - CAPTION * 1.45 * text_scale) / 2.))
+                                .max_w(px(available))
+                                .truncate()
+                                .when(after >= before, |s| s.left(px(x + width + 6.)))
+                                .when(after < before, |s| s.right(px(axis.width - x + 6.))),
+                        );
+                    }
                 }
             }
             for &j in &lanes.hooks[i] {
@@ -838,10 +960,13 @@ impl Desktop {
             let card = self.timeline_role(
                 n,
                 identity,
-                &lanes.hooks[i],
-                inspected,
+                HookDecoration {
+                    hooks: &lanes.hooks[i],
+                    inspected,
+                },
                 axis,
                 parent.is_some(),
+                lanes.activated[i],
             );
             let key = id.clone();
             let hover = id.clone();
@@ -875,8 +1000,30 @@ impl Desktop {
                     }))
                     .tooltip(tooltip(summary))
                     .on_click(cx.listener(move |d, _, w, c| d.open_execution(id.clone(), w, c)))
+                    .relative()
                     .child(card)
-                    .child(track),
+                    .child(track)
+                    .when_some(short, |lane, x| {
+                        // The entire lane remains the single click and focus target.
+                        // Center the pin on the real tick, outside the rail's clip.
+                        lane.child(
+                            row()
+                                .absolute()
+                                .top(px((axis.height - 32.) / 2.))
+                                .left(px(axis.left + x - 12.))
+                                .w(px(24.))
+                                .h(px(32.))
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .size(px(11.))
+                                        .rounded_full()
+                                        .border(px(2.))
+                                        .border_color(base)
+                                        .bg(color),
+                                ),
+                        )
+                    }),
             );
         }
         for &(child, parent, received) in &history.returns {
@@ -895,7 +1042,6 @@ impl Desktop {
                 color: p.ok,
             });
         }
-        let pending = self.model.pending(Page::Run);
         for (k, decision) in history.decisions.iter().enumerate() {
             let request = decision.request;
             let answer = decision.answer;

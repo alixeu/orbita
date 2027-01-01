@@ -13,6 +13,8 @@ pub use presentation::Usage;
 pub struct Chat {
     #[serde(rename = "thread_id")]
     pub id: String,
+    pub title: Option<String>,
+    pub version: i64,
     pub model: Option<String>,
     pub reported_model: Option<String>,
     pub thinking: Option<String>,
@@ -44,6 +46,8 @@ pub struct TurnWork {
     pub thinking: Option<String>,
     pub tools: Vec<ToolReceipt>,
     #[serde(default)]
+    pub progress: String,
+    #[serde(default)]
     pub usage: Value,
 }
 
@@ -53,16 +57,23 @@ pub struct ToolReceipt {
     pub status: Option<String>,
     pub nested: bool,
     pub accepted: bool,
+    pub output_bytes: Option<usize>,
+    #[serde(default)]
+    pub plan: Vec<Value>,
 }
 
 impl ToolReceipt {
     pub fn action(&self) -> &str {
-        if self.name == "codemode" {
+        Self::label(&self.name)
+    }
+
+    pub fn label(name: &str) -> &str {
+        if name == "codemode" {
             "执行脚本"
         } else {
             workflow::semantics::catalog()
                 .ok()
-                .and_then(|catalog| catalog.get(&self.name))
+                .and_then(|catalog| catalog.get(name))
                 .map_or("工具调用", |tool| tool.label.as_str())
         }
     }
@@ -85,6 +96,8 @@ pub struct Message {
     pub message_id: Option<String>,
     pub run_id: Option<String>,
     pub request_id: Option<String>,
+    /// Presence distinguishes a host-recorded handoff from ordinary user text.
+    pub workflow: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub recipients: Vec<String>,
     #[serde(default)]
@@ -104,6 +117,8 @@ pub struct MessageTask {
     pub result: Value,
     pub task_id: String,
     pub source_thread: Option<String>,
+    #[serde(default)]
+    pub todo: Value,
     pub role: Option<String>,
     pub role_name: Option<String>,
     pub status: Option<String>,
@@ -127,6 +142,27 @@ impl Chat {
                 let question = open_decision(receipt)?.questions.into_iter().next()?;
                 Some((id, question.header))
             })
+    }
+
+    /// The task receipt identifies the original plan generation even if the
+    /// same step was later removed and reintroduced with identical text.
+    pub fn workflow_item(&self, task: &str) -> Option<usize> {
+        let item = self
+            .messages
+            .iter()
+            .rev()
+            .filter(|msg| msg.author == "workflow")
+            .filter_map(|msg| msg.task.as_ref())
+            .find(|receipt| {
+                receipt.task_id == task
+                    && receipt.source_thread.as_deref() == Some(self.id.as_str())
+                    && receipt.todo.is_object()
+            })?;
+        let index = usize::try_from(item.todo["index"].as_u64()?).ok()?;
+        let current = self.plan.get(index)?;
+        (item.todo["step"] == current["step"]
+            && item.todo["boundary"].as_i64()? == current["boundary"].as_i64()?)
+        .then_some(index)
     }
 
     pub fn handoff_brief(&self) -> &str {

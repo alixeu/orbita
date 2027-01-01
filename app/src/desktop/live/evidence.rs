@@ -93,12 +93,7 @@ impl Desktop {
             })
             .child(glyph("chevron-right", 13., p.faint))
             .on_click(cx.listener(move |d, _, w, cx| {
-                if session {
-                    d.open_execution(id.clone(), w, cx);
-                } else {
-                    d.live.select_evidence(id.clone());
-                    cx.notify();
-                }
+                d.open_execution(id.clone(), w, cx);
             }))
     }
     pub(super) fn evidence(
@@ -145,11 +140,7 @@ impl Desktop {
                 .mb(px(7.))
                 .flex_none()
         };
-        let close = cx.listener(|d, _: &ClickEvent, _, c| {
-            d.live.inspect = None;
-            d.live.hover = None;
-            c.notify()
-        });
+        let close = cx.listener(|d, _: &ClickEvent, w, c| d.close_evidence(w, c));
         let mut drawer = col()
             .relative()
             .min_h_0()
@@ -218,7 +209,6 @@ impl Desktop {
                 entry = entry.child(glyph("chevron-right", 11., p.faint));
             }
             let target = nodes[j].id.clone();
-            let agent = nodes[j].kind == "agent";
             let number = compact_id(facts.id(j, &nodes[j]));
             let (crumb, accessible) = match nodes[j].kind.as_str() {
                 "hook" => (
@@ -250,23 +240,13 @@ impl Desktop {
                         .truncate()
                         .hover(move |s| s.text_color(p.accent))
                         .on_click(cx.listener(move |d, _, w, c| {
-                            if agent {
-                                d.open_execution(target.clone(), w, c);
-                            } else {
-                                d.live.select_evidence(target.clone());
-                                c.notify();
-                            }
+                            d.open_execution(target.clone(), w, c);
                         })),
                 ),
             );
         }
-        let mut body = col()
-            .id(SharedString::from(format!("evidence-{id}")))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(16.))
-            .py(px(12.))
+        let mut intro = col()
+            .flex_none()
             .child(crumbs)
             .child(
                 row()
@@ -321,6 +301,29 @@ impl Desktop {
             });
         if session {
             let info = identity.execution();
+            let partial_usage = info["partial"].as_bool() == Some(true);
+            let reported_tokens = info["tokens"].as_u64().is_some();
+            let usage_status = if partial_usage {
+                Some("仅统计已上报用量")
+            } else if !reported_tokens {
+                Some("尚无 Token 用量上报")
+            } else {
+                None
+            };
+            let metric_row = |title: &str, value: String| {
+                row()
+                    .flex_none()
+                    .py(px(2.))
+                    .gap(px(8.))
+                    .child(label(title, CAPTION, p.muted).flex_none())
+                    .child(
+                        label(value, CAPTION, p.ink)
+                            .text_right()
+                            .min_w_0()
+                            .flex_1()
+                            .whitespace_normal(),
+                    )
+            };
             let mut metrics = col()
                 .flex_none()
                 .mt_3()
@@ -328,40 +331,71 @@ impl Desktop {
                 .py_2()
                 .rounded(px(10.))
                 .bg(p.well);
-            let mut has_metrics = false;
-            for (label_text, key) in [
+            if let Some(status) = usage_status {
+                metrics = metrics.child(metric_row("用量", status.into()));
+            }
+            for (title, key) in [
                 ("模型", "model"),
                 ("思考强度", "thinking"),
-                ("Token", "tokens"),
-                ("输入", "input"),
-                ("输出", "output"),
-                ("缓存读取", "cache_read"),
-                ("缓存写入", "cache_write"),
                 ("上次请求 Token", "last_request_tokens"),
-                ("上下文 Token", "context_tokens"),
-                ("上下文窗口", "context_window"),
             ] {
                 if !info[key].is_null() {
                     let value = info[key]
                         .as_str()
                         .map(str::to_owned)
                         .unwrap_or_else(|| info[key].to_string());
-                    has_metrics = true;
-                    metrics = metrics.child(
-                        row()
-                            .flex_none()
-                            .py(px(2.))
-                            .gap(px(8.))
-                            .child(label(label_text, CAPTION, p.muted).flex_none())
-                            .child(label(value, CAPTION, p.ink).text_right().min_w_0().flex_1()),
-                    );
+                    metrics = metrics.child(metric_row(title, value));
                 }
             }
-            if has_metrics {
-                body = body.child(metrics);
+            // Partial projections fold omitted counters to zero; don't present those as reported values.
+            let mut token_values = Vec::new();
+            for (title, key) in [("总", "tokens"), ("输入", "input"), ("输出", "output")] {
+                if let Some(value) = info[key].as_u64()
+                    && (!partial_usage || value > 0)
+                {
+                    token_values.push(format!("{title} {value}"));
+                }
             }
+            if !token_values.is_empty() {
+                metrics = metrics.child(metric_row("Token", token_values.join(" · ")));
+            }
+            let mut cache_values = Vec::new();
+            for (title, key) in [("读取", "cache_read"), ("写入", "cache_write")] {
+                if let Some(value) = info[key].as_u64()
+                    && (!partial_usage || value > 0)
+                {
+                    cache_values.push(format!("{title} {value}"));
+                }
+            }
+            if let Some(rate) = info["cache_hit_rate"].as_f64() {
+                cache_values.push(format!("命中 {:.0}%", rate * 100.));
+            } else if reported_tokens {
+                cache_values.push("命中率暂无法计算".into());
+            }
+            if !cache_values.is_empty() {
+                metrics = metrics.child(metric_row("缓存", cache_values.join(" · ")));
+            }
+            let context = match (
+                info["context_tokens"].as_u64(),
+                info["context_window"].as_u64(),
+            ) {
+                (Some(used), Some(window)) => Some((
+                    "上下文",
+                    identity.context_fraction().map_or_else(
+                        || format!("{used} / {window}"),
+                        |fraction| format!("{used} / {window} · {:.0}%", fraction * 100.),
+                    ),
+                )),
+                (Some(used), None) => Some(("上下文 Token", used.to_string())),
+                (None, Some(window)) => Some(("上下文上限", window.to_string())),
+                (None, None) => None,
+            };
+            if let Some((title, value)) = context {
+                metrics = metrics.child(metric_row(title, value));
+            }
+            intro = intro.child(metrics);
             if identity.plan_progress().is_some() {
-                body = body.child(heading("任务清单".into()));
+                intro = intro.child(heading("任务清单".into()));
             }
             for todo in info["todos"].as_array().into_iter().flatten() {
                 let mark = match (run.terminal, todo["status"].as_str()) {
@@ -373,10 +407,10 @@ impl Desktop {
                     (false, _) => "○",
                 };
                 if let Some(text) = todo["text"].as_str() {
-                    body = body.child(label(format!("{mark} {text}"), 12., p.ink).flex_none());
+                    intro = intro.child(label(format!("{mark} {text}"), 12., p.ink).flex_none());
                 }
             }
-            body = body.child(self.followup(n, &identity.session, facts, cx));
+            intro = intro.child(self.followup(n, &identity.session, facts, cx));
         }
         let history = self
             .model
@@ -384,10 +418,51 @@ impl Desktop {
             .session
             .as_ref()
             .filter(|(owner, key, history)| {
-                session && owner == &run.id && key == id && history.session == identity.session
+                owner == &run.id
+                    && ((session && key == id && history.session == identity.session)
+                        || (hook
+                            && identity.trigger.as_ref() == Some(key)
+                            && identity.trigger_session.as_ref() == Some(&history.session)))
             });
+        let anchor_index = history.and_then(|(_, _, history)| {
+            history
+                .events
+                .iter()
+                .position(|e| e.id == history.anchor)
+                .map(|index| index + 1)
+        });
+        if history.is_some() {
+            intro = intro.child(heading("会话历史".into()));
+        }
+        let mut body = col()
+            .id(SharedString::from(format!("evidence-{id}")))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(16.))
+            .py(px(12.))
+            .child(intro);
         if let Some((_, key, history)) = history {
-            body = body.child(heading("会话历史".into()));
+            let scroll = &self.live.history_scroll;
+            body = body.track_scroll(scroll);
+            if scroll.bounds_for_item(0).is_none()
+                && let Some(index) = anchor_index
+            {
+                // The intro is one child regardless of how many metrics and tasks
+                // it contains. Wait for layout and preserve scroll on return.
+                let scroll = scroll.clone();
+                drawer = drawer.on_children_prepainted(move |_, window, _| {
+                    scroll.scroll_to_top_of_item(index);
+                    window.request_animation_frame();
+                });
+            }
+            let mut deliveries = std::collections::HashMap::<_, Vec<_>>::new();
+            for incoming in &history.incoming {
+                deliveries
+                    .entry(incoming.delivery)
+                    .or_default()
+                    .push(incoming);
+            }
             for event in &history.events {
                 let mut item = col()
                     .py(px(8.))
@@ -396,6 +471,9 @@ impl Desktop {
                     .border_color(p.line)
                     .flex_none()
                     .bg(row_selection(p, event.id == history.anchor))
+                    .when(event.id == history.anchor, |s| {
+                        s.border_l_2().border_color(p.accent)
+                    })
                     .child(label(
                         format!("{}  {}", relative_time(event.at), event.title),
                         12.,
@@ -412,7 +490,7 @@ impl Desktop {
                             .id(SharedString::from(format!("history-hook-{}", event.id))),
                     );
                 }
-                for incoming in history.incoming.iter().filter(|m| m.delivery == event.id) {
+                for &incoming in deliveries.get(&event.id).into_iter().flatten() {
                     item = item.child(self.incoming_bubble(
                         incoming,
                         self.model.child_expanded(key, incoming.receipt),
@@ -663,6 +741,25 @@ impl Desktop {
                 cx,
             ))
         }
+        if let Some(index) = anchor_index {
+            let scroll = self.live.history_scroll.clone();
+            footer = footer.child(button("trace-locate", "定位原消息", p, false).on_click(
+                cx.listener(move |_, _, _, cx| {
+                    scroll.scroll_to_top_of_item(index);
+                    cx.notify();
+                }),
+            ));
+        } else if let Some(trigger) = &identity.trigger
+            && identity.trigger_session.is_some()
+            && (self.model.busy().is_none() || self.model.can_background())
+        {
+            let target = trigger.clone();
+            footer = footer.child(
+                button("trace-hook-source", "定位来源会话", p, true).on_click(
+                    cx.listener(move |d, _, w, cx| d.open_recorded_session(target.clone(), w, cx)),
+                ),
+            );
+        }
         if let Some(trigger) = &identity.trigger
             && let Some(event) = run.context.links.iter().find_map(|link| {
                 let e = link.record.as_ref()?;
@@ -698,13 +795,12 @@ impl Desktop {
                 cx,
             ))
         }
-        drawer = drawer.child(body).child(footer.child(div().flex_1()).child(
-            button("trace-return", "返回运行", p, false).on_click(cx.listener(|d, _, _, c| {
-                d.live.inspect = None;
-                d.live.hover = None;
-                c.notify()
-            })),
-        ));
+        drawer = drawer.child(body).child(
+            footer.child(div().flex_1()).child(
+                button("trace-return", "返回运行", p, false)
+                    .on_click(cx.listener(|d, _, w, c| d.close_evidence(w, c))),
+            ),
+        );
         // Leave the original drawer mounted so returning keeps its exact scroll
         // offset, selection and expanded messages, including nested receipts.
         if history.is_some()

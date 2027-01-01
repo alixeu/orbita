@@ -72,7 +72,6 @@ pub enum Reply {
     Waiting,
     Registered,
     Queued(Value),
-    Skipped(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,31 +85,48 @@ pub enum Outcome {
 /// lifecycle layer. Keep it separate from agent-provided data. A successful
 /// `Checked` is an assertion by the host that it verified the actual evidence.
 /// The host must recheck the current evidence before releasing any delivery.
+/// Tool declarations with matchers require the lifecycle host's bound evidence.
 pub fn dispatch<'a>(
     definition: &'a Value,
     event: &Event<'_>,
     receipts: &mut Map<String, Value>,
     execute: impl FnMut(Call<'a>) -> Result<Reply>,
 ) -> Result<Outcome> {
-    dispatch_with_target(definition, event, None, receipts, execute)
+    dispatch_with_context(definition, event, None, receipts, execute)
 }
 
-pub(super) fn dispatch_with_target<'a>(
+pub(super) fn delegation_target<'a>(tool: Option<&str>, context: &'a Value) -> Option<&'a str> {
+    (tool == Some("delegate_task"))
+        .then(|| context["tool_args"]["role"].as_str())
+        .flatten()
+}
+
+pub(super) fn dispatch_with_context<'a>(
     definition: &'a Value,
     event: &Event<'_>,
-    target: Option<&str>,
+    evidence: Option<(&Value, &Value)>,
     receipts: &mut Map<String, Value>,
     mut execute: impl FnMut(Call<'a>) -> Result<Reply>,
 ) -> Result<Outcome> {
     event.validate()?;
-    for step in plan(
+    let target = evidence.and_then(|(context, _)| delegation_target(event.tool, context));
+    let mut steps = plan(
         definition,
         event.role,
         event.event,
         event.tool,
         target,
         event.status,
-    )? {
+    )?;
+    // Resolve conditions before recursion checks or side effects. A rule that
+    // did not match cannot create an edge in the execution chain.
+    for step in &mut steps {
+        if step.matched() && step.declaration.get("matcher").is_some() {
+            let (context, fields) = evidence.context("Missing host evidence for hook matcher")?;
+            step.skip = matcher::miss(step.declaration, event.event, context, fields)?;
+        }
+    }
+    for step in steps {
         let tracked = step.tracked();
         if !step.matched() && (!tracked || step.declaration["tool"].as_str() != event.tool) {
             continue;
@@ -122,7 +138,11 @@ pub(super) fn dispatch_with_target<'a>(
             receipt["matcher"] = step.declaration["matcher"].clone();
             receipt["recipient"] = step.declaration["recipient"].clone();
             receipt["matched"] = json!(step.matched());
-            receipt["reason"] = json!("Trigger and conditions matched");
+            receipt["reason"] = json!(
+                step.skip
+                    .as_deref()
+                    .unwrap_or("Trigger and conditions matched")
+            );
             receipt["forward_result"] = json!(step.declaration["forward_result"] == true);
         }
         if let Some(saved) = receipts.get(&key)
@@ -134,7 +154,11 @@ pub(super) fn dispatch_with_target<'a>(
             continue;
         }
         let result = match &step.skip {
-            Some(reason) => Ok(Reply::Skipped(reason.clone())),
+            Some(_) => {
+                receipt["state"] = json!("skipped");
+                receipts.insert(key, receipt);
+                continue;
+            }
             None => match step.call(event) {
                 Ok(call) => execute(call),
                 Err(error) => {
@@ -577,12 +601,16 @@ impl<'a> Step<'a> {
     /// None means consult the host again, under the same idempotency key.
     fn replay(&self, saved: &Value, expected: &Value) -> Result<Option<Outcome>> {
         ensure!(
-            saved["binding"] == expected["binding"] && saved["handler"] == expected["handler"],
+            saved["binding"] == expected["binding"]
+                && saved["handler"] == expected["handler"]
+                && saved["matched"] == expected["matched"],
             "Conflicting hook receipt at {}",
             self.path
         );
         match (self.asynchronous(), saved["state"].as_str()) {
-            (_, Some("skipped")) if self.tracked() => Ok(Some(Outcome::Continue)),
+            (_, Some("skipped")) if self.tracked() && !self.matched() => {
+                Ok(Some(Outcome::Continue))
+            }
             (true, Some("registered")) => Ok(Some(Outcome::Continue)),
             (false, Some("checked")) => Ok(Some(verdict(saved)?)),
             (false, Some("waiting")) | (_, Some("fault")) => Ok(None),
@@ -592,18 +620,12 @@ impl<'a> Step<'a> {
 
     fn record(&self, reply: Reply, receipt: &mut Value) -> Result<Outcome> {
         match (self.asynchronous(), reply) {
-            (_, Reply::Skipped(reason)) if self.tracked() => {
-                receipt["state"] = json!("skipped");
-                receipt["matched"] = json!(false);
-                receipt["reason"] = json!(reason);
-                Ok(Outcome::Continue)
-            }
             (true, Reply::Queued(response)) if self.queued_action() => {
                 receipt["state"] = json!("registered");
                 receipt["response"] = response;
                 Ok(Outcome::Continue)
             }
-            (_, Reply::Skipped(_) | Reply::Queued(_)) => bail!("Unexpected hook reply"),
+            (_, Reply::Queued(_)) => bail!("Unexpected hook reply"),
             (true, Reply::Registered) => {
                 receipt["state"] = json!("registered");
                 Ok(Outcome::Continue)

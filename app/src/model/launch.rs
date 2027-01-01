@@ -370,8 +370,10 @@ impl Model {
                 thread,
                 index,
                 step,
+                boundary,
+                ..
             } => {
-                self.validate_todo(thread, *index, step)?;
+                self.validate_todo(thread, *index, step, *boundary)?;
                 step.clone()
             }
             Source::Chat(id) => {
@@ -534,14 +536,12 @@ impl Model {
             .as_ref()
             .context("请选择工作流。")?
             .clone();
-        if self.launch.topic_project.is_some() {
-            let key = self.library.active().context("请选择工作流。")?;
-            let saved = Workflow::read_copy(&self.library.path_for(key)?)?;
-            ensure!(
-                saved.definition() == workflow.definition(),
-                "工作流模板已更改，请重新选择并预检。"
-            );
-        }
+        let key = self.library.active().context("请选择工作流。")?;
+        let saved = Workflow::read_copy(&self.library.path_for(key)?)?;
+        ensure!(
+            saved.definition() == workflow.definition(),
+            "工作流模板已更改，请重新选择并预检。"
+        );
         let publish = self.launch.publish;
         self.spawn(label, move |dir| {
             let temp = tempfile::tempdir()?;
@@ -618,7 +618,13 @@ impl Model {
         self.with_selected_workflow(
             "检查项目配置与工作流",
             move |dir, path, publish| {
-                checked.policy = Some(engine::preflight(dir, path, publish, &checked.definition)?);
+                checked.policy = Some(engine::preflight(
+                    dir,
+                    path,
+                    publish,
+                    &checked.definition,
+                    &checked.copy,
+                )?);
                 Ok(Update::Tracking(Box::new(tracking::Response::Checked(
                     Box::new(checked),
                 ))))

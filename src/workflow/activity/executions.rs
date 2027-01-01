@@ -11,40 +11,51 @@ struct Launch {
     usage: UsageTotals,
 }
 
-/// Same snapshot for scheduler rows and desktop trace links. Missing launches
-/// outside the window deliberately have no metrics rather than partial totals.
+/// Bounded display projection across a task's revisions. Launch IDs remain the
+/// execution identity; revision, run, and session are all part of attribution.
 pub fn executions(db: &Db<'_>, task: &Task) -> Result<HashMap<i64, Value>> {
+    project(db, task, None)
+}
+
+/// Activity summaries describe the current plan. The full journal projection
+/// above additionally serves historical execution cards.
+pub(super) fn current_executions(db: &Db<'_>, task: &Task) -> Result<HashMap<i64, Value>> {
+    project(db, task, Some(task.revision))
+}
+
+fn project(db: &Db<'_>, task: &Task, revision: Option<i64>) -> Result<HashMap<i64, Value>> {
     // Sort IDs only. A trace may include multi-megabyte tool output or message
     // content, neither of which belongs in the display projection.
-    let mut stmt = db.prepare_cached("SELECT id,run_id,kind,
+    let mut stmt = db.prepare_cached("SELECT id,revision,run_id,kind,
         CASE WHEN kind='pi_trace' THEN json_remove(data,'$.message.content','$.args',
         '$.partialResult','$.result.content','$.result.details','$.assistantMessageEvent.partial')
         ELSE data END,created_at FROM events WHERE id IN (
         SELECT id FROM events
-        WHERE task_id=?1 AND revision=?2 AND kind IN ('pi_session','pi_trace','todo_list_updated',
+        WHERE task_id=?1 AND (?2 IS NULL OR revision=?2) AND kind IN ('pi_session','pi_trace','todo_list_updated',
         'workflow_hook','workflow_hook_result','workflow_hook_agent_started','workflow_hook_agent_settled','workflow_hook_agent_fault')
         ORDER BY id DESC LIMIT ?3) ORDER BY id")?;
-    let mut rows = stmt.query(params![task.id, task.revision, WINDOW])?;
+    let mut rows = stmt.query(params![task.id, revision, WINDOW])?;
     let mut launches = HashMap::<i64, Launch>::new();
     let mut sessions = HashMap::new();
     let mut owners = HashMap::new();
     let mut hooks = HashMap::new();
     let mut related = Vec::new();
-    let mut before_launch = HashMap::<_, Vec<String>>::new();
+    let mut before_launch = HashMap::<_, Vec<_>>::new();
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let run = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-        let kind: String = row.get(2)?;
-        let d: Value = row.get(3)?;
-        let at: i64 = row.get(4)?;
+        let revision: i64 = row.get(1)?;
+        let run = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+        let kind: String = row.get(3)?;
+        let d: Value = row.get(4)?;
+        let at: i64 = row.get(5)?;
         let session = d["loop_session_id"]
             .as_str()
             .or_else(|| d["session_id"].as_str())
             .unwrap_or_default();
-        let key = (run, session.to_owned());
+        let key = (revision, run, session.to_owned());
         if kind == "pi_session" && !session.is_empty() {
             let node = d["orch_node_id"].as_str().unwrap_or(&task.id);
-            owners.insert((key.0.clone(), node.to_owned()), id);
+            owners.insert((revision, key.1.clone(), node.to_owned()), id);
             if let Some(keys) = before_launch.remove(&key) {
                 related.extend(keys.into_iter().map(|k| (id, k)));
             }
@@ -55,7 +66,7 @@ pub fn executions(db: &Db<'_>, task: &Task) -> Result<HashMap<i64, Value>> {
                 "source_session":d["source_session"].as_str().filter(|v|display_text(v)==*v),
                 "hooks":[],"hook_only":d["hook_key"].as_str().is_some_and(|s|!s.is_empty())});
             if let Some(k) = d["hook_key"].as_str() {
-                related.push((id, k.to_owned()));
+                related.push((id, (revision, k.to_owned())));
             }
             info["title"] = json!(d["assignment_title"].as_str().map(|s| preview(s, 160)));
             launches.insert(
@@ -69,7 +80,7 @@ pub fn executions(db: &Db<'_>, task: &Task) -> Result<HashMap<i64, Value>> {
         }
         if kind == "todo_list_updated" {
             if let Some(role) = d["role"].as_str()
-                && let Some(owner) = owners.get(&(key.0, role.to_owned()))
+                && let Some(owner) = owners.get(&(revision, key.1.clone(), role.to_owned()))
                 && let Some(mut todos) = crate::store::normalize_todo_list(&d["todos"])
             {
                 for item in todos.as_array_mut().unwrap() {
@@ -81,7 +92,8 @@ pub fn executions(db: &Db<'_>, task: &Task) -> Result<HashMap<i64, Value>> {
         }
         if kind.starts_with("workflow_hook") {
             if let Some(k) = d["key"].as_str().filter(|s| !s.is_empty()) {
-                let hook = hooks.entry(k.to_owned()).or_insert_with(|| json!({}));
+                let hook_key = (revision, k.to_owned());
+                let hook = hooks.entry(hook_key.clone()).or_insert_with(|| json!({}));
                 // The trigger owns the visible ID. A child can start before the
                 // trigger transaction commits and a receipt can arrive much later.
                 if kind == "workflow_hook" && hook["id"].is_null() {
@@ -102,9 +114,9 @@ pub fn executions(db: &Db<'_>, task: &Task) -> Result<HashMap<i64, Value>> {
                 hook["latest_event_id"] = json!(id);
                 hook["kind"] = json!(kind);
                 if let Some(owner) = sessions.get(&key) {
-                    related.push((*owner, k.to_owned()));
-                } else if kind == "workflow_hook" && !session.is_empty() && !key.0.is_empty() {
-                    before_launch.entry(key).or_default().push(k.to_owned());
+                    related.push((*owner, hook_key));
+                } else if kind == "workflow_hook" && !session.is_empty() && !key.1.is_empty() {
+                    before_launch.entry(key).or_default().push(hook_key);
                 }
             }
             continue;
@@ -152,10 +164,11 @@ pub fn executions(db: &Db<'_>, task: &Task) -> Result<HashMap<i64, Value>> {
         {
             info["context_window"] = json!(window);
         }
-        if let Some(tokens) = context["tokens"]
-            .as_u64()
-            .or_else(|| d["contextTokens"].as_u64())
-        {
+        if let Some(tokens) = context["tokens"].as_u64() {
+            info["context_tokens"] = json!(tokens);
+        } else if context.get("tokens").is_some_and(Value::is_null) {
+            info["context_tokens"] = Value::Null;
+        } else if let Some(tokens) = d["contextTokens"].as_u64() {
             info["context_tokens"] = json!(tokens);
         }
         let assistant = ty == "message_end" && msg["role"] == "assistant";
@@ -212,14 +225,15 @@ pub fn executions(db: &Db<'_>, task: &Task) -> Result<HashMap<i64, Value>> {
             let u = launch.usage;
             if u.reported_messages > 0 {
                 info["tokens"] = json!(u.total);
-                info["partial"] = json!(u.partial_messages > 0 || u.unreported_messages > 0);
-                if info["partial"] == false {
+                let partial = u.partial_messages > 0 || u.unreported_messages > 0;
+                info["partial"] = json!(partial);
+                if !partial {
                     info["cache_hit_rate"] = json!(u.cache_hit_rate());
+                    info["cache_read"] = json!(u.cache_read);
+                    info["cache_write"] = json!(u.cache_write);
+                    info["input"] = json!(u.input);
+                    info["output"] = json!(u.output);
                 }
-                info["cache_read"] = json!(u.cache_read);
-                info["cache_write"] = json!(u.cache_write);
-                info["input"] = json!(u.input);
-                info["output"] = json!(u.output);
             }
             (id, launch.info)
         })

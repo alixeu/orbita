@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::{MAX_VERSIONS, text, version};
+use super::{BODY_LIMIT, MAX_VERSIONS, text, version};
 use crate::brainstorming::{bundle, candidate, review};
 use crate::orchestration::{records::Record, workflow};
 use crate::store::{Db, Task};
@@ -69,6 +69,29 @@ pub(super) fn read(db: &Db<'_>, task: &Task) -> Result<(Vec<Value>, String)> {
     Ok((versions, comparison.join("\n\n")))
 }
 
+pub(super) fn project_review(status: &str, checks: &[Value]) -> Value {
+    // host_commands also records reads and directory listings. Only expose
+    // bounded counts, never tool arguments, diagnostics or output excerpts.
+    let counts = |tools: &[&str]| {
+        let matching = checks.iter().filter(|check| {
+            check["tool"]
+                .as_str()
+                .is_some_and(|name| tools.contains(&name))
+        });
+        let succeeded = matching
+            .clone()
+            .filter(|check| check["success"] == true)
+            .count();
+        json!({"succeeded": succeeded, "total": matching.count()})
+    };
+    json!({
+        "verified": status == "verified",
+        "reads": counts(&["read", "read_input"]),
+        "listings": counts(&["list_files"]),
+        "commands": counts(&["bash"]),
+    })
+}
+
 fn render(db: &Db<'_>, task: &Task, delivered: bool) -> Result<(Value, Record)> {
     let state = workflow::State::load(&task.data)?;
     let scope = state.scope(task)?;
@@ -97,6 +120,7 @@ fn render(db: &Db<'_>, task: &Task, delivered: bool) -> Result<(Value, Record)> 
         record.body["ordinal"].as_u64().unwrap_or_default(),
         record.id
     )];
+    let mut evaluation = None;
     let reviews = review::records_for(db, task)?;
     let evidence = review::evidence_digest(db, task)?;
     if let Some(status) = review::applicable(&reviews, &record, &evidence)
@@ -110,6 +134,7 @@ fn render(db: &Db<'_>, task: &Task, delivered: bool) -> Result<(Value, Record)> 
         let detail = receipt.body["summary"].as_str().unwrap_or_default();
         lines.push(format!("复核{label} · {}", text(detail, 1_000)));
         let checks = array_items(&receipt.body["host_commands"]);
+        evaluation = Some(project_review(status, checks.as_slice()));
         if !checks.as_slice().is_empty() {
             let passed = checks.clone().filter(|c| c["success"] == true).count();
             lines.push(format!("命令校验 · 通过 {passed}/{}", checks.len()));
@@ -120,16 +145,36 @@ fn render(db: &Db<'_>, task: &Task, delivered: bool) -> Result<(Value, Record)> 
     if let Some(notes) = record.body["revision_notes"].as_str() {
         lines.push(format!("修订说明 · {}", text(notes, 1_000)));
     }
+    let mut files = Vec::new();
+    let mut remaining = BODY_LIMIT;
+    let mut truncated = false;
     for doc in array_items(&record.body["documents"]) {
-        lines.push(format!(
-            "\n## {}\n\n{}",
-            string(doc, "path")?,
-            string(doc, "text")?
-        ));
+        let path = string(doc, "path")?;
+        let body = string(doc, "text")?;
+        lines.push(format!("\n## {path}\n\n{body}"));
+        if remaining == 0 {
+            truncated = true;
+            continue;
+        }
+        let path = text(path, remaining);
+        let path_len = path.chars().count();
+        if path_len > remaining {
+            truncated = true;
+            remaining = 0;
+            continue;
+        }
+        remaining -= path_len;
+        let content = text(body, remaining);
+        let length = content.chars().count();
+        truncated |= length > remaining;
+        remaining = remaining.saturating_sub(length);
+        files.push(json!({"path":path,"content":content}));
     }
     let title = format!("v{} · {label}", scope.version);
-    Ok((
-        version(scope.version, &title, &summary, &lines.join("\n")),
-        record,
-    ))
+    let mut row = version(scope.version, &title, &summary, &lines.join("\n"));
+    row["delivery"] = json!({
+        "files":files, "truncated":truncated, "evaluation":evaluation,
+        "candidate":text(&record.id, 120), "delivered":delivered,
+    });
+    Ok((row, record))
 }

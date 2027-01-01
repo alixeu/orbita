@@ -1,5 +1,5 @@
 use super::*;
-use orbita::workflow::chat::{ChatControl, ChatStream, stream_pair};
+use orbita::workflow::chat::{ChatBatch, ChatControl, ChatStream, stream_pair};
 
 pub(super) struct Live {
     control: ChatControl,
@@ -7,9 +7,9 @@ pub(super) struct Live {
     project: PathBuf,
     source: Option<String>,
     resuming_other: bool,
+    structured_reply: bool,
     submitted: Option<orbita_app::chat::Message>,
-    text: String,
-    tools: usize,
+    batch: ChatBatch,
 }
 
 impl Live {
@@ -24,6 +24,7 @@ impl Model {
         &mut self,
         label: &'static str,
         target: Option<&str>,
+        structured_reply: bool,
         submitted: Option<orbita_app::chat::Message>,
         work: impl FnOnce(&Path, ChatStream) -> Result<Update> + Send + 'static,
     ) -> Result<()> {
@@ -33,12 +34,12 @@ impl Model {
         let live = Live {
             control,
             submitted,
+            structured_reply,
             generation: orbita::id(),
             project: repo.clone(),
             source: self.talk.as_ref().map(|chat| chat.id.clone()),
             resuming_other: target != self.talk.as_ref().map(|chat| chat.id.as_str()),
-            text: String::new(),
-            tools: 0,
+            batch: ChatBatch::default(),
         };
         self.spawn_worker(label, JobKind::Chat(Box::new(live)), move || {
             work(&repo, stream)
@@ -57,14 +58,40 @@ impl Model {
         Some((&live.generation, live.submitted.as_ref()?))
     }
 
+    // The editor compares and initializes from the same presentation value.
+    // An untouched empty next-message field never overwrites the saved submission.
+    pub fn editor_value(&self, key: Key) -> &str {
+        if key == Key::Message
+            && self.chat_submission().is_some()
+            && !self.conversation.edited_during_turn
+        {
+            ""
+        } else {
+            self.value(key)
+        }
+    }
+
     pub fn chat_progress(&self) -> Option<(&str, usize)> {
         let live = self.live_chat()?;
         // While switching threads, the old transcript remains on screen until
         // the runtime confirms the target. Never append target text to it.
-        Some((
-            if live.resuming_other { "" } else { &live.text },
-            live.tools,
-        ))
+        Some(if live.resuming_other {
+            ("", 0)
+        } else {
+            (
+                &live.batch.text,
+                live.batch.tools.as_ref().map_or(0, Vec::len),
+            )
+        })
+    }
+
+    pub fn structured_chat_reply(&self) -> bool {
+        self.live_chat().is_some_and(|live| live.structured_reply)
+    }
+
+    pub fn chat_activity(&self) -> Option<&ChatBatch> {
+        let live = self.live_chat()?;
+        (!live.resuming_other).then_some(&live.batch)
     }
 
     pub fn chat_stop_token(&self) -> Option<&str> {
@@ -103,11 +130,7 @@ impl Model {
         let Some(batch) = live.control.drain() else {
             return false;
         };
-        if batch.reset {
-            live.text.clear();
-        }
-        orbita::workflow::chat::ChatBatch::append_preview(&mut live.text, &batch.text);
-        live.tools += batch.tools_started;
+        live.batch.apply(batch);
         true
     }
 }

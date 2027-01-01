@@ -34,7 +34,7 @@ pub(super) fn orbita_logo() -> AnyElement {
 }
 
 #[derive(Clone)]
-struct Template {
+pub(super) struct Template {
     key: String,
     title: String,
     root: PathBuf,
@@ -63,6 +63,27 @@ struct Composer {
     input: Entity<TextareaState>,
 }
 
+struct ChatActivity {
+    ids: Vec<String>,
+    last_message: Option<String>,
+    times: Result<HashMap<String, i64>, String>,
+    _load: Task<()>,
+}
+
+fn activity_age(at: i64, now: i64, compact: bool) -> Option<String> {
+    let seconds = now.checked_sub(at)?;
+    if at <= 0 || seconds < 0 {
+        return None;
+    }
+    let (count, unit) = match seconds {
+        0..60 => return Some("刚刚".into()),
+        60..3600 => (seconds / 60, if compact { "分" } else { "分钟" }),
+        3600..86400 => (seconds / 3600, if compact { "时" } else { "小时" }),
+        _ => (seconds / 86400, "天"),
+    };
+    Some(format!("{count}{unit}前"))
+}
+
 struct ProjectHistory {
     project: PathBuf,
     run: Option<String>,
@@ -78,16 +99,20 @@ enum Topics {
 
 #[derive(Default)]
 pub(super) struct Sidebar {
+    template_scroll: ScrollHandle,
     list_scroll: ScrollHandle,
     filter: Option<Entity<InputState>>,
     picker: Option<Template>,
+    folder_template: Option<Template>,
     target_focus: Vec<FocusHandle>,
     topic_origin: Option<WeakFocusHandle>,
     composer: Option<Composer>,
     history: Option<ProjectHistory>,
+    activity: Option<ChatActivity>,
     mini: HashMap<String, Result<Preview, String>>,
     scope: Option<PathBuf>,
-    owners: HashMap<String, Option<String>>,
+    project: Option<PathBuf>,
+    filtering: bool,
 }
 
 impl Sidebar {
@@ -98,17 +123,26 @@ impl Sidebar {
                 ..Default::default()
             };
         }
-        // Task snapshots carry a definition digest, never a library copy ID.
-        // Identical copies, edited versions and unverified histories stay ungrouped.
-        self.owners.clear();
-        for (key, _) in library.choices() {
+        // Folder dialogs and restored sessions can bypass the project row.
+        if self.project.as_deref() != library.project() {
+            self.project = library.project().map(Path::to_owned);
+            self.activity = None;
+            self.history = None;
+            self.filtering = false;
+            self.filter = None;
+            self.list_scroll.set_offset(Default::default());
+        }
+        let choices = library.choices();
+        self.mini
+            .retain(|key, _| choices.iter().any(|(id, _)| key.as_str() == *id));
+        for (key, _) in choices {
             if library.active() == Some(key)
                 && !matches!(self.mini.get(key), Some(Ok(preview))
                     if library.selected_preview_matches(&preview.digest, &preview.faces))
             {
                 self.mini.remove(key);
             }
-            let preview = self.mini.entry(key.to_owned()).or_insert_with(|| {
+            self.mini.entry(key.to_owned()).or_insert_with(|| {
                 library
                     .preview(key)
                     .map(|(digest, design)| Preview {
@@ -118,17 +152,7 @@ impl Sidebar {
                     })
                     .map_err(|e| orbita::pi::sessions::display_text(&format!("{e:#}")))
             });
-            if let Ok(preview) = preview {
-                self.owners
-                    .entry(preview.digest.clone())
-                    .and_modify(|owner| *owner = None)
-                    .or_insert_with(|| Some(key.to_owned()));
-            }
         }
-    }
-
-    pub(super) fn workflow_key(&self, digest: &str) -> Option<&str> {
-        self.owners.get(digest)?.as_deref()
     }
 }
 
@@ -174,6 +198,11 @@ fn section(title: impl Into<SharedString>, p: Palette) -> Div {
         .px(px(10.))
         .truncate()
         .flex_none()
+}
+
+fn mark_attention(row: Stateful<Div>, title: &str, p: Palette) -> Stateful<Div> {
+    row.aria_label(format!("{title} · 需关注"))
+        .child(div().size(px(7.)).flex_none().rounded_full().bg(p.warn))
 }
 
 fn item(id: String, text: String, icon: Option<&str>, active: bool, p: Palette) -> Stateful<Div> {
@@ -255,7 +284,7 @@ impl Desktop {
         if window.viewport_size().width < px(1120.) {
             200.
         } else {
-            224.
+            238.
         }
     }
 
@@ -335,6 +364,51 @@ impl Desktop {
         c.notify();
     }
 
+    pub(super) fn take_folder_template(&mut self) -> Option<Template> {
+        self.sidebar.folder_template.take()
+    }
+
+    pub(super) fn continue_folder_template(
+        &mut self,
+        template: Template,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        if self.sidebar.composer.is_some() || self.sidebar.picker.is_some() {
+            self.protect_topic(w, c);
+            return;
+        }
+        if template.root != self.model.library.root()
+            || self.model.library.path_for(&template.key).is_err()
+        {
+            self.error(anyhow::anyhow!("模板已更改，请重新选择。"), w, c);
+            return;
+        }
+        let projects = self.model.library.projects();
+        match projects.as_slice() {
+            [target] => self.compose_topic(template, target.clone(), w, c),
+            [] => self.error(
+                anyhow::anyhow!("项目目录未添加到项目列表，请重新选择。"),
+                w,
+                c,
+            ),
+            _ => {
+                self.sidebar.topic_origin = w.focused(c).map(|focus| focus.downgrade());
+                self.sidebar.picker = Some(template);
+                self.sidebar
+                    .list_scroll
+                    .scroll_to_top_of_item(self.model.background.len());
+                self.sidebar
+                    .target_focus
+                    .resize_with(projects.len(), || c.focus_handle());
+                if let Some(focus) = self.sidebar.target_focus.first() {
+                    w.focus(focus, c);
+                }
+                c.notify();
+            }
+        }
+    }
+
     fn compose_topic(
         &mut self,
         template: Template,
@@ -395,6 +469,80 @@ impl Desktop {
         self.sidebar.filter = None;
         self.perform(Action::Preflight, w, c);
     }
+    fn sidebar_history(&mut self, only: bool, w: &mut Window, c: &mut Context<Self>) {
+        // Go schedules the first page immediately, so set its filter before dispatch.
+        let previous = self.model.tracking.attention_only;
+        if self.model.busy().is_none() {
+            self.model.tracking.attention_only = only;
+        }
+        self.dispatch(Action::Go(Page::History), w, c);
+        if self.model.page != Page::History {
+            self.model.tracking.attention_only = previous;
+        }
+    }
+
+    fn load_chat_activity(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let library = &self.model.library;
+        let Some(project) = library.project().filter(|path| !library.folded(path)) else {
+            self.sidebar.activity = None;
+            return;
+        };
+        let ids = library.recent();
+        if ids.is_empty() {
+            self.sidebar.activity = None;
+            return;
+        }
+        let last_message = self
+            .model
+            .talk
+            .as_ref()
+            .and_then(|chat| chat.messages.last())
+            .and_then(|message| message.message_id.as_deref());
+        if self.sidebar.activity.as_ref().is_some_and(|activity| {
+            activity.ids == ids && activity.last_message.as_deref() == last_message
+        }) {
+            return;
+        }
+        let path = project.to_owned();
+        let requested = ids.to_owned();
+        let load = c.spawn_in(w, async move |weak, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    orbita_app::engine::sessions::latest_messages(&path, &requested)
+                })
+                .await;
+            let refresh = result.as_ref().is_ok_and(|times| !times.is_empty());
+            let _ = weak.update_in(cx, |this, _, cx| {
+                if this.sidebar.project.as_deref() != this.model.library.project() {
+                    return;
+                }
+                if let Some(activity) = &mut this.sidebar.activity {
+                    activity.times =
+                        result.map_err(|e| orbita::pi::sessions::display_text(&format!("{e:#}")));
+                    cx.notify();
+                }
+            });
+            // The sidebar owns this task. Closing it or changing projects drops
+            // the timer. Only repaint the relative labels, never poll the store.
+            if refresh {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(60))
+                        .await;
+                    if weak.update_in(cx, |_, _, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        self.sidebar.activity = Some(ChatActivity {
+            ids: ids.to_owned(),
+            last_message: last_message.map(str::to_owned),
+            times: Ok(HashMap::new()),
+            _load: load,
+        });
+    }
+
     fn sidebar_projects(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let Some(project) = self
             .model
@@ -454,8 +602,10 @@ impl Desktop {
         self.sidebar_projects(w, c);
         let width = self.sidebar_width(w);
         if width == 0. {
+            self.sidebar.activity = None;
             return None;
         }
+        self.load_chat_activity(w, c);
         let search = self.sidebar.filter.get_or_insert_with(|| {
             let field = c.new(|cx| {
                 InputState::new(w, cx)
@@ -465,6 +615,7 @@ impl Desktop {
             c.subscribe(&field, |this, _, event: &InputEvent, c| {
                 if matches!(event, InputEvent::Change) {
                     this.sidebar.list_scroll.set_offset(Default::default());
+                    this.sidebar.template_scroll.set_offset(Default::default());
                     c.notify()
                 }
             })
@@ -472,6 +623,7 @@ impl Desktop {
             field
         });
         let query = search.read(c).value().trim().to_lowercase();
+        let filter_focus = search.focus_handle(c);
         let search = super::shell::search_field(search, "搜索项目、工作流与会话", p);
         let matches = |s: &str| query.is_empty() || s.to_lowercase().contains(&query);
         let selected_page = (!self.model.settings_open).then_some(self.model.page);
@@ -518,7 +670,16 @@ impl Desktop {
                         .child(self.sidebar_toggle(c))
                     }),
             )
-            .child(div().flex_none().mb(px(6.)).child(search))
+            .when(self.sidebar.filtering, |rail| {
+                rail.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_none()
+                        .mb(px(6.))
+                        .child(search),
+                )
+            })
             .child(
                 nav(
                     "side-new",
@@ -530,25 +691,10 @@ impl Desktop {
                 )
                 .child(div().flex_1())
                 .child(label("⌘N", CAPTION, p.muted))
+                .border_1()
+                .border_color(p.line)
+                .h(px(36.))
                 .on_click(Desktop::on_click(c, Action::NewChat)),
-            )
-            .child(
-                nav(
-                    "side-library",
-                    "library-big",
-                    "协作库",
-                    selected_page == Some(Page::Library),
-                )
-                .on_click(Desktop::on_click(c, Action::Collection)),
-            )
-            .child(
-                nav(
-                    "side-history",
-                    "history",
-                    "运行历史",
-                    selected_page == Some(Page::History),
-                )
-                .on_click(Desktop::on_click(c, Action::Go(Page::History))),
             );
         let settings = nav(
             "side-settings",
@@ -654,20 +800,24 @@ impl Desktop {
                 Entrance::Panel,
             ));
         }
+        rail = rail.child(self.sidebar_templates(&query, c));
         let mut list = col()
             .id("side-list")
+            .w_full()
+            .min_w_0()
             .track_scroll(&self.sidebar.list_scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .gap_1();
+        let foreground_stop = self.model.stop_target();
         for (index, entry) in self.model.background.iter().enumerate() {
             let target = entry.target.clone();
             let name = project_label(&target.repo, &projects);
             let mut heading = row()
                 .gap_1()
                 .child(label(name, 12., p.ink).flex_1().min_w_0().truncate());
-            if entry.stoppable() {
+            if entry.stoppable() && foreground_stop.as_ref() != Some(&entry.target) {
                 heading = heading.child(button(format!("background-stop-{index}"), "全部停止", p, false)
                     .on_click(c.listener(move |_, _, w, c| {
                         let target = target.clone();
@@ -682,7 +832,7 @@ impl Desktop {
                             }
                         }).detach();
                     })));
-            } else if !entry.active() {
+            } else if !entry.active() && foreground_stop.as_ref() != Some(&entry.target) {
                 heading = heading.child(
                     icon_button(format!("background-dismiss-{index}"), "x", p)
                         .aria_label("关闭后台运行通知")
@@ -785,6 +935,33 @@ impl Desktop {
                         .flex_1(),
                 )
                 .child(
+                    icon_button("side-search", "search", p)
+                        .aria_label("搜索侧边栏")
+                        .aria_expanded(self.sidebar.filtering)
+                        .tooltip(|w, c| {
+                            gpui_component::tooltip::Tooltip::new("搜索侧边栏").build(w, c)
+                        })
+                        .on_click(c.listener(move |this, _, w, c| {
+                            this.sidebar.filtering = !this.sidebar.filtering;
+                            if this.sidebar.filtering {
+                                w.focus(&filter_focus, c);
+                            } else {
+                                this.sidebar.filter = None;
+                                this.sidebar.list_scroll.set_offset(Default::default());
+                                this.sidebar.template_scroll.set_offset(Default::default());
+                                w.focus(&this.focus, c);
+                            }
+                            c.notify();
+                        })),
+                )
+                .child(
+                    icon_button("side-library", "library-big", p)
+                        .aria_label("协作库")
+                        .aria_selected(selected_page == Some(Page::Library))
+                        .tooltip(|w, c| gpui_component::tooltip::Tooltip::new("协作库").build(w, c))
+                        .on_click(Desktop::on_click(c, Action::Collection)),
+                )
+                .child(
                     icon_button("side-open", "folder-plus", p)
                         .aria_label("打开项目")
                         .tooltip(|w, c| {
@@ -864,6 +1041,36 @@ impl Desktop {
                     )
                     .when(active, |el| {
                         el.child(
+                            icon_button("side-history", "history", p)
+                                .aria_label("运行历史")
+                                .aria_selected(
+                                    !self.model.settings_open
+                                        && self.model.page == Page::History
+                                        && !self.model.tracking.attention_only,
+                                )
+                                .tooltip(|w, c| {
+                                    gpui_component::tooltip::Tooltip::new("运行历史").build(w, c)
+                                })
+                                .on_click(
+                                    c.listener(|this, _, w, c| this.sidebar_history(false, w, c)),
+                                ),
+                        )
+                        .child(
+                            icon_button("side-pending", "inbox", p)
+                                .aria_label("待处理")
+                                .aria_selected(
+                                    !self.model.settings_open
+                                        && self.model.page == Page::History
+                                        && self.model.tracking.attention_only,
+                                )
+                                .tooltip(|w, c| {
+                                    gpui_component::tooltip::Tooltip::new("待处理").build(w, c)
+                                })
+                                .on_click(
+                                    c.listener(|this, _, w, c| this.sidebar_history(true, w, c)),
+                                ),
+                        )
+                        .child(
                             icon_button("side-chat-new", "plus", p)
                                 .aria_label("新建会话")
                                 .tooltip(|w, c| {
@@ -876,7 +1083,7 @@ impl Desktop {
             if !active || folded {
                 continue;
             }
-            let (mut children, has_topics) = self.project_topic_rows(path, &query, c);
+            let mut children = self.project_workflows(path, &query, c);
             match self.sidebar.history.as_ref().map(|h| &h.topics) {
                 Some(Topics::Loading { .. }) => {
                     children = children.child(label("读取主题…", CAPTION, p.muted).px_2().py_1());
@@ -898,6 +1105,22 @@ impl Desktop {
                 }
                 _ => {}
             }
+            let now = orbita::now();
+            let activity = self.sidebar.activity.as_ref().map(|a| &a.times);
+            if let Some(Err(error)) = activity {
+                let message = error.clone();
+                children = children.child(
+                    menu_option(action_row("side-chat-retry"), p)
+                        .child(label("重试读取会话时间", CAPTION, p.muted))
+                        .tooltip(move |w, c| {
+                            gpui_component::tooltip::Tooltip::new(message.clone()).build(w, c)
+                        })
+                        .on_click(c.listener(|this, _, _, c| {
+                            this.sidebar.activity = None;
+                            c.notify();
+                        })),
+                );
+            }
             let mut first_chat = true;
             for (j, id) in self.model.library.recent().iter().enumerate() {
                 let title = self.chat_row_title(id);
@@ -905,11 +1128,23 @@ impl Desktop {
                     continue;
                 }
                 if first_chat {
-                    children = children.child(section("会话", p));
+                    children = children.child(
+                        section("会话", p)
+                            .border_t_1()
+                            .border_color(p.line)
+                            .pt(px(8.)),
+                    );
                     first_chat = false;
                 }
-                let selected = self.model.talk.as_ref().is_some_and(|t| &t.id == id)
-                    && selected_page == Some(Page::Chat);
+                let current_chat = self.model.talk.as_ref().is_some_and(|t| &t.id == id);
+                let selected = current_chat && selected_page == Some(Page::Chat);
+                let sending = current_chat && self.model.chat_submission().is_some();
+                let pending = current_chat && !self.model.pending(Page::Chat).is_empty();
+                let age = activity
+                    .and_then(|times| times.as_ref().ok())
+                    .and_then(|times| times.get(id))
+                    .filter(|_| !sending && !pending)
+                    .and_then(|at| activity_age(*at, now, width < 220.));
                 let project = path.clone();
                 let id = id.clone();
                 let info_project = project.clone();
@@ -924,6 +1159,14 @@ impl Desktop {
                         .when(!selected, |s| s.hover(move |s| s.bg(p.hover)))
                         .child(
                             item(format!("side-chat-{j}"), title.clone(), None, selected, p)
+                                .min_h(px(30.))
+                                .when_some(age, |row, age| {
+                                    row.child(label(age, CAPTION, p.muted).flex_none())
+                                })
+                                .when(sending, |row| {
+                                    row.child(label("工作中", CAPTION, p.accent).flex_none())
+                                })
+                                .when(pending, |row| mark_attention(row, &title, p))
                                 .bg(transparent_black())
                                 .w_auto()
                                 .flex_1()
@@ -969,16 +1212,15 @@ impl Desktop {
                 );
             }
             if first_chat
-                && !has_topics
                 && matches!(
                     self.sidebar.history.as_ref().map(|h| &h.topics),
                     Some(Topics::Ready(_))
                 )
             {
                 let text = if query.is_empty() {
-                    "暂无会话或主题"
+                    "暂无会话"
                 } else {
-                    "未找到会话或主题"
+                    "未找到会话"
                 };
                 children = children.child(label(text, CAPTION, p.muted).px_2().py_1());
             }
@@ -988,27 +1230,30 @@ impl Desktop {
                 Entrance::Row,
             ));
         }
-        // Keep drag sources and project targets independently scrollable.
-        let groups = col()
-            .flex_1()
-            .min_h_0()
-            .child(self.sidebar_workflows(&query, c))
-            .child(list);
         Some(
-            rail.child(groups)
+            rail.child(list)
                 .child(div().flex_none().mt_2().child(settings)),
         )
     }
 
     pub(super) fn project_topics(&self) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
+        self.sidebar_topics()
+            .map(|(id, title, key, _)| (id, title, key))
+    }
+
+    fn sidebar_topics(&self) -> impl Iterator<Item = (&str, &str, Option<&str>, bool)> {
         let current = self
             .model
             .run
             .iter()
             .filter(|r| !r.context.is_subtask)
             .map(|run| {
-                let digest = (!run.context.read_only).then_some(run.context.digest.as_str());
-                (run.id.as_str(), run.title.as_str(), digest)
+                (
+                    run.id.as_str(),
+                    run.title.as_str(),
+                    run.context.workflow_key.as_deref(),
+                    run.needs_attention,
+                )
             });
         // A keyboard search may arrive before the first render after a project switch.
         let cached = match &self.sidebar.history {
@@ -1025,21 +1270,37 @@ impl Desktop {
             .iter()
             .chain(cached)
             .filter(|run| !run.is_subtask)
-            .map(|run| (run.id.as_str(), run.title.as_str(), run.digest.as_deref()));
+            .map(|run| {
+                (
+                    run.id.as_str(),
+                    run.title.as_str(),
+                    run.workflow_key.as_deref(),
+                    run.needs_attention,
+                )
+            });
         let mut seen = HashSet::new();
         current
             .chain(history)
-            .filter(move |(id, _, _)| seen.insert(*id))
+            .filter(move |(id, _, _, _)| seen.insert(*id))
     }
 
-    fn project_topic_rows(&self, project: &Path, query: &str, c: &Context<Self>) -> (Div, bool) {
+    fn project_topic_rows<'a>(
+        &'a self,
+        project: &Path,
+        choices: &[(&str, &str)],
+        query: &str,
+        c: &Context<Self>,
+    ) -> HashMap<Option<&'a str>, Vec<Stateful<Div>>> {
         let p = self.palette;
+        let local_keys: HashSet<_> = choices.iter().map(|&(key, _)| key).collect();
         let mut groups: HashMap<Option<&str>, Vec<Stateful<Div>>> = HashMap::new();
-        for (id, title, digest) in self.project_topics() {
+        for (id, title, key, pending) in self.sidebar_topics() {
             if !query.is_empty() && !title.to_lowercase().contains(query) {
                 continue;
             }
-            let owner = digest.and_then(|digest| self.sidebar.workflow_key(digest));
+            // Never infer provenance from a matching definition. Edited copies keep
+            // their key, while removed copies and legacy runs stay accessible.
+            let owner = key.filter(|key| local_keys.contains(*key));
             let active = !self.model.settings_open
                 && self.run_page()
                 && self.model.run.as_ref().is_some_and(|run| run.id == id);
@@ -1053,7 +1314,9 @@ impl Desktop {
                     active,
                     p,
                 )
-                .pl_3()
+                .min_h(px(28.))
+                .pl(px(24.))
+                .when(pending, |row| mark_attention(row, title, p))
                 .on_click(c.listener(move |this, _, w, c| {
                     if this.model.library.project() == Some(project.as_path()) {
                         this.dispatch(Action::OpenRun(id.clone()), w, c)
@@ -1061,30 +1324,59 @@ impl Desktop {
                 })),
             );
         }
-        let has_topics = !groups.is_empty();
-        let mut rows = col().w_full().min_w_0().pl(px(18.)).gap(px(2.)).flex_none();
-        for (key, title) in self.model.library.choices() {
+        groups
+    }
+
+    fn project_workflows(&self, project: &Path, query: &str, c: &Context<Self>) -> Div {
+        let p = self.palette;
+        let choices = self.model.library.choices();
+        let mut groups = self.project_topic_rows(project, &choices, query, c);
+        let mut list = col().w_full().min_w_0().gap(px(2.)).flex_none();
+        if !groups.is_empty() {
+            list = list.child(section("运行主题", p));
+        }
+        for (key, title) in choices {
             if let Some(topics) = groups.remove(&Some(key)) {
-                rows = rows.child(section(title.to_owned(), p)).children(topics);
+                list = list.child(section(title.to_owned(), p)).children(topics);
             }
         }
         if let Some(other) = groups.remove(&None) {
-            rows = rows.child(section("其他主题", p)).children(other);
+            list = list.child(section("其他主题", p)).children(other);
         }
-        (rows, has_topics)
+        list
     }
 
-    fn sidebar_workflows(&self, query: &str, c: &Context<Self>) -> Div {
+    fn sidebar_templates(&self, query: &str, c: &Context<Self>) -> Stateful<Div> {
         let p = self.palette;
         let library = &self.model.library;
+        let choices = library.choices();
         let mut list = col()
             .id("side-workflows")
             .w_full()
+            .max_h(relative(0.48))
             .min_h_0()
+            .track_scroll(&self.sidebar.template_scroll)
             .overflow_y_scroll()
-            .gap_1();
+            .gap_1()
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .child(section("全局工作流", p).flex_1())
+                    .child(
+                        icon_button("side-create-workflow", "square-pen", p)
+                            .aria_label("新建工作流")
+                            .tooltip(|w, c| {
+                                gpui_component::tooltip::Tooltip::new("新建工作流").build(w, c)
+                            })
+                            .on_click(Desktop::on_click(
+                                c,
+                                Action::Studio(crate::model::studio::Command::Home),
+                            )),
+                    ),
+            );
         let mut empty = true;
-        for (i, (key, title)) in library.choices().into_iter().enumerate() {
+        for (i, (key, title)) in choices.into_iter().enumerate() {
             if !query.is_empty() && !title.to_lowercase().contains(query) {
                 continue;
             }
@@ -1098,9 +1390,16 @@ impl Desktop {
                 && self.model.page == Page::Studio
                 && self.model.studio.draft.is_some()
                 && self.model.studio.key() == Some(key);
-            let graph = match &self.sidebar.mini[key] {
-                Ok(preview) => preview.mini.view(p).into_any_element(),
-                Err(error) => label("模板读取失败", CAPTION, p.danger)
+            let draft = self
+                .model
+                .studio
+                .draft
+                .as_ref()
+                .filter(|_| selected && self.model.studio.dirty());
+            let graph = match (&self.sidebar.mini[key], draft) {
+                (Ok(_), Some(design)) => Mini::project(design).view(p).into_any_element(),
+                (Ok(preview), None) => preview.mini.view(p).into_any_element(),
+                (Err(error), _) => label("模板读取失败", CAPTION, p.danger)
                     .id(("side-template-error", i))
                     .tooltip({
                         let message = error.clone();
@@ -1121,31 +1420,50 @@ impl Desktop {
                             .aria_label(format!("编辑工作流 {title}"))
                             .aria_selected(selected)
                             .flex_col()
-                            .pt(px(4.))
-                            .rounded(px(10.))
-                            .bg(if selected {
-                                p.selected
-                            } else {
-                                p.well.opacity(0.58)
-                            })
+                            .px_0()
+                            .rounded(px(12.))
+                            .when(selected, |row| row.bg(p.selected))
                             .tooltip({
                                 let title = title.to_owned();
                                 move |w, c| {
                                     gpui_component::tooltip::Tooltip::new(title.clone()).build(w, c)
                                 }
                             })
-                            .child(graph)
                             .child(
-                                row().w_full().h(px(32.)).pr(px(26.)).child(
-                                    label(
-                                        title.to_owned(),
-                                        BODY,
-                                        if selected { p.accent } else { p.ink },
-                                    )
-                                    .font_weight(FontWeight::MEDIUM)
+                                div()
+                                    .w_full()
                                     .min_w_0()
-                                    .truncate(),
-                                ),
+                                    .flex_none()
+                                    .rounded(px(12.))
+                                    .border_1()
+                                    .border_color(if selected { p.accent } else { p.line })
+                                    .bg(p.well.opacity(0.78))
+                                    .child(graph),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .h(px(32.))
+                                    .pl(px(9.))
+                                    .gap(px(8.))
+                                    .pr(px(28.))
+                                    .child(
+                                        div()
+                                            .size(px(7.))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(if selected { p.accent } else { p.muted }),
+                                    )
+                                    .child(
+                                        label(
+                                            title.to_owned(),
+                                            BODY,
+                                            if selected { p.accent } else { p.ink },
+                                        )
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .min_w_0()
+                                        .truncate(),
+                                    ),
                             )
                             .on_drag(template.clone(), |t, _, _, cx| cx.new(|_| t.clone()))
                             .on_key_down(c.listener({
@@ -1175,11 +1493,19 @@ impl Desktop {
                                     this.compose_topic(template.clone(), target.clone(), w, c);
                                     return;
                                 }
-                                if this.protect_topic(w, c) {
+                                if projects.is_empty() {
+                                    if this.sidebar.composer.is_some()
+                                        || this.sidebar.picker.is_some()
+                                    {
+                                        this.protect_topic(w, c);
+                                        return;
+                                    }
+                                    this.sidebar.folder_template = Some(template.clone());
+                                    this.dispatch(Action::ChooseFolder, w, c);
                                     return;
                                 }
-                                if projects.is_empty() {
-                                    this.dispatch(Action::ChooseFolder, w, c);
+                                if this.protect_topic(w, c) {
+                                    return;
                                 }
                                 this.sidebar.composer = None;
                                 this.sidebar.topic_origin =
@@ -1207,13 +1533,7 @@ impl Desktop {
             };
             list = list.child(label(message, CAPTION, p.muted).px_2());
         }
-        col()
-            .w_full()
-            .max_h(relative(0.48))
-            .min_h_0()
-            .gap_1()
-            .child(section("全局工作流", p))
-            .child(list)
+        list
     }
 
     // Project selection can succeed even when the next page fails to load.
@@ -1224,8 +1544,6 @@ impl Desktop {
             self.work = Default::default();
             self.operations = Default::default();
             self.inputs = Default::default();
-            self.sidebar.filter = None;
-            self.sidebar.list_scroll.set_offset(Default::default());
         }
     }
 
@@ -1253,6 +1571,11 @@ impl Desktop {
         }
         self.sidebar.composer = None;
         self.sidebar.picker = None;
-        self.dispatch(Action::Go(Page::Chat), w, c);
+        if previous.as_deref() == Some(path.as_path()) {
+            self.dispatch(Action::Go(Page::Chat), w, c);
+        } else {
+            // select_folder owns the restored view and any recovery notice.
+            self.after_update(w, c);
+        }
     }
 }

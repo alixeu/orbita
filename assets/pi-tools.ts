@@ -83,6 +83,17 @@ function queryEvidence<T>(file: string, query: (db: DatabaseSync) => T): T {
   }
 }
 
+// message_end handlers run before session persistence; turn_end has the completed assistant and tool results.
+function registerContextUsage(pi: ExtensionAPI, context: LoopContext) {
+  if (context.agent_workflow !== true) return;
+  pi.on("turn_end", async ({ message }, ctx) => {
+    if (message.role !== "assistant") return;
+    const usage = ctx.getContextUsage();
+    if (usage === undefined) return;
+    await ctx.ui.input("orbita:context_usage:" + context.token, JSON.stringify(usage));
+  });
+}
+
 // Pi forwards raw provider events separately from the assistant's Markdown.
 // Only the provider's completed search and structured citations are evidence.
 function registerNativeSearch(pi: ExtensionAPI, context: LoopContext) {
@@ -439,6 +450,7 @@ export default function loopTools(pi: ExtensionAPI) {
   const nativeSearch = workflow && context.web_research === true;
   if (context.agent_chat === true && workflow) throw new Error("Conflicting chat and workflow scopes.");
   registerCodemode(pi);
+  registerContextUsage(pi, context);
   if (context.agent_chat === true && context.chat_role_prompt) {
     pi.on("before_agent_start", event => ({
       systemPrompt: `${event.systemPrompt}\n\n${context.chat_role_prompt}`,

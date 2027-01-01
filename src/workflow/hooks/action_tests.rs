@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn dispatch_requires_matcher_evidence_before_invoking_a_handler() -> Result<()> {
+    let definition = json!({"roles":{"author":{"hooks":{"before_tool":[rule()]}},"review":{}}});
+    let event = Event {
+        role: "author",
+        event: "before_tool",
+        tool: Some("write"),
+        source: "call",
+        version: "1",
+        status: "running",
+        chain: &[],
+    };
+    let mut receipts = Map::new();
+    let result = dispatch(&definition, &event, &mut receipts, |_| {
+        Ok(Reply::Registered)
+    });
+    assert!(result.is_err());
+    assert!(receipts.is_empty());
+
+    let chain = ["tool:thread_send".to_owned()];
+    let nested = Event {
+        chain: &chain,
+        ..event
+    };
+    let context = json!({"tool_args":{"path":"README.md"}});
+    let outcome = dispatch_with_context(
+        &definition,
+        &nested,
+        Some((&context, &Value::Null)),
+        &mut receipts,
+        |_| panic!("Unmatched actions must never run"),
+    )?;
+    assert_eq!(outcome, Outcome::Continue);
+    assert_eq!(receipts[&nested.key(0)]["state"], "skipped");
+    Ok(())
+}
+
+#[test]
 fn typed_action_replay_and_delivery() -> Result<()> {
     use crate::{
         orchestration::{dag, mailbox},

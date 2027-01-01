@@ -17,8 +17,8 @@ mod todos;
 #[derive(Default)]
 pub(super) struct Work {
     messages: ScrollHandle,
+    first_message: usize,
     info_anchor: Point<Pixels>,
-    alternate_prompts: bool,
     team_prompt: Option<String>,
     submission: Option<String>,
     last_turn: Option<(PathBuf, String, usize)>,
@@ -29,7 +29,6 @@ impl Desktop {
         if self.model.page != Page::Chat
             || !matches!(self.model.conversation.view, View::Messages | View::Status)
         {
-            self.work.last_turn = None;
             self.work.submission = None;
         }
         if !matches!(self.model.conversation.view, View::Team { .. }) {

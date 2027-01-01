@@ -2,45 +2,8 @@ use super::heading;
 use super::*;
 use crate::model::{editing, studio::rules};
 use orbita_app::engine::workflows::{Event, Hook};
-use std::{collections::HashSet, f32::consts::TAU};
 
 impl Desktop {
-    fn draft_bar(&self, d: &Design, cx: &Context<Self>) -> Div {
-        let p = self.palette;
-        let mut bar = row()
-            .flex_none()
-            .justify_center()
-            .border_t_1()
-            .border_color(p.line)
-            .py(px(7.))
-            .px(px(SECTION_GAP))
-            .gap_1()
-            .flex_wrap()
-            .child(edit(
-                cx,
-                link("team-call", "user-round-plus", "添加协作", p),
-                Edit::Connect(d.entry().into()),
-            ))
-            .child(edit(
-                cx,
-                link("team-hooks", "zap", "触发规则", p),
-                Edit::Hooks(None),
-            ))
-            .child(edit(
-                cx,
-                link("team-revise", "feather", "用一句话修改", p),
-                Edit::Revise,
-            ));
-        if self.model.studio.key().is_some() {
-            bar = bar.child(action(
-                cx,
-                link("compare-workflow", "file-diff", "历史对比", p),
-                Action::Editing(editing::Command::History),
-            ));
-        }
-        bar
-    }
-
     pub(super) fn manuscript(
         &mut self,
         d: &Design,
@@ -82,31 +45,16 @@ impl Desktop {
                 Action::Editing(editing::Command::History),
             ));
         }
-        text = text
-            .child(title)
-            .child(heading("本次简报", 16., p))
-            .child(edit(
-                cx,
-                paragraph("paper-brief", p)
-                    .child(
-                        label(
-                            if d.brief.is_empty() {
-                                "填写本次简报".to_owned()
-                            } else {
-                                d.brief.clone()
-                            },
-                            14.,
-                            p.ink,
-                        )
-                        .flex_1()
-                        .min_w_0(),
-                    )
-                    .child(glyph("pencil", 14., p.muted)),
-                Edit::Brief,
-            ));
+        text = text.child(title).child(heading("调用说明", 16., p));
         let ids = d.ids();
-        text = text.child(divider(p)).child(heading("角色与分工", 16., p));
-        for id in &ids {
+        for id in ids
+            .iter()
+            .filter(|id| id.as_str() == d.entry())
+            .chain(ids.iter().filter(|id| id.as_str() != d.entry()))
+        {
+            if id != d.entry() && !self.inspector.show_other_duties {
+                continue;
+            }
             let role = d.role(id);
             let mut who = row()
                 .gap_1()
@@ -181,7 +129,7 @@ impl Desktop {
             }
             let prompt = d.prompt_summary(id);
             let summary = if id == d.entry() {
-                FileKind::without_paths(prompt)
+                prose::Constraints::summary(prompt)
             } else {
                 prompt
             };
@@ -195,8 +143,35 @@ impl Desktop {
                 Edit::Role(id.clone()),
             ));
             text = text.child(person);
+            if id == d.entry() && ids.len() > 1 {
+                let expanded = self.inspector.show_other_duties;
+                text = text.child(
+                    paragraph("other-duties", p)
+                        .aria_expanded(expanded)
+                        .child(glyph(
+                            if expanded {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            15.,
+                            p.muted,
+                        ))
+                        .child(label(
+                            format!("其他角色职责 · {}", ids.len() - 1),
+                            BODY,
+                            p.muted,
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.inspector.show_other_duties = !this.inspector.show_other_duties;
+                            cx.notify();
+                        })),
+                );
+            }
         }
-        text = text.child(divider(p)).child(heading("文件与交付", 16., p));
+        text = text
+            .child(divider(p))
+            .child(heading("引用文件与交付", 16., p));
         for (id, kind) in [
             ("input-file", FileKind::Reference),
             ("delivery-file", FileKind::Deliverable),
@@ -278,7 +253,7 @@ impl Desktop {
                     notes.push("委派后强制等待".into());
                 }
                 if to == *from {
-                    notes.push(format!("连续自调用上限 {} 次", d.self_call_limit(from)));
+                    notes.push(format!("链内自调用上限 {} 次", d.self_call_limit(from)));
                 }
                 if !notes.is_empty() {
                     text = text.child(edit(
@@ -312,7 +287,7 @@ impl Desktop {
                     .child(grow())
                     .child(edit(
                         cx,
-                        link("preview-hooks", "scan", "模拟触发", p),
+                        link("preview-hooks", "scan", "预览匹配", p),
                         Edit::Preview,
                     ))
                     .child(edit(
@@ -339,7 +314,7 @@ impl Desktop {
             for h in group {
                 let i = index;
                 index += 1;
-                let line = rule_line(d, h, i, View::Manuscript, p, cx);
+                let line = rule_line(d, h, i, p, cx);
                 if group.len() < 2 {
                     text = text.child(line);
                     continue;
@@ -359,7 +334,7 @@ impl Desktop {
                     .group_hover("manuscript-row", |s| s.opacity(1.))
                     .p_2()
                     .child(glyph("grip-vertical", 16., p.muted))
-                    .on_drag(drag, move |_, _, _, cx| cx.new(|_| DragLabel(p)));
+                    .on_drag(drag.clone(), move |_, _, _, cx| cx.new(|_| DragLabel(p)));
                 text = text.child(
                     row()
                         .id(("rule-drop", i))
@@ -368,6 +343,14 @@ impl Desktop {
                         .gap_1()
                         .child(handle)
                         .child(line.flex_1())
+                        .child(order_controls(
+                            &format!("hook-{i}"),
+                            h.index,
+                            group.len(),
+                            p,
+                            cx,
+                            |to| Write::MoveRule(Box::new(drag.clone()), to),
+                        ))
                         .on_drop(
                             cx.listener(move |this, source: &prose::RuleMove, window, cx| {
                                 if source.role == target.role
@@ -387,6 +370,88 @@ impl Desktop {
                         ),
                 );
             }
+        }
+        let constraints = std::sync::Arc::new(prose::Constraints::read(d));
+        let count = constraints.lines.len();
+        let constraint =
+            |index| Edit::Prose(Write::Edit(Inline::Constraint(constraints.clone(), index)));
+        text = text
+            .child(divider(p))
+            .child(
+                row()
+                    .flex_none()
+                    .gap_2()
+                    .child(heading("执行约束", 16., p))
+                    .child(grow())
+                    .child(edit(
+                        cx,
+                        link("add-constraint", "plus", "添加约束", p),
+                        constraint(count),
+                    )),
+            )
+            .child(label(
+                format!(
+                    "写入「{}」的角色提示词。工具权限和交付复核仍由工作流控制。",
+                    d.label(d.entry())
+                ),
+                CAPTION,
+                p.muted,
+            ));
+        for (index, line) in constraints.lines.iter().enumerate() {
+            let mut item = row()
+                .id(("constraint", index))
+                .group("manuscript-row")
+                .flex_none()
+                .gap_1();
+            if count > 1 {
+                let drag = ConstraintDrag(constraints.clone(), index);
+                item = item
+                    .child(
+                        row()
+                            .id(("constraint-grip", index))
+                            .aria_label("拖动调整约束顺序")
+                            .cursor_grab()
+                            .p_1()
+                            .opacity(0.)
+                            .group_hover("manuscript-row", |s| s.opacity(1.))
+                            .child(glyph("grip-vertical", 16., p.muted))
+                            .on_drag(drag, move |_, _, _, cx| cx.new(|_| DragLabel(p))),
+                    )
+                    .on_drop(
+                        cx.listener(move |this, source: &ConstraintDrag, window, cx| {
+                            if source.1 != index {
+                                this.dispatch(
+                                    Action::Studio(Edit::Prose(Write::MoveConstraint(
+                                        source.0.clone(),
+                                        source.1,
+                                        index,
+                                    ))),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    );
+            }
+            text = text.child(
+                item.child(edit(
+                    cx,
+                    paragraph(format!("edit-constraint-{index}"), p)
+                        .flex_1()
+                        .aria_label(format!("编辑第 {} 条约束", index + 1))
+                        .child(label(line.clone(), BODY, p.ink).min_w_0().flex_1()),
+                    constraint(index),
+                ))
+                .child(order_controls("constraint", index, count, p, cx, |to| {
+                    Write::MoveConstraint(constraints.clone(), index, to)
+                })),
+            );
+            if matches!(&inline, Some(Inline::Constraint(_, i)) if *i == index) {
+                text = text.children(editor.take());
+            }
+        }
+        if matches!(&inline, Some(Inline::Constraint(_, i)) if *i == count) {
+            text = text.children(editor.take());
         }
         col().flex_1().min_h_0().min_w_0().items_center().child(
             col()
@@ -413,6 +478,15 @@ impl Desktop {
             Inline::Call(line, field) => (
                 format!("@{} → @{} · {}", line.from, line.call().id, field.label()),
                 field.label(),
+            ),
+            Inline::Constraint(list, index) => (
+                if *index == list.lines.len() {
+                    "添加执行约束"
+                } else {
+                    "编辑执行约束（留空移除）"
+                }
+                .into(),
+                "用一句话说明入口角色应遵守的要求",
             ),
             Inline::Duty(id, _) => (format!("@{id} · 职责（留空移除）"), "角色职责"),
             Inline::File(kind, id, _) => (
@@ -491,219 +565,36 @@ impl Desktop {
         }
         form
     }
+}
 
-    pub(super) fn lanes(&self, d: &Design, cx: &Context<Self>) -> Div {
-        let p = self.palette;
-        let hooks = d.hooks();
-        let event_width = rems(11.);
-        let mut stages = scroll("workflow-stages").gap_0();
-        for (n, event) in Event::ALL.into_iter().enumerate() {
-            let mut block = div()
-                .flex()
-                .flex_none()
-                .border_b_1()
-                .border_color(p.line)
-                .child(
-                    row()
-                        .items_start()
-                        .pt(px(15.))
-                        .gap_2()
-                        .w(event_width)
-                        .flex_none()
-                        .child(label(format!("{:02}", n + 1), CAPTION, p.muted))
-                        .child(heading(timing(event), BODY, p)),
-                );
-            for asynchronous in [false, true] {
-                let mut track = col()
-                    .min_w_0()
-                    .flex_1()
-                    .border_l_1()
-                    .border_color(p.line)
-                    .p(px(5.))
-                    .gap_1();
-                let mut empty = true;
-                for (i, h) in hooks
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, h)| h.event == event && h.asynchronous == asynchronous)
-                {
-                    empty = false;
-                    track = track.child(rule_line(d, h, i, View::Lanes, p, cx));
-                }
-                if empty {
-                    track = track.child(label("—", BODY, p.faint).px(px(9.)).py(px(10.)));
-                }
-                block = block.child(track);
-            }
-            stages = stages.child(block);
-        }
-        col()
-            .min_h_0()
-            .flex_1()
-            .child(
-                col()
-                    .flex_1()
-                    .min_h_0()
-                    .px(px(PAGE_PAD))
-                    .pt(px(SECTION_GAP))
-                    .child(
-                        row()
-                            .gap_3()
-                            .flex_none()
-                            .pb(px(SECTION_GAP))
-                            .child(
-                                col()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(heading("规则触发时机", TITLE, p))
-                                    .child(label("实际执行顺序以任务记录为准", BODY, p.muted)),
-                            )
-                            .child(grow())
-                            .child(edit(
-                                cx,
-                                button("test-rules", "模拟触发", p, false),
-                                Edit::Preview,
-                            ))
-                            .child(action(
-                                cx,
-                                button("project-history", "查看任务历史", p, true),
-                                Action::Go(Page::History),
-                            )),
-                    )
-                    .child(
-                        row()
-                            .flex_none()
-                            .py_2()
-                            .border_b_1()
-                            .border_color(p.line)
-                            .child(heading("触发点", BODY, p).w(event_width).flex_none())
-                            .child(lane_title("同步", "等待结果", p.ok, p))
-                            .child(lane_title("异步", "不阻塞当前步骤", p.ink, p)),
-                    )
-                    .child(stages),
-            )
-            .child(self.draft_bar(d, cx))
-    }
+#[derive(Clone)]
+struct ConstraintDrag(std::sync::Arc<prose::Constraints>, usize);
 
-    pub(super) fn roundtable(
-        &mut self,
-        d: &Design,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let p = self.palette;
-        let brief_width = (self.content_width(window) * 0.38).clamp(312., 420.);
-        let mut log = scroll("roundtable-brief").gap(px(12.)).pr_1();
-        if !d.original.is_empty() {
-            log = log.child(
-                col()
-                    .gap_2()
-                    .flex_none()
-                    .child(heading("最初的要求", BODY, p))
-                    .child(
-                        label(d.original.clone(), 14., p.ink)
-                            .border_l_2()
-                            .border_color(p.line)
-                            .pl_3(),
-                    ),
-            );
-        }
-        let links = d.links();
-        let count = links.iter().filter(|l| l.hook.is_none()).count();
-        log = log
-            .child(
-                row()
-                    .flex_none()
-                    .gap_2()
-                    .child(avatar(d.face(d.entry()), 34.))
-                    .child(heading("当前分工", 15., p)),
-            )
-            .child(
-                label(
-                    format!(
-                        "由{}接收简报，当前有 {count} 条按需委派关系。",
-                        d.label(d.entry())
-                    ),
-                    14.,
-                    p.ink,
-                )
-                .flex_none(),
-            );
-        for id in d.ids().into_iter().filter(|id| d.is_web(id)) {
-            log = log.child(edit(
+fn order_controls(
+    key: &str,
+    index: usize,
+    count: usize,
+    p: Palette,
+    cx: &Context<Desktop>,
+    command: impl Fn(usize) -> Write,
+) -> Div {
+    let mut controls = row()
+        .flex_none()
+        .opacity(0.)
+        .group_hover("manuscript-row", |s| s.opacity(1.));
+    for (icon, title, to) in [
+        ("arrow-up", "上移", index.checked_sub(1)),
+        ("arrow-down", "下移", Some(index + 1)),
+    ] {
+        if let Some(to) = to.filter(|to| *to < count) {
+            controls = controls.child(edit(
                 cx,
-                link(
-                    format!("search-{id}"),
-                    "search",
-                    format!("{} · web_search", d.label(&id)),
-                    p,
-                ),
-                Edit::Search(id),
+                icon_button(format!("order-{key}-{index}-{icon}"), icon, p).aria_label(title),
+                Edit::Prose(command(to)),
             ));
         }
-        if d.github() {
-            log = log.child(edit(
-                cx,
-                link("github-rules", "git-branch", "GitHub 登记规则", p),
-                Edit::Hooks(None),
-            ));
-        }
-        log = log.child(delivery(d, p, cx));
-        let mut left = col()
-            .min_h_0()
-            .w(px(brief_width))
-            .flex_none()
-            .border_r_1()
-            .border_color(p.line)
-            .gap(px(12.))
-            .p(px(SECTION_GAP))
-            .child(
-                row()
-                    .gap_2()
-                    .flex_none()
-                    .child(heading("起草工作流", 18., p))
-                    .child(grow())
-                    .child(edit(
-                        cx,
-                        link("round-brief", "notebook-text", "简报", p),
-                        Edit::Brief,
-                    )),
-            )
-            .child(log);
-        // The native input entity must have exactly one mounted editor.
-        if !self.model.studio.prose.open() && self.model.studio.prose.inline.is_none() {
-            left = left
-                .child(divider(p))
-                .child(self.composer(d, true, window, cx));
-        }
-        let mut filters = row().flex_wrap().gap_2().flex_none();
-        let filter = self.model.studio.prose.filter;
-        for (kind, title) in [
-            (Filter::All, "全部"),
-            (Filter::Sync, "同步"),
-            (Filter::Async, "异步"),
-            (Filter::Web, "公开检索"),
-        ] {
-            filters = filters.child(edit(
-                cx,
-                tab(format!("filter-{title}"), title, p, filter == kind),
-                Edit::Prose(Write::Filter(kind)),
-            ));
-        }
-        let right = col()
-            .min_w_0()
-            .min_h_0()
-            .flex_1()
-            .gap_2()
-            .p(px(SECTION_GAP))
-            .child(filters.justify_center())
-            .child(seating(d, p, filter, cx));
-        col()
-            .flex_1()
-            .min_h_0()
-            .child(div().flex().flex_1().min_h_0().child(left).child(right))
-            .child(self.draft_bar(d, cx))
     }
+    controls
 }
 
 fn call_sentence(
@@ -804,7 +695,14 @@ fn call_sentence(
                 }),
             );
     }
-    item = item.child(words);
+    item = item.child(words).child(order_controls(
+        &format!("call-{from}"),
+        index,
+        line.calls.len(),
+        p,
+        cx,
+        |to| Write::MoveCall(line.clone(), to),
+    ));
     if line.calls.iter().filter(|c| c.id == *to).count() == 1 {
         item = item
             .child(edit(
@@ -822,41 +720,6 @@ fn call_sentence(
     item
 }
 
-fn lane_title(title: &'static str, detail: &'static str, color: Hsla, p: Palette) -> Div {
-    row()
-        .flex_1()
-        .min_w_0()
-        .pl(px(14.))
-        .gap_2()
-        .child(
-            label(title, BODY, color)
-                .font_weight(FontWeight::SEMIBOLD)
-                .flex_none(),
-        )
-        .child(label(detail, CAPTION, p.muted))
-}
-
-fn tab(
-    id: impl Into<SharedString>,
-    title: &'static str,
-    p: Palette,
-    selected: bool,
-) -> Stateful<Div> {
-    action_row(id)
-        .flex_none()
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(px(CONTROL_RADIUS))
-        .cursor_pointer()
-        .bg(row_selection(p, selected))
-        .hover(move |s| s.bg(p.hover))
-        .focus_visible(move |s| s.bg(p.soft))
-        .child(
-            label(title, BODY, if selected { p.ink } else { p.muted })
-                .font_weight(FontWeight::MEDIUM),
-        )
-}
-
 struct DragLabel(Palette);
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -864,7 +727,7 @@ impl Render for DragLabel {
             .rounded(px(CONTROL_RADIUS))
             .bg(self.0.overlay)
             .p_2()
-            .child(label("移动规则", 13., self.0.ink))
+            .child(label("调整顺序", 13., self.0.ink))
     }
 }
 
@@ -894,7 +757,7 @@ fn paragraph(id: impl Into<SharedString>, p: Palette) -> Stateful<Div> {
 fn delivery(d: &Design, p: Palette, cx: &Context<Desktop>) -> Stateful<Div> {
     if d.raw["outcome"] == "reply" {
         return paragraph("delivery", p).cursor_default().child(label(
-            "直接回复本次简报，无需独立复核。",
+            "直接回复，无需独立复核。",
             BODY,
             p.muted,
         ));
@@ -924,21 +787,8 @@ fn delivery(d: &Design, p: Palette, cx: &Context<Desktop>) -> Stateful<Div> {
         Edit::Delivery,
     )
 }
-fn rule_line(
-    d: &Design,
-    h: &Hook,
-    i: usize,
-    view: View,
-    p: Palette,
-    cx: &Context<Desktop>,
-) -> Stateful<Div> {
-    let mut scope = if matches!(view, View::Lanes) {
-        if h.event.global() {
-            "工作流".into()
-        } else {
-            d.label(&h.role).to_owned()
-        }
-    } else if h.event.global() {
+fn rule_line(d: &Design, h: &Hook, i: usize, p: Palette, cx: &Context<Desktop>) -> Stateful<Div> {
+    let mut scope = if h.event.global() {
         timing(h.event).into()
     } else {
         format!("{} · {}", d.label(&h.role), timing(h.event))
@@ -976,34 +826,27 @@ fn rule_line(
             .collect::<Vec<_>>();
         scope.push_str(&format!("\n当{}时触发。", clauses.join(join)));
     }
-    let recipient = if h.handler == rules::LOCAL {
-        Some("本机")
-    } else {
-        declaration["recipient"].as_str().map(|id| d.label(id))
-    };
-    if let Some(recipient) = recipient {
+    if let Some(recipient) = d.hook_recipient(h).map(|id| d.label(id)) {
         scope.push_str(&format!("\n发送给 {recipient}"));
         if let Some(message) = declaration["message"].as_str() {
             scope.push_str(&format!("「{message}」"));
         }
-        if h.handler == rules::SEND {
-            if let Some(selected) = declaration["fields"].as_array()
-                && !selected.is_empty()
-            {
-                let names = selected
-                    .iter()
-                    .map(|key| {
-                        fields
-                            .iter()
-                            .find(|field| *key == field.key)
-                            .map_or("当前不可用的字段", |field| field.label.as_str())
-                    })
-                    .collect::<Vec<_>>();
-                scope.push_str(&format!("，附上本次可用的{}", names.join("、")));
-            }
-            if declaration["forward_result"] == true {
-                scope.push_str("，并转发全部可用的工具结果");
-            }
+        if let Some(selected) = declaration["fields"].as_array()
+            && !selected.is_empty()
+        {
+            let names = selected
+                .iter()
+                .map(|key| {
+                    fields
+                        .iter()
+                        .find(|field| *key == field.key)
+                        .map_or("当前不可用的字段", |field| field.label.as_str())
+                })
+                .collect::<Vec<_>>();
+            scope.push_str(&format!("，附上本次可用的{}", names.join("、")));
+        }
+        if declaration["forward_result"] == true {
+            scope.push_str("，并转发全部可用的工具结果");
         }
     }
     let fork = h
@@ -1031,11 +874,7 @@ fn rule_line(
         .as_str()
         .filter(|name| !name.is_empty() && *name != action)
         .map_or_else(|| action.clone(), |name| format!("{name} · {action}"));
-    let (mode, color) = if h.asynchronous {
-        ("异步", p.muted)
-    } else {
-        ("同步", p.ok)
-    };
+    let mode = crate::desktop::rules::execution_mode(h.asynchronous);
     edit(
         cx,
         paragraph(format!("timing-{i}"), p).items_start().child(
@@ -1048,220 +887,10 @@ fn rule_line(
                         .items_start()
                         .gap_2()
                         .child(heading(title, 14., p).flex_1().min_w_0())
-                        .when(matches!(view, View::Manuscript), |line| {
-                            line.child(label(mode, CAPTION, color).flex_none())
-                        }),
+                        .child(label(mode, CAPTION, p.muted).flex_none()),
                 )
                 .child(label(scope, BODY, p.muted)),
         ),
         Edit::Hook(h.clone()),
     )
-}
-
-fn active_roles(d: &Design, filter: Filter) -> HashSet<String> {
-    let ids = d.ids();
-    if filter == Filter::All {
-        return ids.into_iter().collect();
-    }
-    let mut active = HashSet::new();
-    if filter == Filter::Web {
-        active.extend(ids.iter().filter(|id| d.is_web(id)).cloned());
-        let links = d.links();
-        loop {
-            let before = active.len();
-            for l in &links {
-                if l.hook.is_none() && active.contains(&l.to) {
-                    active.insert(l.from.clone());
-                }
-            }
-            if active.len() == before {
-                break;
-            }
-        }
-    } else {
-        for h in d
-            .hooks()
-            .into_iter()
-            .filter(|h| h.asynchronous == (filter == Filter::Async))
-        {
-            active.insert(h.role);
-            if let Some(id) = h.handler.strip_prefix("agent:") {
-                active.insert(id.into());
-            }
-        }
-    }
-    active
-}
-
-fn seating(d: &Design, p: Palette, filter: Filter, cx: &Context<Desktop>) -> Stateful<Div> {
-    let ids = d.ids();
-    let active = active_roles(d, filter);
-    let mut seats = scroll("team-orbit").items_center();
-    let orbit = ids.len() <= 9;
-    let mut area = div().relative().w_full().flex_none().flex_grow(1.);
-    if !orbit {
-        area = area.flex().flex_wrap().justify_center().gap_3();
-    }
-    let mut centers = Vec::new();
-    let seat_width = if ids.len() <= 2 { 208. } else { 108. };
-    for (i, id) in ids.iter().enumerate() {
-        let lead = id == d.entry();
-        let size = if lead {
-            72.
-        } else if ids.len() > 6 {
-            46.
-        } else {
-            58.
-        };
-        let mut seat = col()
-            .id(SharedString::from(format!("seat-{id}")))
-            .items_center()
-            .w(px(seat_width))
-            .flex_none()
-            .gap_1()
-            .cursor_pointer()
-            .rounded(px(CONTROL_RADIUS))
-            .hover(move |s| s.bg(p.hover))
-            .focus_visible(move |s| s.bg(p.selected))
-            .opacity(if active.contains(id) { 1. } else { 0.36 })
-            .child(
-                div()
-                    .rounded_full()
-                    .p(px(3.))
-                    .border_1()
-                    .border_color(if lead { p.accent } else { transparent_black() })
-                    .child(avatar(d.face(id), size)),
-            )
-            .child(
-                heading(d.label(id).to_owned(), 13., p)
-                    .w(px(seat_width))
-                    .text_center()
-                    .truncate(),
-            );
-        if lead {
-            seat = seat.child(label("入口", CAPTION, p.muted));
-        }
-        if orbit {
-            let angle =
-                (i as f32 - 1.) * TAU / (ids.len().saturating_sub(1).max(1) as f32) - TAU / 4.;
-            let (x, y) = if ids.len() == 2 {
-                (if lead { 0.25 } else { 0.75 }, 0.46)
-            } else if lead {
-                (0.5, 0.46)
-            } else {
-                (0.5 + 0.37 * angle.cos(), 0.46 + 0.34 * angle.sin())
-            };
-            centers.push((x, y));
-            seat = seat
-                .absolute()
-                .left(relative(x))
-                .top(relative(y))
-                .ml(px(-seat_width / 2.))
-                .mt(px(-size / 2. - 5.));
-        }
-        area = area.child(edit(cx, seat, Edit::Role(id.clone())));
-    }
-    if orbit {
-        let mut paths = Vec::new();
-        for l in d.links() {
-            let Some(a) = ids.iter().position(|id| *id == l.from) else {
-                continue;
-            };
-            let Some(b) = ids.iter().position(|id| *id == l.to) else {
-                continue;
-            };
-            if a == b {
-                continue;
-            }
-            let color = if l.hook.is_some() { p.ok } else { p.accent };
-            let alpha = if active.contains(&l.from) && active.contains(&l.to) {
-                0.55
-            } else {
-                0.09
-            };
-            paths.push((
-                centers[a],
-                centers[b],
-                color.opacity(alpha),
-                l.hook.is_none(),
-            ));
-        }
-        if !paths.is_empty() {
-            seats = seats.child(
-                row()
-                    .justify_center()
-                    .gap_4()
-                    .flex_none()
-                    .when(paths.iter().any(|path| path.3), |legend| {
-                        legend.child(label("虚线 · 按需委派", CAPTION, p.muted))
-                    })
-                    .when(paths.iter().any(|path| !path.3), |legend| {
-                        legend.child(label("实线 · 触发规则", CAPTION, p.ok))
-                    }),
-            );
-        }
-        let wires = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let map = |(x, y): (f32, f32)| {
-                    bounds.origin + point(bounds.size.width * x, bounds.size.height * y)
-                };
-                for (a, b, color, dashed) in paths {
-                    let mut path = PathBuilder::stroke(px(1.5));
-                    if dashed {
-                        path = path.dash_array(&[px(5.), px(5.)]);
-                    }
-                    let from = map(a);
-                    let to = map(b);
-                    path.move_to(from);
-                    // Route steep links around the caption under the upper portrait.
-                    if (from.x - to.x).abs() < (from.y - to.y).abs() * 1.1 {
-                        let (upper, lower) = if from.y < to.y {
-                            (from, to)
-                        } else {
-                            (to, from)
-                        };
-                        let bend = if (upper.x - lower.x).abs() < px(60.) {
-                            if a.0 + b.0 >= 1. { px(-100.) } else { px(100.) }
-                        } else if lower.x > upper.x {
-                            px(100.)
-                        } else {
-                            px(-100.)
-                        };
-                        let upper_control = point(upper.x + bend, upper.y);
-                        let lower_control =
-                            point(lower.x + bend * 0.45, lower.y - (lower.y - upper.y) * 0.28);
-                        let (first, second) = if from.y < to.y {
-                            (upper_control, lower_control)
-                        } else {
-                            (lower_control, upper_control)
-                        };
-                        path.cubic_bezier_to(to, first, second);
-                    } else {
-                        path.line_to(to);
-                    }
-                    if let Ok(line) = path.build() {
-                        window.paint_path(line, color);
-                    }
-                }
-            },
-        )
-        .absolute()
-        .inset_0();
-        area = div()
-            .relative()
-            .w_full()
-            .min_h(match ids.len() {
-                0..=2 => rems(16.),
-                3..=6 => rems(33.),
-                _ => rems(37.),
-            })
-            .flex_1()
-            .child(wires)
-            .child(area.absolute().inset_0());
-    }
-    if active.is_empty() {
-        seats = seats.child(label("当前筛选没有匹配角色", BODY, p.muted));
-    }
-    seats.child(area)
 }

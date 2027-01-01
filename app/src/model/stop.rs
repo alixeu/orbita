@@ -8,6 +8,23 @@ pub(crate) struct Target {
     is_subtask: bool,
 }
 
+impl Target {
+    pub(super) fn matches(&self, repo: &Path, run: &Run) -> bool {
+        self.repo == repo
+            && self.id == run.id
+            && self.revision == run.context.revision
+            && self.is_subtask == run.context.is_subtask
+    }
+
+    pub(super) fn same_task(&self, repo: &Path, run: &Run) -> bool {
+        self.repo == repo && self.id == run.id
+    }
+
+    fn same_project_task(&self, other: &Self) -> bool {
+        self.repo == other.repo && self.id == other.id
+    }
+}
+
 pub(super) struct Pending {
     target: Target,
     reply: Receiver<(Result<Value>, Result<Run>)>,
@@ -61,6 +78,18 @@ pub(crate) struct Background {
 impl Background {
     pub fn active(&self) -> bool {
         self.job.is_some() || self.stop.is_some()
+    }
+
+    pub(super) fn matches(&self, target: &Target) -> bool {
+        self.target == *target
+    }
+
+    fn same_project_task(&self, target: &Target) -> bool {
+        self.target.same_project_task(target)
+    }
+
+    pub(super) fn accepts_returned(&self, run: &Run) -> bool {
+        !self.active() && (!self.terminal || run.terminal || run.context.read_only)
     }
 
     pub fn stoppable(&self) -> bool {
@@ -140,7 +169,99 @@ impl Background {
     }
 }
 
+fn load_return_anchor(
+    repo: &Path,
+    id: &str,
+    run: &mut Run,
+    revision: i64,
+    event: i64,
+) -> Result<()> {
+    let mut before = run
+        .older_events
+        .context("找不到返回位置，请刷新运行记录。")?;
+    let mut page = engine::timeline::older_events(repo, id, before)?;
+    let mut newer = Vec::new();
+    while !page
+        .events
+        .iter()
+        .any(|item| item.id == event && item.revision == revision)
+    {
+        before = page
+            .older
+            .filter(|&next| next < before && next > event)
+            .context("找不到返回位置，请刷新运行记录。")?;
+        newer.push(page.events);
+        page = engine::timeline::older_events(repo, id, before)?;
+    }
+    page.events.extend(newer.into_iter().rev().flatten());
+    page.events.append(&mut run.events);
+    engine::timeline::pair_intervals(&mut page.events);
+    run.events = page.events;
+    run.older_events = page.older;
+    Ok(())
+}
+
 impl Model {
+    pub(crate) fn close_agent(&mut self) -> Result<()> {
+        let anchor = self.run.as_ref().and_then(|run| {
+            let index = self
+                .tracking
+                .viewer
+                .as_ref()
+                .and_then(|viewer| match viewer.documents.last() {
+                    Some(super::tracking::Document::Event(index)) => Some(*index),
+                    _ => None,
+                })
+                .unwrap_or(self.event);
+            run.events
+                .get(index)
+                .map(|event| (event.revision, event.id))
+        });
+        self.tracking.viewer = None;
+        self.page = self.agent_origin;
+        if self.page != Page::Run || self.job.is_some() {
+            return Ok(());
+        }
+        let (Some(run), Some(repo)) = (self.run.as_ref(), self.library.project()) else {
+            return Ok(());
+        };
+        let target = Target {
+            repo: repo.to_owned(),
+            id: run.id.clone(),
+            revision: run.context.revision,
+            is_subtask: run.context.is_subtask,
+        };
+        let Some(background) = self
+            .background
+            .iter()
+            .find(|entry| !entry.active() && entry.same_project_task(&target))
+        else {
+            return Ok(());
+        };
+        if !background.matches(&target) {
+            self.notice = "任务身份已更改，请重新打开运行。".into();
+            return Ok(());
+        }
+        self.spawn("刷新运行状态", move |repo| {
+            let mut run = engine::inspect(repo, &target.id)?;
+            if target.matches(repo, &run)
+                && let Some((revision, event)) = anchor
+                && !run
+                    .events
+                    .iter()
+                    .any(|item| item.id == event && item.revision == revision)
+            {
+                load_return_anchor(repo, &target.id, &mut run, revision, event)?;
+            }
+            Ok(Update::ReturnedRun {
+                target,
+                anchor,
+                run: Box::new(run),
+            })
+        })?;
+        Ok(())
+    }
+
     pub fn active_work(&self) -> Option<&'static str> {
         self.busy().or_else(|| {
             (!self.finishing_rounds.is_empty() || self.background.iter().any(Background::active))
@@ -232,10 +353,12 @@ impl Model {
                 && self.page == Page::Run
                 && self.job.is_none()
                 && self.library.project() == Some(entry.target.repo.as_path())
-                && self
-                    .run
-                    .as_ref()
-                    .is_some_and(|old| old.id == run.id && old != &run)
+                && self.run.as_ref().is_some_and(|old| {
+                    old.id == run.id
+                        && old.context.revision == run.context.revision
+                        && old.context.is_subtask == run.context.is_subtask
+                        && old != &run
+                })
             {
                 self.event = run.events.len().saturating_sub(1);
                 self.run = Some(run);

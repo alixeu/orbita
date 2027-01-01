@@ -75,6 +75,27 @@ fn hooks_require_real_references_and_cannot_activate_shortcuts() -> Result<()> {
         prompt: "提问。".into(),
         ..Role::default()
     });
+    let prompt = design_prompt(Kind::Hook, "Ask the peer after writing a file.", &shelf)?;
+    let data: Value = serde_json::from_str(prompt.lines().last().unwrap())?;
+    for event in ["before_tool", "after_tool"] {
+        let tools = data["triggers"][event].as_array().unwrap();
+        assert!(tools.contains(&json!("write")));
+        assert!(!tools.contains(&json!("update_plan")));
+    }
+    let mut automation = json!({"name":"Ask peer", "action":{"kind":"workflow","event":"after_tool","rule":{
+        "tool":"write", "async":true,"handler":"agent:peer", "prompt":"Check the file.",
+        "matcher":{"mode":"all","conditions":[{"field":"input.path","op":"equals","value":"report.md"}]}
+    }}});
+    let Proposal::Hook(question) = proposal(Kind::Hook, &automation.to_string(), &shelf)? else {
+        panic!()
+    };
+    assert!(
+        matches!(question.action, HookAction::Workflow {event,rule} if event=="after_tool" && rule==automation["action"]["rule"])
+    );
+    automation["action"]["rule"] = json!({"tool":"write","async":true,"handler":"tool:thread_send","recipient":"peer","message":"Review the report."});
+    proposal(Kind::Hook, &automation.to_string(), &shelf)?;
+    automation["action"]["rule"]["recipient"] = json!("missing");
+    assert!(proposal(Kind::Hook, &automation.to_string(), &shelf).is_err());
     let Proposal::Hook(result) = proposal(Kind::Hook, &hook.to_string(), &shelf)? else {
         panic!()
     };

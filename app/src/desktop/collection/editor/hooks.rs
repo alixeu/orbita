@@ -99,8 +99,8 @@ impl Desktop {
                                         HookAction::default()
                                     } else {
                                         HookAction::Workflow {
-                                            event: "after_agent".into(),
-                                            rule: json!({"handler":"sample","prompt":""}),
+                                            event: "after_tool".into(),
+                                            rule: json!({"tool":"delegate_task","handler":rules::SEND,"async":true,"message":"","recipient":""}),
                                         }
                                     }
                                 });

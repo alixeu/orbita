@@ -1,6 +1,11 @@
 use super::*;
 use gpui::base::A11yDisabledExt;
-use gpui_component::tooltip::Tooltip;
+use gpui_component::{
+    Icon,
+    button::{Button, ButtonVariants},
+    menu::{DropdownMenu, PopupMenuItem},
+    tooltip::Tooltip,
+};
 use motion::{Entrance, enter};
 mod attachment;
 mod info;
@@ -11,6 +16,7 @@ use conversation::Disclosure;
 use orbita_app::chat::{Chat, Message, Usage};
 
 const CHAT_WIDTH: f32 = 800.;
+const HISTORY_BATCH: usize = 60;
 
 fn chat(command: ChatAction) -> Action {
     Action::Conversation(command)
@@ -44,6 +50,91 @@ impl Desktop {
             .px(px(7.))
     }
 
+    pub(in crate::desktop) fn chat_header(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let model = &self.model;
+        let title = match &model.conversation.view {
+            View::Messages | View::Status => model.talk.as_ref().map_or("新会话", |t| {
+                model.library.chat_title(&t.id).unwrap_or(&t.id)
+            }),
+            View::Team { .. } => "会话团队",
+            View::Studio => "起草工作流",
+            View::Template {
+                current: Some(_), ..
+            } => "调整模板",
+            View::Template { .. } => "创建模板",
+        };
+        let mut header = row().min_w_0().gap_1().child(
+            label(title.to_owned(), 16., p.ink)
+                .font_weight(FontWeight::SEMIBOLD)
+                .min_w_0()
+                .truncate(),
+        );
+        let messages = matches!(model.conversation.view, View::Messages | View::Status);
+        if messages {
+            header = header.child(
+                icon_button("chat-details", "info", p)
+                    .aria_label("会话信息与操作")
+                    .tooltip(|w, c| Tooltip::new("会话信息与操作 · 团队、任务与工作流").build(w, c))
+                    .when(model.busy().is_none(), |button| {
+                        button.on_click(cx.listener(|this, event, window, cx| {
+                            this.open_chat_info(ChatAction::Status, event, window, cx)
+                        }))
+                    })
+                    .when(model.busy().is_some(), |button| {
+                        button.tab_stop(false).cursor_default().opacity(0.5)
+                    })
+                    .a11y_disabled(model.busy().is_some()),
+            );
+            if let Some((team, roles)) = self.saved_team() {
+                let selected = &model.conversation.recipients.ids;
+                let recipients = if selected.is_empty() {
+                    "助手协调".to_owned()
+                } else {
+                    selected
+                        .iter()
+                        .map(|id| {
+                            let name = roles
+                                .iter()
+                                .find(|r| r["id"] == id.as_str())
+                                .and_then(|r| r["name"].as_str());
+                            team::member_name(id, name)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("、")
+                };
+                let hint = format!("{team} · {recipients}");
+                header = header.child(
+                    label(
+                        if selected.is_empty() {
+                            hint.clone()
+                        } else {
+                            format!("{team} · 点名 {} 人", selected.len())
+                        },
+                        CAPTION,
+                        if model.recipients_current() {
+                            p.muted
+                        } else {
+                            p.warn
+                        },
+                    )
+                    .min_w_0()
+                    .truncate()
+                    .id("chat-address")
+                    .tooltip(move |w, c| Tooltip::new(hint.clone()).build(w, c)),
+                );
+            }
+        } else {
+            let idle = model.busy().is_none();
+            header = header.child(
+                button_enabled("chat-back", "返回", p, false, idle).when(idle, |b| {
+                    b.on_click(Desktop::on_click(cx, chat(ChatAction::Back)))
+                }),
+            );
+        }
+        header
+    }
+
     pub(super) fn chat_work(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let draft_error = match self.model.schedule_chat_draft() {
             Ok(Some(token)) => {
@@ -65,85 +156,7 @@ impl Desktop {
         };
         let p = self.palette;
         let model = &self.model;
-        let title = match &model.conversation.view {
-            View::Messages | View::Status => model.talk.as_ref().map_or("新会话", |t| {
-                model.library.chat_title(&t.id).unwrap_or(&t.id)
-            }),
-            View::Team { .. } => "会话团队",
-            View::Studio => "起草工作流",
-            View::Template {
-                current: Some(_), ..
-            } => "调整模板",
-            View::Template { .. } => "创建模板",
-        };
-        let mut header = row()
-            .flex_wrap()
-            .flex_none()
-            .px(px(PAGE_PAD))
-            .py(px(12.))
-            .gap_1()
-            .child(
-                label(title.to_owned(), 16., p.ink)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .flex_1()
-                    .min_w_0()
-                    .truncate(),
-            );
         let messages = matches!(model.conversation.view, View::Messages | View::Status);
-        if messages {
-            let team = self.saved_team().map_or_else(
-                || "团队".to_owned(),
-                |(_, roles)| format!("团队 · {} 人", roles.len()),
-            );
-            header = header
-                .child(
-                    icon_button("chat-details", "info", p)
-                        .aria_label("会话信息")
-                        .tooltip(|w, c| Tooltip::new("会话信息 · 操作详情").build(w, c))
-                        .when(model.busy().is_none(), |button| {
-                            button.on_click(cx.listener(|this, event, window, cx| {
-                                this.open_chat_info(ChatAction::Status, event, window, cx)
-                            }))
-                        })
-                        .when(model.busy().is_some(), |button| {
-                            button.tab_stop(false).cursor_default().opacity(0.5)
-                        })
-                        .a11y_disabled(model.busy().is_some()),
-                )
-                .child(
-                    self.chat_shortcut("chat-team", team, chat(ChatAction::Team), cx)
-                        .flex_row_reverse()
-                        .when(self.saved_team().is_some() && model.busy().is_none(), |b| {
-                            b.bg(p.soft).text_color(p.accent)
-                        })
-                        .child(glyph(
-                            "users-round",
-                            15.,
-                            if model.busy().is_some() {
-                                p.disabled
-                            } else {
-                                p.muted
-                            },
-                        )),
-                )
-                .child(self.chat_shortcut(
-                    "chat-draft",
-                    "起草工作流",
-                    chat(ChatAction::BuildStudio),
-                    cx,
-                ))
-                .when(model.talk.is_some(), |r| {
-                    r.child(self.chat_shortcut(
-                        "chat-handoff",
-                        "交给工作流",
-                        Action::Prepare(true),
-                        cx,
-                    ))
-                });
-        } else {
-            header =
-                header.child(self.chat_shortcut("chat-back", "返回", chat(ChatAction::Back), cx));
-        }
         let pending = model.pending(Page::Chat);
         let mut main = col()
             .w_full()
@@ -180,50 +193,25 @@ impl Desktop {
                     )),
             );
         }
-        if let Some((text, tools)) = model.chat_progress() {
-            let mut progress = row()
-                .gap_2()
-                .px_5()
-                .py_2()
-                .flex_shrink_0()
-                .child(glyph("bot", 16., p.accent))
-                .child(
-                    label(
-                        format!(
-                            "{} · 已调用工具 {tools} 次",
-                            model.busy().unwrap_or_default()
-                        ),
-                        13.,
-                        p.muted,
-                    )
-                    .flex_1(),
-                );
+        if model.chat_progress().is_some() && !messages {
+            let mut progress = row().px_5().py_2().flex_none().justify_end();
             if let Some(token) = model.chat_stop_token() {
                 let token = token.to_owned();
                 progress = progress.child(
-                    button_enabled(
-                        "chat-stop",
-                        if messages {
-                            "停止回复"
-                        } else {
-                            "停止生成"
+                    button_enabled("chat-stop", "停止生成", p, true, true).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.dispatch(chat(ChatAction::StopReply(token.clone())), window, cx);
                         },
-                        p,
-                        true,
-                        true,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.dispatch(chat(ChatAction::StopReply(token.clone())), window, cx);
-                    })),
+                    )),
                 );
             }
             main = main.child(enter(progress, "chat-progress", Entrance::Row));
-            if !messages && !text.is_empty() {
+            if let Some(activity) = self.chat_activity_view() {
                 main = main.child(
                     scroll("generating-preview")
-                        .max_h(px(160.))
+                        .max_h(px(210.))
                         .px_5()
-                        .child(label(text.to_owned(), 14., p.ink)),
+                        .child(activity),
                 );
             }
         }
@@ -237,24 +225,7 @@ impl Desktop {
                     && self.model.chat_progress().is_none();
                 main.child(self.chat_stream(starter, window, cx))
                     .child(self.chat_composer(starter, pending.is_empty(), window, cx))
-                    // Keep the field in place when the first character hides suggestions.
-                    .when(starter, |view| {
-                        view.child(col().flex_1().min_h_0().when(
-                            self.model.value(Key::Message).is_empty()
-                                && self.model.busy().is_none(),
-                            |area| {
-                                let starters = self.chat_starters(cx);
-                                area.child(gpui::container_query(move |size, window, _| {
-                                    let scale = f32::from(window.rem_size()) / BODY;
-                                    div().size_full().when(
-                                        size.height >= px(82. * scale)
-                                            && size.width >= px(400. * scale),
-                                        |v| v.child(starters),
-                                    )
-                                }))
-                            },
-                        ))
-                    })
+                    .when(starter, |view| view.child(div().flex_1().min_h_0()))
             }
             View::Team {
                 snapshot,
@@ -278,7 +249,6 @@ impl Desktop {
             .min_w_0()
             .min_h_0()
             .items_center()
-            .child(header.w_full())
             .child(main)
             .into_any_element()
     }
@@ -290,7 +260,7 @@ impl Desktop {
         ) {
             return format!("{id} · {level}");
         }
-        self.chat_model_selector().to_owned()
+        format!("{} · 默认思考强度", self.chat_model_selector())
     }
 
     fn chat_model_selector(&self) -> &str {
@@ -302,90 +272,117 @@ impl Desktop {
             .unwrap_or("项目默认模型")
     }
 
-    fn chat_starters(&self, cx: &mut Context<Self>) -> Div {
+    pub(in crate::desktop) fn chat_activity_view(&self) -> Option<Div> {
+        let batch = self.model.chat_activity()?;
+        // A decision can resume a structured response on the ordinary chat page.
+        // Render the validated draft in its destination, never partial definition JSON.
+        let structured = self.model.structured_chat_reply()
+            || self.model.page == Page::Studio
+            || matches!(
+                self.model.conversation.view,
+                View::Studio | View::Template { .. }
+            );
+        if batch.assistants.is_empty() {
+            return Some(self.chat_batch_view(batch, None, structured));
+        }
+        let mut replies = col().w_full().min_w_0().flex_none().gap_3();
+        for assistant in &batch.assistants {
+            let title = team::member_name(&assistant.role, Some(&assistant.name));
+            replies =
+                replies.child(self.chat_batch_view(&assistant.batch, Some(title), structured));
+        }
+        if !batch.text.is_empty()
+            || batch.progress.as_ref().is_some_and(|s| !s.is_empty())
+            || batch.tools.as_ref().is_some_and(|tools| !tools.is_empty())
+            || batch.thinking == Some(true)
+        {
+            replies = replies.child(self.chat_batch_view(batch, None, structured));
+        }
+        Some(replies)
+    }
+
+    fn chat_batch_view(
+        &self,
+        batch: &orbita::workflow::chat::ChatBatch,
+        sender: Option<String>,
+        structured: bool,
+    ) -> Div {
         let p = self.palette;
-        let prompts = if self.work.alternate_prompts {
-            [
-                (
-                    "database",
-                    "设计离线队列",
-                    "Design storage and retries for an offline queue.",
-                ),
-                (
-                    "pen-line",
-                    "起草方案",
-                    "Outline a sync design and its deliverables.",
-                ),
-                (
-                    "shield-check",
-                    "评估同步风险",
-                    "Assess data loss risks when syncing devices.",
-                ),
-            ]
+        let tools = batch.tools.as_deref().unwrap_or_default();
+        let phase = if let Some(state) = batch.phase.as_deref() {
+            match state {
+                "completed" => "已完成",
+                "waiting" => "等待答复",
+                "failed" => "回复失败",
+                "cancelled" => "已停止",
+                _ => "等待结果",
+            }
+        } else if self.model.chat_stop_token().is_none() {
+            "正在停止…"
+        } else if tools.iter().any(|t| t.status == "running") {
+            "正在调用工具…"
+        } else if batch.thinking == Some(true) {
+            "正在思考…"
+        } else if batch.text.is_empty() {
+            "等待回复…"
+        } else if structured {
+            "正在生成草稿…"
         } else {
-            [
-                (
-                    "cloud-sync",
-                    "梳理多端同步",
-                    "Outline a sync design for merging conflicting edits across devices.",
-                ),
-                (
-                    "git-merge",
-                    "分析冲突场景",
-                    "How should two devices reconcile offline edits to the same field?",
-                ),
-                (
-                    "list-checks",
-                    "拟定验收标准",
-                    "Draft acceptance criteria for offline queues and retries.",
-                ),
-            ]
+            "正在回复…"
         };
-        let mut starters = row().flex_wrap().justify_center().gap_2();
-        for (index, (icon, title, prompt)) in prompts.into_iter().enumerate() {
-            starters = starters.child(
-                button(format!("chat-starter-{index}"), title, p, false)
-                    .rounded_full()
-                    .overflow_hidden()
-                    .h(px(34.))
-                    .px_3()
-                    .bg(transparent_black())
-                    .border_1()
-                    .border_color(p.line)
-                    .flex_row_reverse()
-                    .child(glyph(icon, 15., p.accent))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.flush_inputs(cx);
-                        if this.model.value(Key::Message).is_empty() {
-                            this.model.set_input(Key::Message, prompt.into());
-                            this.model.conversation.focus_composer = true;
-                            this.after_update(window, cx);
-                        }
-                    })),
+        let mut view = col().min_w_0().w_full().flex_none().gap_2().child(
+            row()
+                .gap_2()
+                .child(transcript::author_icon("bot", p.accent, p.soft))
+                .child(
+                    label(sender.as_deref().unwrap_or(phase).to_owned(), BODY, p.ink)
+                        .min_w_0()
+                        .truncate(),
+                )
+                .child(
+                    label(
+                        if sender.is_some() {
+                            phase.to_owned()
+                        } else {
+                            self.chat_model()
+                        },
+                        CAPTION,
+                        p.muted,
+                    )
+                    .min_w_0()
+                    .truncate(),
+                ),
+        );
+        if let Some(text) = batch.progress.as_ref().filter(|s| !s.is_empty()) {
+            view = view.child(label(text.clone(), BODY, p.muted).flex_none());
+        }
+        for tool in tools.iter().skip(tools.len().saturating_sub(6)) {
+            let (state, tint) = match tool.status {
+                "running" => ("执行中", p.accent),
+                "ok" => ("成功", p.ok),
+                "error" => ("失败", p.danger),
+                _ => ("结果未知", p.muted),
+            };
+            view = view.child(
+                row()
+                    .gap_2()
+                    .flex_none()
+                    .when(tool.nested, |r| r.pl_4())
+                    .child(glyph("wrench", 14., tint))
+                    .child(label(
+                        orbita_app::chat::ToolReceipt::label(&tool.name).to_owned(),
+                        BODY,
+                        p.ink,
+                    ))
+                    .child(label(state, CAPTION, tint))
+                    .when_some(tool.output_bytes, |r, bytes| {
+                        r.child(label(format!("文本 {bytes} B"), CAPTION, p.muted))
+                    }),
             );
         }
-        row()
-            .w_full()
-            .justify_center()
-            .gap_2()
-            .px_3()
-            .child(enter(
-                starters.min_w_0(),
-                ("chat-prompts", self.work.alternate_prompts as usize),
-                Entrance::Row,
-            ))
-            .child(
-                button("chat-shuffle", "换一组", p, false)
-                    .bg(transparent_black())
-                    .text_color(p.muted)
-                    .text_size(rems(CAPTION / BODY))
-                    .flex_row_reverse()
-                    .child(glyph("refresh-cw", 13., p.muted))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.work.alternate_prompts = !this.work.alternate_prompts;
-                        cx.notify();
-                    })),
-            )
+        view.when(!structured && !batch.text.is_empty(), |v| {
+            v.child(transcript_text(batch.text.clone(), p))
+        })
     }
 
     fn chat_stream(
@@ -404,6 +401,18 @@ impl Desktop {
         });
         let submission = self.model.chat_submission();
         let generation = submission.map(|(id, _)| id);
+        // Retain the handle across overlays and linked runs, but never reuse
+        // another project's or thread's viewport for a newly opened chat.
+        fn identity(turn: &Option<(PathBuf, String, usize)>) -> Option<(&PathBuf, &str)> {
+            turn.as_ref().map(|(repo, id, _)| (repo, id.as_str()))
+        }
+        let switched = identity(&self.work.last_turn) != identity(&turn);
+        if switched && self.work.submission.is_none() {
+            self.work.messages = ScrollHandle::new();
+            self.work.first_message = turn
+                .as_ref()
+                .map_or(0, |(_, _, count)| count.saturating_sub(HISTORY_BATCH));
+        }
         let messages = &self.work.messages;
         // GPUI reports the previous layout here. Follow new content only if
         // the reader was at the tail, except when they explicitly send.
@@ -416,7 +425,30 @@ impl Desktop {
             self.work.last_turn != turn
         };
         if follow {
-            messages.scroll_to_bottom();
+            if matches!(self.model.conversation.view, View::Status)
+                && let Some(task) = self.model.conversation.returning_task.as_deref()
+            {
+                // If the chat was still mounted, retain the exact reading position.
+                // A cold return has no viewport to restore, so locate the receipt.
+                if switched
+                    && let Some(index) = self.model.talk.as_ref().and_then(|chat| {
+                        chat.messages.iter().rposition(|message| {
+                            message.author == "workflow"
+                                && message.task.as_ref().is_some_and(|receipt| {
+                                    receipt.task_id == task
+                                        && receipt.source_thread.as_deref()
+                                            == Some(chat.id.as_str())
+                                })
+                        })
+                    })
+                {
+                    self.work.first_message = self.work.first_message.min(index);
+                    let first = self.work.first_message;
+                    messages.scroll_to_item(index - first + usize::from(first > 0));
+                }
+            } else {
+                messages.scroll_to_bottom();
+            }
         }
         self.work.submission = generation.map(str::to_owned);
         self.work.last_turn = turn;
@@ -446,7 +478,7 @@ impl Desktop {
                 move |size, window, _| {
                     let scale = f32::from(window.rem_size()) / BODY;
                     let fits =
-                        size.height >= px(50. + 68. * scale) && size.width >= px(285. * scale);
+                        size.height >= px(76. + 68. * scale) && size.width >= px(285. * scale);
                     div().size_full().when(fits, |v| {
                         v.child(enter(intro, "chat-intro", Entrance::Content))
                     })
@@ -455,30 +487,37 @@ impl Desktop {
         }
         let pending = submission.map(|(_, message)| message);
         let origins = transcript::Origins::new(thread);
-        for (i, msg) in thread.messages.iter().chain(pending).enumerate() {
+        let first = self.work.first_message.min(thread.messages.len());
+        if first > 0 {
+            stream = stream.child(
+                menu_option(action_row("chat-earlier"), p)
+                    .justify_center()
+                    .gap_1()
+                    .child(glyph("chevron-up", 14., p.muted))
+                    .child(label("显示更早消息", CAPTION, p.muted))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let start = first.saturating_sub(HISTORY_BATCH);
+                        this.work.first_message = start;
+                        // Keep the previously first message at the reading boundary.
+                        // The leading button disappears when the oldest batch loads.
+                        this.work
+                            .messages
+                            .scroll_to_top_of_item(first - start + usize::from(start > 0));
+                        cx.notify();
+                    })),
+            );
+        }
+        for (offset, msg) in thread.messages[first..].iter().chain(pending).enumerate() {
+            // Disclosures, excerpts and receipts retain their absolute history index.
+            let i = first + offset;
             let mut item = self.chat_message(thread, i, msg, Some(&origins), cx);
             if let Some(id) = msg.answer_id() {
                 item = item.child(self.answer_actions(&thread.id, i, id, &msg.text, window, cx));
             }
             stream = stream.child(item);
         }
-        if let Some((text, _)) = self.model.chat_progress()
-            && !text.is_empty()
-        {
-            stream = stream.child(
-                col()
-                    .w_full()
-                    .flex_none()
-                    .gap_2()
-                    .child(
-                        row()
-                            .gap_2()
-                            .child(transcript::author_icon("bot", p.accent, p.soft))
-                            .child(label("助手", BODY, p.ink).font_weight(FontWeight::SEMIBOLD))
-                            .child(label("正在回复…", CAPTION, p.muted)),
-                    )
-                    .child(transcript_text(text.to_owned(), p)),
-            );
+        if let Some(activity) = self.chat_activity_view() {
+            stream = stream.child(activity);
         }
         if let Some(error) = &thread.workflow_error {
             stream = stream.child(label(error.clone(), 13., p.danger).flex_shrink_0());
@@ -519,6 +558,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let branch = self.composer_branch(cx);
         let p = self.palette;
         let has_project = self.model.library.project().is_some();
         let ready = available
@@ -527,118 +567,170 @@ impl Desktop {
             && !self.quick_pending()
             && !self.modal()
             && !self.model.value(Key::Message).trim().is_empty();
-        let suggest = self.model.conversation.suggest;
-        let prediction = self.prediction_settings(window, cx);
-        let scale = f32::from(window.rem_size()) / BODY;
-        // Leave room for both Tab and Esc hints, or give prediction its own line.
-        let inset = 12.;
-        let inline = self.content_width(window).min(CHAT_WIDTH) - 2. * (PAGE_PAD + inset + 1.)
-            >= 720. * scale;
+        let (prediction_enabled, prediction_running, can_predict_draft) =
+            self.prediction_menu_state(cx);
+        let prediction_hint = self.prediction_hint(cx);
         let model = self.chat_model();
-        let can_choose = has_project && self.model.busy().is_none();
-        let (model_label, model_tip) = if self.saved_team().is_some() {
-            (
-                format!("会话 · {model}"),
-                format!("会话模型与思考强度 · {model}。点名时，角色指定的模型或思考强度优先。"),
-            )
+        let model_label = self.composer_model_label();
+        let model_tip = if self.saved_team().is_some() {
+            format!("会话模型与思考强度 · {model}。点名时，角色指定的模型或思考强度优先。")
         } else {
-            (model.clone(), format!("模型与思考强度 · {model}"))
+            format!("模型与思考强度 · {model}")
         };
+        let can_choose = has_project && self.model.busy().is_none();
         let model_picker = menu_option(action_row("choose-model"), p)
             .aria_label(model_tip.clone())
             .w_auto()
-            .flex_1()
-            .min_w_0()
+            .max_w(relative(0.68))
+            .h(px(32.))
             .gap_1()
             .px_2()
-            .child(glyph("cpu", 15., p.ink))
+            .bg(transparent_black())
             .child(
                 label(model_label, CAPTION, p.ink)
-                    .flex_1()
                     .min_w_0()
+                    .max_w(relative(1.))
                     .truncate(),
             )
-            .tooltip(move |w, c| Tooltip::new(model_tip.clone()).build(w, c))
-            .child(glyph("chevron-down", 13., p.ink));
+            .tooltip(move |w, c| Tooltip::new(model_tip.clone()).build(w, c));
         let model_picker = if can_choose {
             model_picker.on_click(Desktop::on_click(cx, chat(ChatAction::Models)))
         } else {
             model_picker.tab_stop(false).cursor_default().opacity(0.55)
         }
         .a11y_disabled(!can_choose);
-        let recipients = &self.model.conversation.recipients.ids;
-        let send_title = match recipients.len() {
-            0 => "发送".to_owned(),
-            1 => "点名发送".to_owned(),
-            n => format!("分发给 {n} 人"),
-        };
-        let send = if has_project {
-            self.work_control(
-                "send-chat",
-                send_title,
-                true,
-                ready.then_some(Action::Send),
-                cx,
-            )
-            .rounded_full()
-            .overflow_hidden()
-            .h(px(30.))
-            .child(glyph(
-                "arrow-up",
-                15.,
-                if ready && self.model.busy().is_none() {
-                    p.on_accent
-                } else {
-                    p.disabled
-                },
-            ))
+        let stop = self.model.chat_stop_token().map(str::to_owned);
+        let generating = self.model.chat_progress().is_some();
+        let send_enabled = has_project && ready && self.model.busy().is_none();
+        let send_tip = if has_project {
+            "发送消息"
         } else {
-            self.work_button(
-                "composer-project",
-                "选择项目",
-                true,
-                Action::ChooseFolder,
-                cx,
-            )
+            "选择项目后可发送"
         };
-        let message = self.field(Key::Message, "输入消息…", true, window, cx);
-        let focused = self.message_focused(window, cx);
-        let surface = if p.glass && starter {
-            let tint = p.accent_fill.alpha(if p.dark { 0.14 } else { 0.045 });
-            linear_gradient(
-                115.,
-                linear_color_stop(p.card.alpha(0.80), 0.),
-                linear_color_stop(p.card.blend(tint).alpha(0.66), 1.),
-            )
+        let send = if let Some(token) = stop {
+            icon_button("send-chat-stop", "square", p)
+                .size(px(32.))
+                .aria_label("停止回复")
+                .tooltip(|w, c| Tooltip::new("停止回复").build(w, c))
+                .bg(p.control)
+                .text_color(p.ink)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.dispatch(chat(ChatAction::StopReply(token.clone())), window, cx);
+                }))
+                .into_any_element()
+        } else if generating {
+            icon_button("send-chat-stopping", "square", p)
+                .size(px(32.))
+                .aria_label("正在停止回复")
+                .bg(p.control)
+                .text_color(p.disabled)
+                .opacity(0.52)
+                .tab_stop(false)
+                .cursor_default()
+                .a11y_disabled(true)
+                .into_any_element()
         } else {
-            p.card.into()
-        };
-        col()
-            .mx(px(PAGE_PAD))
-            .mt_2()
-            .mb_4()
-            .p(px(inset))
-            .rounded(px(21.))
-            .bg(surface)
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(5.), p.shadow.opacity(0.45)).blur_radius(px(16.)),
-            ])
-            .border_1()
-            .border_color(if focused {
-                p.focus
+            let button = icon_button("send-chat", "arrow-up", p)
+                .size(px(32.))
+                .aria_label(send_tip)
+                .tooltip(move |w, c| Tooltip::new(send_tip).build(w, c));
+            if send_enabled {
+                button
+                    .bg(p.control)
+                    .text_color(p.ink)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dispatch(Action::Send, window, cx);
+                    }))
+                    .into_any_element()
             } else {
-                p.ink.opacity(0.24)
-            })
-            .when(
-                !focused && !self.model.input_disabled(Key::Message),
-                |body| body.hover(move |s| s.border_color(p.focus.opacity(0.55))),
-            )
+                button
+                    .bg(p.control)
+                    .text_color(p.disabled)
+                    .opacity(0.52)
+                    .tab_stop(false)
+                    .cursor_default()
+                    .a11y_disabled(true)
+                    .into_any_element()
+            }
+        };
+        let sending = self.model.chat_submission().is_some();
+        let placeholder = if self.saved_team().is_some() {
+            "想问什么都可以。可点名团队成员"
+        } else {
+            "想问什么都可以。用回形针添加文件"
+        };
+        let message = self.field(Key::Message, placeholder, true, window, cx);
+        let add_attachment = std::rc::Rc::new(
+            cx.listener(|this, event, window, cx| this.attach_text(event, window, cx)),
+        );
+        let open_quick =
+            std::rc::Rc::new(cx.listener(|this, _, window, cx| this.open_quick_menu(window, cx)));
+        let open_prediction = std::rc::Rc::new(
+            cx.listener(|this, _, window, cx| this.open_prediction_settings(window, cx)),
+        );
+        let predict_draft = std::rc::Rc::new(
+            cx.listener(|this, _, window, cx| this.predict_current_draft(window, cx)),
+        );
+        let quick_disabled = self.model.busy().is_some() || self.quick_pending();
+        let attachment_disabled = self.model.busy().is_some();
+        let prediction_label = if prediction_enabled && prediction_running {
+            "输入预测 · 开 · 预测中".to_owned()
+        } else if prediction_enabled {
+            "输入预测 · 开".to_owned()
+        } else {
+            "输入预测 · 关".to_owned()
+        };
+        let attachment_button = Button::new("composer-actions")
+            .ghost()
+            .size(px(16. / 0.75))
+            .w(px(30.))
+            .h(px(30.))
+            .rounded(px(15.))
+            .icon(Icon::empty().path("icons/paperclip.svg").text_color(p.ink))
+            .accessibility_label("附件与输入处理")
+            .tooltip("附件与输入处理")
+            .dropdown_menu(move |menu, _, _| {
+                let attach = add_attachment.clone();
+                let menu = menu
+                    .item(
+                        PopupMenuItem::new("附加 UTF-8 文本文件 · 最大 128 KiB")
+                            .disabled(attachment_disabled)
+                            .on_click(move |event, window, cx| {
+                                attach(event, window, cx);
+                            }),
+                    )
+                    .item(PopupMenuItem::separator())
+                    .item({
+                        let open = open_quick.clone();
+                        PopupMenuItem::new("输入处理 · 改写与旁注")
+                            .disabled(quick_disabled)
+                            .on_click(move |event, window, cx| open(event, window, cx))
+                    })
+                    .item({
+                        let open = open_prediction.clone();
+                        PopupMenuItem::new(prediction_label.clone())
+                            .checked(prediction_enabled)
+                            .on_click(move |event, window, cx| open(event, window, cx))
+                    });
+                if can_predict_draft {
+                    let predict = predict_draft.clone();
+                    menu.item(
+                        PopupMenuItem::new("预测草稿")
+                            .on_click(move |event, window, cx| predict(event, window, cx)),
+                    )
+                } else {
+                    menu
+                }
+            });
+        let composer = col()
+            .w_full()
             .min_w_0()
-            .gap_2()
-            .when(
-                starter && !self.quick.menu_open() && !self.quick_pending(),
-                |body| body.gap_4(),
-            )
+            .p(px(8.))
+            .rounded(px(16.))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.line)
+            .gap(px(if starter { 6. } else { 4. }))
             .flex_none()
             .child(
                 col()
@@ -656,6 +748,7 @@ impl Desktop {
                                     .conversation
                                     .attachment
                                     .as_ref()
+                                    .filter(|_| !sending)
                                     .map(|file| file.name.clone()),
                                 |body, name| {
                                     body.child(enter(
@@ -695,74 +788,90 @@ impl Desktop {
                                     || !self.model.conversation.recipients.ids.is_empty(),
                                 |body| body.child(self.recipient_picker(cx)),
                             )
-                            .child(self.quick_panel(cx)),
+                            .when(!sending, |body| body.child(self.quick_panel(cx))),
                     ),
             )
             .child(message)
+            .child(prediction_hint)
             .child(
                 row()
                     .w_full()
-                    .when(!inline, |toolbar| toolbar.flex_col().items_start())
+                    .min_w_0()
+                    .items_center()
                     .gap_1()
-                    .child(
-                        row()
-                            .flex_none()
-                            .gap_1()
-                            .when(!inline, |v| v.w_full())
-                            .child(
-                                icon_button("attach-text", "paperclip", p)
-                                    .aria_label("附加文本文件")
-                                    .tooltip(|w, c| {
-                                        Tooltip::new("附加 UTF-8 文本文件 · 最大 128 KiB")
-                                            .build(w, c)
-                                    })
-                                    .when(self.model.busy().is_some(), |b| {
-                                        b.opacity(0.45).tab_stop(false).cursor_default()
-                                    })
-                                    .on_click(cx.listener(Self::attach_text)),
-                            )
-                            .child(self.quick_button(cx))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .when(inline, |v| v.w(rems(265. / BODY)))
-                                    .when(!inline, |v| v.flex_1())
-                                    .child(prediction),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .min_w_0()
-                            .flex_wrap()
-                            .gap_1()
-                            .when(inline, |v| v.flex_1())
-                            .when(!inline, |v| v.w_full())
-                            .child(model_picker)
-                            .child(
-                                self.chat_shortcut(
-                                    "suggestions",
-                                    if suggest {
-                                        "追问 · 开"
-                                    } else {
-                                        "追问 · 关"
-                                    },
-                                    chat(ChatAction::Suggestions),
-                                    cx,
-                                )
-                                .aria_selected(suggest)
-                                .when(suggest && self.model.busy().is_none(), |b| {
-                                    b.bg(p.soft).text_color(p.accent)
-                                }),
-                            )
-                            .child(self.chat_shortcut(
-                                "chat-template",
-                                "模板需求",
-                                chat(ChatAction::Build),
-                                cx,
-                            ))
-                            .child(send),
-                    ),
+                    .child(attachment_button)
+                    .child(div().flex_1().min_w_0())
+                    .child(model_picker)
+                    .child(send),
+            );
+        let project_name = self.model.library.project().map(|path| {
+            path.file_name().map_or_else(
+                || "项目目录".to_owned(),
+                |name| name.to_string_lossy().into_owned(),
             )
+        });
+        let mut project_status = row()
+            .min_w_0()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .child(glyph("laptop", 13., p.muted))
+            .child(label("本机", CAPTION, p.muted))
+            .child(div().w(px(1.)).h(px(13.)).bg(p.line))
+            .child(glyph("folder", 13., p.muted));
+        if let Some(name) = project_name {
+            project_status = project_status.child(
+                label(name, CAPTION, p.muted)
+                    .min_w_0()
+                    .max_w(relative(0.55))
+                    .truncate(),
+            );
+        } else {
+            project_status = project_status.child(
+                self.work_button(
+                    "composer-project",
+                    "选择项目",
+                    false,
+                    Action::ChooseFolder,
+                    cx,
+                )
+                .h(px(22.))
+                .px_1()
+                .text_size(rems(CAPTION / BODY))
+                .bg(transparent_black())
+                .text_color(p.accent),
+            );
+        }
+        let footer = row()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(project_status)
+            .when_some(branch, |footer, branch| {
+                footer.child(div().flex_1().min_w_0()).child(
+                    row()
+                        .min_w_0()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(glyph("git-branch", 13., p.muted))
+                        .child(
+                            label(branch, CAPTION, p.muted)
+                                .min_w_0()
+                                .max_w(relative(0.55))
+                                .truncate(),
+                        ),
+                )
+            });
+        col()
+            .mx(px(PAGE_PAD))
+            .mt_2()
+            .mb_3()
+            .gap_1()
+            .child(composer)
+            .child(footer)
     }
 
     fn chat_request(
@@ -798,7 +907,7 @@ impl Desktop {
             .child(
                 self.work_control(
                     "generation-model",
-                    "模型与思考强度",
+                    self.chat_model(),
                     false,
                     self.model
                         .library
@@ -834,25 +943,39 @@ impl Desktop {
             13.,
             p.muted,
         ));
-        body = body
-            .child(label(self.chat_model(), CAPTION, p.muted))
-            .child(actions);
+        body = body.child(actions);
         if let View::Template {
             current: Some(value),
             ..
         } = &self.model.conversation.view
         {
-            body = body
-                .child(separator(p))
-                .child(section("随需求发送的当前定义", p))
-                .child(
-                    label(
-                        serde_json::to_string_pretty(value).unwrap_or_default(),
-                        13.,
-                        p.muted,
-                    )
-                    .flex_shrink_0(),
-                );
+            body = body.child(separator(p));
+            match orbita_app::engine::workflows::Workflow::from_definition(value) {
+                Ok(flow) => {
+                    body = body.child(section(
+                        format!(
+                            "随需求发送 · {} · {} 个角色 · {} 条规则",
+                            flow.name,
+                            flow.roles.len(),
+                            flow.hooks.len()
+                        ),
+                        p,
+                    ));
+                    for role in flow.roles {
+                        let name = if role.id == flow.entry {
+                            format!("入口 · {}", role.name)
+                        } else {
+                            role.name
+                        };
+                        body = body
+                            .child(label(name, BODY, p.ink).flex_none())
+                            .child(label(role.prompt, CAPTION, p.muted).flex_none());
+                    }
+                }
+                Err(error) => {
+                    body = body.child(label(format!("无法读取当前定义 · {error}"), BODY, p.danger))
+                }
+            }
         }
         body
     }

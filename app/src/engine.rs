@@ -35,6 +35,14 @@ pub mod timeline;
 mod trace;
 pub use trace::TraceLink;
 
+/// Best-effort display metadata for the currently selected project.
+/// `branch --show-current` is read-only and returns an empty string for detached HEAD.
+pub fn composer_branch(project: &Path) -> Option<String> {
+    orbita::workspace::git_text(project, &["branch", "--show-current"])
+        .ok()
+        .filter(|branch| !branch.is_empty())
+}
+
 /// Explicit desktop setup for a new, trusted Git project. Let the core detect
 /// its checks and Pi defaults. Never replace an existing operator policy.
 pub fn configure(repo: &Path) -> Result<()> {
@@ -56,6 +64,7 @@ pub fn configure(repo: &Path) -> Result<()> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
+    pub needs_attention: bool,
     pub id: String,
     pub title: String,
     pub phase: String,
@@ -77,6 +86,7 @@ pub struct Run {
 /// Display-only identity and provenance. Never infer permissions from this data.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContextInfo {
+    pub workflow_key: Option<String>,
     /// Compact journal across the selected task and its verified descendants.
     pub links: Arc<[TraceLink]>,
     /// None means the runtime could not verify an existing stop receipt.
@@ -91,6 +101,7 @@ pub struct ContextInfo {
     pub brief: String,
     pub origin: String,
     pub source_task: Option<String>,
+    pub source_thread: Option<String>,
     pub publication: bool,
     pub destination: String,
     pub candidate: Option<String>,
@@ -99,6 +110,7 @@ pub struct ContextInfo {
 impl ContextInfo {
     fn from_status(status: &Value) -> Result<Self> {
         Ok(Self {
+            workflow_key: status["template_id"].as_str().map(str::to_owned),
             unconfirmed_worker_count: serde_json::from_value(
                 status
                     .get("unconfirmed_worker_count")
@@ -113,7 +125,11 @@ impl ContextInfo {
         })
     }
 
-    fn from_task(task: &orbita::store::Task, status: &Value) -> Result<Self> {
+    fn from_task(
+        task: &orbita::store::Task,
+        status: &Value,
+        source_thread: Option<String>,
+    ) -> Result<Self> {
         let data = &task.data;
         let source = &data["workflow_source"];
         let repair = &data["review_input"];
@@ -149,7 +165,7 @@ impl ContextInfo {
                 source_task.as_deref().unwrap_or("工作区"),
                 repair["base"].as_str().unwrap_or("未记录")
             )
-        } else if let Some(thread) = data["workflow_source_thread"].as_str() {
+        } else if let Some(thread) = &source_thread {
             format!("来源会话  {thread}")
         } else if let Some(id) = &task.parent_id {
             format!("上级任务  {id}")
@@ -173,6 +189,7 @@ impl ContextInfo {
             ),
             origin: display_text(&origin),
             source_task,
+            source_thread,
             publication: data["require_publication"] == true,
             destination: [
                 dest["repository"].as_str(),
@@ -209,6 +226,30 @@ fn task_title<'a>(title: &'a str, objective: &'a str) -> &'a str {
             && let Some(body) = lines.map(str::trim).find(|line| !line.is_empty())
         {
             return body;
+        }
+    }
+    if title == "# 背景" && objective.lines().next() == Some(title) {
+        let mut in_delivery_goal = false;
+        for line in objective.lines().skip(1) {
+            let line = line.trim();
+            if line.starts_with('#') {
+                if line == "# 交付目标" {
+                    in_delivery_goal = true;
+                    continue;
+                }
+                if in_delivery_goal {
+                    break;
+                }
+            } else if in_delivery_goal {
+                let goal = line
+                    .strip_prefix("- ")
+                    .or_else(|| line.strip_prefix("* "))
+                    .unwrap_or(line)
+                    .trim();
+                if !goal.is_empty() {
+                    return goal;
+                }
+            }
         }
     }
     title
@@ -266,6 +307,7 @@ pub struct Event {
 
 #[derive(Clone, Debug)]
 pub struct Summary {
+    pub workflow_key: Option<String>,
     pub digest: Option<String>,
     pub is_subtask: bool,
     pub status_label: String,
@@ -287,6 +329,8 @@ pub enum Source {
         thread: String,
         index: usize,
         step: String,
+        boundary: i64,
+        retry_of: Option<(String, i64)>,
     },
     Review(Value),
 }
@@ -295,6 +339,7 @@ pub enum Source {
 /// Keep it in the desktop admission stamp even for optional synchronization.
 #[derive(Clone, PartialEq)]
 pub struct LaunchPolicy {
+    copy: orbita::workflow::handoff::SavedCopy,
     store: PathBuf,
     policy: String,
     enabled: bool,
@@ -303,9 +348,10 @@ pub struct LaunchPolicy {
 }
 
 impl LaunchPolicy {
-    fn capture(rt: &Runtime) -> Self {
+    fn capture(rt: &Runtime, copy: orbita::workflow::handoff::SavedCopy) -> Self {
         let editor = &rt.settings.github_editor;
         Self {
+            copy,
             store: rt.store.directory.clone(),
             policy: rt.settings.policy.clone(),
             enabled: editor.enabled,
@@ -331,6 +377,7 @@ pub fn preflight(
     path: &Path,
     publish: bool,
     definition: &Value,
+    key: &str,
 ) -> Result<LaunchPolicy> {
     let rt = Runtime::open(repo)?;
     let snapshot = rt.preflight_workflow(path, publish)?;
@@ -338,7 +385,8 @@ pub fn preflight(
         snapshot["definition"] == *definition,
         "定义已更改，请重新预检。"
     );
-    Ok(LaunchPolicy::capture(&rt))
+    let copy = orbita::workflow::handoff::SavedCopy::checked(key, &snapshot)?;
+    Ok(LaunchPolicy::capture(&rt, copy))
 }
 
 pub fn launch_checked(
@@ -349,9 +397,10 @@ pub fn launch_checked(
     publish: bool,
     expected: &LaunchPolicy,
 ) -> Result<Run> {
+    let definition = expected.copy.at(definition);
     let check = |rt: &Runtime| {
         ensure!(
-            LaunchPolicy::capture(rt) == *expected,
+            LaunchPolicy::capture(rt, expected.copy.clone()) == *expected,
             "项目策略或发布目标已更改，请重新预检。"
         );
         Ok(())
@@ -363,9 +412,22 @@ pub fn launch_checked(
             thread,
             index,
             step,
+            boundary,
+            retry_of,
         } => {
             let (rt, receipt) = chat::launch_todo_with_admission(
-                repo, &thread, brief, definition, publish, index, &step, check,
+                repo,
+                &thread,
+                brief,
+                definition,
+                publish,
+                index,
+                &step,
+                boundary,
+                retry_of
+                    .as_ref()
+                    .map(|(id, revision)| (id.as_str(), *revision)),
+                check,
             )?;
             (rt, string(&receipt, "task_id")?.to_owned())
         }
@@ -512,11 +574,15 @@ fn snapshot_with<T: Default>(
         let page = timeline::event_page(db, &task, rows)?;
         let links = trace::read(db, &task)?;
         let definition = task.workflow_definition().cloned().unwrap_or_default();
-        let mut context = ContextInfo::from_task(&task, &status)?;
-        context.links = links.into();
         ensure!(task.id == id, "Select the full task ID.");
+        let source_thread = details::source_thread(rt, db, &task, &status)?;
+        let mut context = ContextInfo::from_task(&task, &status, source_thread)?;
+        context.links = links.into();
         let extra = project(db, &task)?;
         let run = Run {
+            needs_attention: status["needs_attention"]
+                .as_bool()
+                .context("Invalid workflow attention flag")?,
             context,
             title: display_text(task_title(
                 task.spec["title"].as_str().unwrap_or(&task.id),

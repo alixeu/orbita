@@ -5,6 +5,7 @@ use std::{
     env,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::AtomicBool,
     time::Duration,
 };
 
@@ -43,10 +44,29 @@ try {
 "#;
 
 pub fn chat_catalog(dir: &Path) -> Result<Catalog> {
-    discover(orbita::workflow::chat::ChatStream::settings(dir)?.as_ref())
+    discover(
+        orbita::workflow::chat::ChatStream::settings(dir)?.as_ref(),
+        None,
+    )
 }
 
-pub fn project_catalog(repo: &Path) -> Result<(serde_json::Value, Result<Catalog>)> {
+pub struct ProjectCatalog {
+    pub profiles: serde_json::Value,
+    pub discovered: Result<Catalog>,
+    pub revision: Option<String>,
+}
+
+pub fn bind_project_model(repo: &Path, revision: &str, selector: &str) -> Result<ProjectCatalog> {
+    let runtime = orbita::Runtime::open(repo)?;
+    ensure!(
+        discover(Some(&runtime.settings), None)?.contains_key(selector),
+        "Pi 已无法提供此模型，请重新读取项目模型。"
+    );
+    runtime.bind_workflow_model(revision, selector)?;
+    project_catalog(repo)
+}
+
+pub fn project_catalog(repo: &Path) -> Result<ProjectCatalog> {
     let runtime = repo
         .join(".loop.toml")
         .is_file()
@@ -54,14 +74,26 @@ pub fn project_catalog(repo: &Path) -> Result<(serde_json::Value, Result<Catalog
         .transpose()?;
     let settings = runtime.as_ref().map(|r| &r.settings);
     let profiles = settings.map_or_else(|| serde_json::json!({}), |s| s.agents());
-    Ok((profiles, discover(settings)))
+    let revision = runtime
+        .as_ref()
+        .map(|r| r.model_binding_revision())
+        .transpose()?;
+    Ok(ProjectCatalog {
+        profiles,
+        discovered: discover(settings, None),
+        revision,
+    })
 }
 
 pub fn catalog() -> Result<Catalog> {
-    discover(None)
+    discover(None, None)
 }
 
-fn discover(settings: Option<&Settings>) -> Result<Catalog> {
+pub fn prediction_catalog(stop: &AtomicBool) -> Result<Catalog> {
+    discover(None, Some(stop))
+}
+
+fn discover(settings: Option<&Settings>, stop: Option<&AtomicBool>) -> Result<Catalog> {
     ensure!(
         settings.is_none_or(|cfg| cfg.pi_bin == "pi"),
         "项目指定了其他 Pi 程序，请使用该程序的 /login 和 /model 检查配置。"
@@ -108,15 +140,15 @@ fn discover(settings: Option<&Settings>) -> Result<Catalog> {
         };
         cmd.env("PI_CODING_AGENT_DIR", std::path::absolute(path)?);
     }
-    query(&mut cmd, &root)
+    query(&mut cmd, &root, stop)
 }
 
-fn query(cmd: &mut Command, root: &Path) -> Result<Catalog> {
+fn query(cmd: &mut Command, root: &Path, stop: Option<&AtomicBool>) -> Result<Catalog> {
     let message = "无法读取 Pi 模型，请检查 Pi 安装、auth.json 和 models.json 后重试。";
     cmd.current_dir(root)
         .env("PI_OFFLINE", "1")
         .args(["--input-type=module", "-e", QUERY]);
-    let result = orbita::process::run(cmd, None, Duration::from_secs(12), 2_000_000, None)
+    let result = orbita::process::run(cmd, None, Duration::from_secs(12), 2_000_000, stop)
         .map_err(|_| anyhow::anyhow!(message))?;
     ensure!(result.status.success(), "{message}");
     serde_json::from_slice(&result.stdout).map_err(|_| anyhow::anyhow!(message))

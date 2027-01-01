@@ -92,11 +92,16 @@ impl Boundary<'_> {
                 .context("Invalid stored workflow boundary")?
                 .clone()
         };
-        let target = super::delegation_target(event.tool, self.context);
-        let result =
-            hooks::dispatch_with_target(definition, event, target, &mut receipts, |call| {
-                self.execute(definition, call)
-            });
+        let target = hooks::delegation_target(event.tool, self.context);
+        let fields = json!({"role":event.role,"thread_id":self.context["session_id"],"task_id":self.task.id,"run_id":self.run,
+            "cwd":self.cwd.to_str(),"call_id":self.context["tool_call_id"],"parent_call_id":self.context["parent_tool_call_id"]});
+        let result = hooks::dispatch_with_context(
+            definition,
+            event,
+            Some((self.context, &fields)),
+            &mut receipts,
+            |call| self.execute(definition, call, &fields),
+        );
         self.rt.store.write(|db| {
             self.current(db)?;
             for (call, receipt) in &receipts {

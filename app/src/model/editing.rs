@@ -13,6 +13,8 @@ pub struct State {
     pub catalog: Option<provider::Catalog>,
     // The project may have a different Pi profile from the global settings panel.
     project: Option<RoleModels>,
+    pub provider_filter: Option<String>,
+    pub pending_model: Option<String>,
     pub provider_status: String,
     pub open: bool,
     pub events: Vec<HistoryEvent>,
@@ -26,6 +28,8 @@ pub struct State {
 pub enum Command {
     Discover,
     Models,
+    ConfigureProject(std::path::PathBuf),
+    Bind { selector: String, revision: String },
     History,
     Compare(usize),
     Back,
@@ -56,13 +60,23 @@ pub struct RoleModels {
     aliases: BTreeMap<String, String>,
     catalog: provider::Catalog,
     status: String,
+    revision: Option<String>,
+    inherited: BTreeMap<String, String>,
+    unbound: provider::Catalog,
 }
 
 fn project_models(
     mut choices: BTreeMap<String, String>,
-    profiles: &Value,
-    discovered: Result<provider::Catalog>,
+    project: provider::ProjectCatalog,
+    bound: Option<&str>,
 ) -> Response {
+    let provider::ProjectCatalog {
+        profiles,
+        discovered,
+        revision,
+    } = project;
+    let mut unbound = provider::Catalog::new();
+    let mut inherited = BTreeMap::new();
     let mut aliases = BTreeMap::new();
     for (name, profile) in profiles.as_object().into_iter().flatten() {
         let selector = profile["model"].as_str().unwrap_or_default();
@@ -73,19 +87,23 @@ fn project_models(
             aliases.insert(name.clone(), selector.to_owned());
         }
         let effort = profile["thinking"].as_str().unwrap_or_default();
+        inherited.insert(name.clone(), effort.to_owned());
+        if !selector.is_empty() && (name == "default" || !inherited.contains_key(selector)) {
+            inherited.insert(selector.to_owned(), effort.to_owned());
+        }
         choices.insert(name.clone(), format!("{selector}  {effort}"));
     }
-    let (catalog, status) = match discovered {
+    let (catalog, mut status) = match discovered {
         Ok(catalog) if catalog.is_empty() => (
             catalog,
             "未找到可用模型，请在 Pi 中运行 /login 后重试。".into(),
         ),
         Ok(catalog) => {
             // The runtime requires a project profile for every explicit role model.
-            let available = catalog
+            let (available, others): (provider::Catalog, _) = catalog
                 .into_iter()
-                .filter(|(id, _)| aliases.values().any(|model| model == id))
-                .collect::<provider::Catalog>();
+                .partition(|(id, _)| aliases.values().any(|model| model == id));
+            unbound = others;
             add_capabilities(&mut choices, &available);
             let count = available.len();
             (
@@ -95,7 +113,15 @@ fn project_models(
         }
         Err(error) => (provider::Catalog::new(), error.to_string()),
     };
+    if revision.is_none() {
+        status = "请先创建 .loop.toml，再重新读取项目模型。".into();
+    } else if let Some(id) = bound {
+        status = format!("已授权 {id}，请在角色中选择。{status}");
+    }
     Response::Models(RoleModels {
+        inherited,
+        unbound,
+        revision,
         choices,
         aliases,
         catalog,
@@ -104,11 +130,55 @@ fn project_models(
 }
 
 impl State {
+    pub fn unbound_models(&self) -> Option<&provider::Catalog> {
+        self.project.as_ref().map(|p| &p.unbound)
+    }
+
+    pub fn binding_command(&self) -> Option<Command> {
+        Some(Command::Bind {
+            selector: self.pending_model.clone()?,
+            revision: self.project.as_ref()?.revision.clone()?,
+        })
+    }
+
+    pub fn missing_configuration(&self) -> bool {
+        self.project.as_ref().is_some_and(|p| p.revision.is_none())
+    }
+
+    pub fn authorized_catalog(&self) -> Option<&provider::Catalog> {
+        self.project.as_ref().map(|p| &p.catalog)
+    }
+
     pub fn role_catalog(&self) -> Option<&provider::Catalog> {
-        self.project
-            .as_ref()
-            .map(|p| &p.catalog)
-            .or(self.catalog.as_ref())
+        self.authorized_catalog().or(self.catalog.as_ref())
+    }
+
+    pub fn inheritance_warning(&self, selector: &str) -> Option<String> {
+        let project = self.project.as_ref()?;
+        let (profile, levels) = if let Some(levels) = project.unbound.get(selector) {
+            ("implement", levels)
+        } else {
+            let key = if selector.is_empty() {
+                "default"
+            } else {
+                selector
+            };
+            let id = project.aliases.get(key).map_or(key, String::as_str);
+            (key, project.catalog.get(id)?)
+        };
+        let effort = project.inherited.get(profile)?;
+        if effort.is_empty() || levels.contains(effort) {
+            return None;
+        }
+        let action = if levels.is_empty() {
+            "请改选其他模型。".to_owned()
+        } else {
+            format!(
+                "保存角色前，请在「思考强度」中明确选择 {}，或改选其他模型。",
+                levels.join(" / ")
+            )
+        };
+        Some(format!("该模型不支持项目继承的思考强度 {effort}。{action}"))
     }
 
     pub fn role_levels(&self, selection: &str) -> &[String] {
@@ -148,7 +218,28 @@ impl Model {
         }
         match command {
             Discover => self.discover_providers(),
-            Models => self.choose_model(),
+            Models => self.choose_model(None),
+            ConfigureProject(project) => {
+                ensure!(
+                    self.library.project() == Some(project.as_path()),
+                    "项目已切换，请重新读取项目模型。"
+                );
+                self.perform(super::Action::Configure)
+            }
+            Bind { selector, revision } => {
+                let project = self
+                    .editing
+                    .project
+                    .as_ref()
+                    .context("请先读取项目模型。")?;
+                ensure!(project.unbound.contains_key(&selector), "请重新选择模型。");
+                ensure!(
+                    project.revision.as_ref() == Some(&revision)
+                        && self.editing.pending_model.as_ref() == Some(&selector),
+                    "项目或模型已更改，请重新选择。"
+                );
+                self.choose_model(Some((revision, selector)))
+            }
             History => self.load_edit_history(),
             Compare(index) => {
                 self.editing.report = None;
@@ -180,17 +271,22 @@ impl Model {
         Ok(())
     }
 
-    fn choose_model(&mut self) -> Result<()> {
-        let design = self.studio.design()?;
-        let mut models: BTreeMap<_, _> = design
-            .ids()
-            .iter()
-            .filter_map(|id| design.role(id)["model"].as_str())
-            .filter(|model| !model.is_empty())
-            .map(|model| (model.to_owned(), "工作流中使用的模型".to_owned()))
-            .collect();
-        models.insert(String::new(), "继承项目设置".into());
+    fn choose_model(&mut self, binding: Option<(String, String)>) -> Result<()> {
+        self.editing.provider_filter = None;
+        self.editing.pending_model = None;
+        let mut models = BTreeMap::new();
         if self.library.project().is_none() {
+            ensure!(binding.is_none(), "请先选择项目。");
+            let design = self.studio.design()?;
+            models.extend(
+                design
+                    .ids()
+                    .iter()
+                    .filter_map(|id| design.role(id)["model"].as_str())
+                    .filter(|model| !model.is_empty())
+                    .map(|model| (model.to_owned(), "工作流中使用的模型".to_owned())),
+            );
+            models.insert(String::new(), "继承项目设置".into());
             if let Some(catalog) = &self.editing.catalog {
                 add_capabilities(&mut models, catalog);
             }
@@ -199,9 +295,16 @@ impl Model {
         }
         self.editing.models.clear();
         self.spawn("读取项目模型", move |repo| {
-            let (profiles, discovered) = provider::project_catalog(repo)?;
+            let project = match &binding {
+                Some((revision, selector)) => {
+                    provider::bind_project_model(repo, revision, selector)?
+                }
+                None => provider::project_catalog(repo)?,
+            };
             Ok(Update::Editing(Box::new(project_models(
-                models, &profiles, discovered,
+                models,
+                project,
+                binding.as_ref().map(|(_, model)| model.as_str()),
             ))))
         })
     }

@@ -98,6 +98,7 @@ fn task_page(
             let context = super::ContextInfo::from_status(&status)?;
             let available_at = status["available_at"].as_i64();
             tasks.push(Summary {
+                workflow_key: context.workflow_key.clone(),
                 is_subtask: row.get(5)?,
                 digest: if context.read_only { None } else { row.get(6)? },
                 status_label: super::details::status_label(

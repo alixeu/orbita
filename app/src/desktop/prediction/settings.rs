@@ -3,11 +3,13 @@ use super::super::ui::{
     motion::{Entrance, enter},
     row, row_selection, sheet,
 };
-use super::{Config, Desktop, Prediction};
-use crate::model::{Action, editing};
+use super::{CancelOnDrop, Config, Desktop, Prediction};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use orbita_app::engine::{prediction::LEVELS, provider::Catalog};
+use orbita_app::engine::{
+    prediction::LEVELS,
+    provider::{self, Catalog},
+};
 use std::path::PathBuf;
 
 fn levels(catalog: Option<&Catalog>, model: &str) -> Vec<&'static str> {
@@ -15,7 +17,8 @@ fn levels(catalog: Option<&Catalog>, model: &str) -> Vec<&'static str> {
     LEVELS
         .into_iter()
         .filter(|level| {
-            available.is_none_or(|choices| choices.iter().any(|choice| choice == level))
+            model.is_empty()
+                || available.is_some_and(|choices| choices.iter().any(|choice| choice == level))
         })
         .collect()
 }
@@ -29,6 +32,9 @@ pub(super) struct Form {
     tips: Entity<TextareaState>,
     imported: Option<PathBuf>,
     import: Option<Task<()>>,
+    catalog: Option<Catalog>,
+    discovery: Option<(CancelOnDrop, Task<()>)>,
+    catalog_status: SharedString,
     _model_changes: Subscription,
 }
 impl Form {
@@ -66,6 +72,9 @@ impl Form {
             tips: input(config.tips, "tips.md", 9),
             imported: None,
             import: None,
+            catalog: None,
+            discovery: None,
+            catalog_status: "".into(),
             _model_changes: changes,
         }
     }
@@ -81,115 +90,146 @@ impl Form {
 }
 
 impl Desktop {
-    pub(in crate::desktop) fn prediction_settings(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let root = self.model.library.root();
-        if self.prediction.root.as_deref() != Some(root) {
-            let mut prediction = Prediction {
-                root: Some(root.to_owned()),
-                ..Default::default()
-            };
-            match Config::load(root) {
-                Ok(config) => prediction.config = config,
-                Err(_) => prediction.status = "读取失败，预测已关闭".into(),
-            }
-            self.prediction = prediction;
+    // Looking up prediction capabilities must not take the chat worker or
+    // replace a project's role catalog. Closing the form drops the lookup.
+    fn load_prediction_models(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.prediction.form else {
+            return;
+        };
+        if form.discovery.is_some() {
+            return;
         }
-        let p = self.palette;
-        let control = |id, title| {
-            button(id, title, p, false)
-                .h(px(24.))
-                .px(px(6.))
-                .text_size(rems(CAPTION / BODY))
-                .bg(transparent_black())
-                .text_color(p.muted)
-        };
-        let status = label(self.prediction.status.clone(), CAPTION, p.muted)
-            .flex_1()
-            .min_w_0()
-            .truncate();
+        form.catalog = None;
+        form.catalog_status = "正在读取本机 Pi 模型…".into();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = CancelOnDrop(stop.clone());
+        let task = cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { provider::prediction_catalog(&stop) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let Some(form) = &mut this.prediction.form else {
+                    return;
+                };
+                form.discovery = None;
+                form.catalog_status = match result {
+                    Ok(models) if models.is_empty() => {
+                        "未找到可用模型，请在 Pi 中运行 /login 后重新读取。".into()
+                    }
+                    Ok(models) => {
+                        let status = format!("本机 Pi · {} 个可用模型", models.len());
+                        form.catalog = Some(models);
+                        status.into()
+                    }
+                    Err(error) => error.to_string().into(),
+                };
+                cx.notify();
+            });
+        });
+        form.discovery = Some((cancel, task));
+        cx.notify();
+    }
 
-        let config = &self.prediction.config;
-        let model = if config.model.is_empty() {
-            "Pi 默认模型"
-        } else {
-            &config.model
+    fn ensure_prediction_config(&mut self) {
+        let root = self.model.library.root();
+        if self.prediction.root.as_deref() == Some(root) {
+            return;
+        }
+        let mut prediction = Prediction {
+            root: Some(root.to_owned()),
+            ..Default::default()
         };
-        let details = format!("输入预测设置 · {model} · 请求强度 {}", config.thinking);
-        let title = if config.enabled {
-            "输入预测 · 开"
-        } else {
-            "输入预测 · 关"
+        match Config::load(root) {
+            Ok(config) => prediction.config = config,
+            Err(_) => prediction.status = "读取失败，预测已关闭".into(),
+        }
+        self.prediction = prediction;
+    }
+
+    pub(in crate::desktop) fn prediction_menu_state(
+        &mut self,
+        cx: &Context<Self>,
+    ) -> (bool, bool, bool) {
+        self.ensure_prediction_config();
+        let enabled = self.prediction.config.enabled;
+        let running = self.prediction.request.is_some();
+        let can_run = !running
+            && self.can_predict()
+            && super::eligible(
+                self.model.value(super::Key::Message),
+                self.field_selection(super::Key::Message, cx),
+            );
+        (enabled, running, can_run)
+    }
+
+    pub(in crate::desktop) fn open_prediction_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_prediction(cx);
+        self.prediction.form = Some(Form::new(
+            self.prediction.config.clone(),
+            window.focused(cx),
+            window,
+            cx,
+        ));
+        self.load_prediction_models(cx);
+        window.focus(&self.popup, cx);
+        cx.notify();
+    }
+
+    pub(in crate::desktop) fn prediction_hint(&self, cx: &Context<Self>) -> AnyElement {
+        let Some(request) = self.prediction.request.as_ref() else {
+            return if self.prediction.status.is_empty() {
+                div().hidden().into_any_element()
+            } else {
+                label(self.prediction.status.clone(), CAPTION, self.palette.muted)
+                    .into_any_element()
+            };
         };
-        let hint = self
-            .prediction
-            .request
-            .as_ref()
-            .and_then(|r| r.suffix.as_ref())
-            .map(|_| {
-                enter(
-                    row()
-                        .gap_1()
-                        .child(control("accept-prediction", "Tab 接受").on_mouse_down(
+        let Some(suffix) = request.suffix.as_ref() else {
+            return label("预测中…", CAPTION, self.palette.muted).into_any_element();
+        };
+        let p = self.palette;
+        let preview = suffix.clone();
+        enter(
+            row()
+                .flex_none()
+                .gap_1()
+                .child(
+                    button("accept-prediction", "Tab 接受", p, false)
+                        .h(px(24.))
+                        .px(px(6.))
+                        .text_size(rems(CAPTION / BODY))
+                        .bg(transparent_black())
+                        .text_color(p.muted)
+                        .aria_label(format!("接受预测 · {preview}"))
+                        .tooltip(move |w, c| {
+                            gpui_component::tooltip::Tooltip::new(preview.clone()).build(w, c)
+                        })
+                        .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, c| this.prediction_key(true, w, c)),
-                        ))
-                        .child(control("dismiss-prediction", "Esc 取消").on_mouse_down(
+                        ),
+                )
+                .child(
+                    button("dismiss-prediction", "Esc 取消", p, false)
+                        .h(px(24.))
+                        .px(px(6.))
+                        .text_size(rems(CAPTION / BODY))
+                        .bg(transparent_black())
+                        .text_color(p.muted)
+                        .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, c| this.prediction_key(false, w, c)),
-                        )),
-                    "prediction-hint",
-                    Entrance::Row,
-                )
-            });
-        row()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .gap_1()
-            .child(
-                control("prediction-settings", title)
-                    .aria_label(format!("{title} · {details}"))
-                    .when(config.enabled, |b| b.bg(p.soft).text_color(p.accent))
-                    .tooltip(move |w, c| {
-                        gpui_component::tooltip::Tooltip::new(details.clone()).build(w, c)
-                    })
-                    .on_click(cx.listener(|this, _, w, c| {
-                        this.cancel_prediction(c);
-                        this.prediction.form = Some(Form::new(
-                            this.prediction.config.clone(),
-                            w.focused(c),
-                            w,
-                            c,
-                        ));
-                        w.focus(&this.popup, c);
-                        c.notify();
-                    })),
-            )
-            .child(status)
-            .when(
-                self.can_predict()
-                    && super::eligible(
-                        self.model.value(super::Key::Message),
-                        self.field_selection(super::Key::Message, cx),
-                    ),
-                |row| {
-                    if self.prediction.request.is_none() {
-                        row.child(control("predict-draft", "预测草稿").on_click(
-                            cx.listener(|this, _, w, c| this.predict_current_draft(w, c)),
-                        ))
-                    } else if hint.is_none() {
-                        row.child(label("预测中…", 11., p.muted))
-                    } else {
-                        row
-                    }
-                },
-            )
-            .children(hint)
-            .into_any_element()
+                        ),
+                ),
+            "prediction-hint",
+            Entrance::Row,
+        )
+        .into_any_element()
     }
 
     pub(in crate::desktop) fn prediction_form_open(&self) -> bool {
@@ -216,7 +256,7 @@ impl Desktop {
                 .px_2()
                 .text_size(rems(CAPTION / BODY))
         };
-        let catalog = self.model.editing.catalog.as_ref();
+        let catalog = form.catalog.as_ref();
         let model = form.model.read(cx).value();
         let selected = model.trim();
         let mut effort =
@@ -225,23 +265,36 @@ impl Desktop {
                 .flex_wrap()
                 .gap_1()
                 .child(label("思考强度", CAPTION, p.muted));
-        for level in levels(catalog, selected) {
+        let supported = levels(catalog, selected);
+        let fixed = supported == ["off"];
+        for level in supported {
             let active = level == form.thinking;
             effort = effort.child(
-                button(format!("prediction-level-{level}"), level, p, active)
-                    .h(px(24.))
-                    .px_2()
-                    .text_size(rems(CAPTION / BODY))
-                    .aria_selected(active)
-                    .rounded_full()
-                    .overflow_hidden()
-                    .when(!active, |b| b.bg(transparent_black()).text_color(p.muted))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(form) = &mut this.prediction.form {
-                            form.thinking = level.into();
-                            cx.notify();
-                        }
-                    })),
+                button(
+                    format!("prediction-level-{level}"),
+                    if fixed {
+                        "仅支持关闭"
+                    } else if level == "off" {
+                        "关闭"
+                    } else {
+                        level
+                    },
+                    p,
+                    active,
+                )
+                .h(px(24.))
+                .px_2()
+                .text_size(rems(CAPTION / BODY))
+                .aria_selected(active)
+                .rounded_full()
+                .overflow_hidden()
+                .when(!active, |b| b.bg(transparent_black()).text_color(p.muted))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.prediction.form {
+                        form.thinking = level.into();
+                        cx.notify();
+                    }
+                })),
             );
         }
         let choices = catalog.filter(|models| !models.is_empty()).map(|models| {
@@ -269,7 +322,7 @@ impl Desktop {
                             if let Some(form) = &mut this.prediction.form {
                                 form.model
                                     .update(c, |state, c| state.set_value(id.clone(), w, c));
-                                let options = levels(this.model.editing.catalog.as_ref(), &id);
+                                let options = levels(form.catalog.as_ref(), &id);
                                 if !options.contains(&form.thinking.as_str())
                                     && let Some(first) = options.first()
                                 {
@@ -319,25 +372,32 @@ impl Desktop {
                         })),
                     )
                     .child(
-                        control("prediction-discover", "读取模型").on_click(cx.listener(
-                            |this, _, w, c| {
-                                this.dispatch(Action::Editing(editing::Command::Discover), w, c);
-                            },
+                        control("prediction-discover", "重新读取").on_click(cx.listener(
+                            |this, _, _, c| this.load_prediction_models(c),
                         )),
                     ),
             )
-            .when(!self.model.editing.provider_status.is_empty(), |pane| {
-                pane.child(label(self.model.editing.provider_status.clone(), CAPTION, p.muted).flex_none())
-            })
+            .child(label(form.catalog_status.clone(), CAPTION, p.muted).flex_none())
             .child(label(
                 "开启后会把草稿、上一条对话、自定义提示词和帮助文件发送给 Pi 模型，可能产生费用。",
                 CAPTION,
                 p.muted,
             ).flex_none())
-            .child(label("预测模型", BODY, p.ink).font_weight(FontWeight::MEDIUM).flex_none())
+            .child(row().flex_none().gap_2()
+                .child(label("预测模型", BODY, p.ink).font_weight(FontWeight::MEDIUM).flex_1())
+                .when(!selected.is_empty(), |row| row.child(
+                    control("prediction-use-default", "沿用 Pi 默认模型").on_click(cx.listener(|this, _, w, c| {
+                        if let Some(form) = &this.prediction.form {
+                            form.model.update(c, |state, c| state.set_value("", w, c));
+                        }
+                    }))
+                )))
             .child(Input::new(&form.model).w_full().flex_none())
             .children(choices)
             .child(effort)
+            .when(!selected.is_empty() && catalog.is_some_and(|models| !models.contains_key(selected)), |pane| {
+                pane.child(label("未找到该模型，请选择列表中的模型或重新读取。", CAPTION, p.danger).flex_none())
+            })
             .when(selected.is_empty(), |pane| {
                 pane.child(label("留空时由 Pi 选择默认模型，并按模型能力调整思考强度。", CAPTION, p.muted).flex_none())
             })
@@ -404,6 +464,7 @@ impl Desktop {
                     |this, _, w, c| {
                         let previous = this.prediction.form.take().and_then(|form| form.previous);
                         this.prediction.form = Some(Form::new(Config::default(), previous, w, c));
+                        this.load_prediction_models(c);
                         this.prediction.status = "待保存".into();
                         c.notify();
                     },
@@ -428,21 +489,24 @@ impl Desktop {
                             return;
                         }
                         let config = form.config(c);
+                        if config.enabled && !config.model.is_empty() && form.discovery.is_some() {
+                            this.prediction.status = "正在核对预测模型，请稍候。".into();
+                            c.notify();
+                            return;
+                        }
                         if config.enabled
                             && !config.model.is_empty()
-                            && this
-                                .model
-                                .editing
+                            && form
                                 .catalog
                                 .as_ref()
-                                .is_some_and(|models| !models.contains_key(&config.model))
+                                .is_none_or(|models| !models.contains_key(&config.model))
                         {
                             this.prediction.status = "预测模型不可用，请重新读取模型。".into();
                             c.notify();
                             return;
                         }
                         if config.enabled
-                            && !levels(this.model.editing.catalog.as_ref(), &config.model)
+                            && !levels(form.catalog.as_ref(), &config.model)
                                 .contains(&config.thinking.as_str())
                         {
                             this.prediction.status = "该模型不支持当前思考强度".into();

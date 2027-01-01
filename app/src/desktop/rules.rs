@@ -20,7 +20,15 @@ pub(super) struct Rules {
     data_expanded: bool,
 }
 
-fn event_name(event: Event) -> &'static str {
+pub(super) fn execution_mode(background: bool) -> &'static str {
+    if background {
+        "后台执行"
+    } else {
+        "等待结果"
+    }
+}
+
+pub(super) fn event_name(event: Event) -> &'static str {
     match event {
         Event::BeforeWorkflow => "工作流开始前",
         Event::AfterWorkflow => "工作流结束后",
@@ -261,17 +269,18 @@ impl Desktop {
                         _ => unreachable!(),
                     };
                     let items = groups(&d);
+                    if rules::delivery_issue(&d).is_some() {
+                        footer = footer.child(act(
+                            cx,
+                            button("rule-delivery", "检查交付与复核", p, false),
+                            Cmd::Delivery,
+                        ));
+                    }
                     footer = footer
-                        .child(label(format!("{} 条全局规则", items.len()), 12., p.muted))
                         .child(div().flex_1())
                         .child(act(
                             cx,
-                            button("rule-delivery", "交付要求", p, false),
-                            Cmd::Delivery,
-                        ))
-                        .child(act(
-                            cx,
-                            button("trial-rules", "模拟触发", p, false),
+                            button("trial-rules", "预览匹配", p, false),
                             Cmd::Preview,
                         ))
                         .child(act(
@@ -279,7 +288,7 @@ impl Desktop {
                             button("create-rule", "新建 Hook", p, true),
                             Cmd::Create(scope.map(str::to_owned)),
                         ));
-                    ("规则目录", self.catalog(&d, items, filter, scope, cx), 760.)
+                    ("Hooks", self.catalog(&d, items, filter, scope, cx), 760.)
                 }
                 Sheet::Agent { id, thinking, .. } => {
                     footer = footer
@@ -315,7 +324,7 @@ impl Desktop {
                             button("trial-done", if back { "返回" } else { "完成" }, p, true),
                             Cmd::Back,
                         ));
-                    ("模拟触发", self.trial(&d, &probe.clone(), window, cx), 800.)
+                    ("预览匹配", self.trial(&d, &probe.clone(), window, cx), 800.)
                 }
                 Sheet::Named(_) | Sheet::Edit(_) => {
                     let (form, edit, existing) = match current {
@@ -336,7 +345,7 @@ impl Desktop {
                         .child(div().flex_1())
                         .child(act(
                             cx,
-                            button("draft-test", "模拟触发", p, false),
+                            button("draft-test", "预览匹配", p, false),
                             Cmd::Preview,
                         ))
                         .child(act(
@@ -346,9 +355,9 @@ impl Desktop {
                         ));
                     (
                         if existing {
-                            "编辑全局 Hook"
+                            "编辑 Hook"
                         } else {
-                            "新建全局 Hook"
+                            "新建 Hook"
                         },
                         self.rule_editor(&d, form.as_ref(), &edit, window, cx),
                         900.,
@@ -469,11 +478,7 @@ impl Desktop {
                         .child(head(g.name, p).truncate())
                         .child(label(subtitle, 12., p.muted).truncate()),
                 )
-                .child(label(
-                    if h.asynchronous { "异步" } else { "同步" },
-                    12.,
-                    p.muted,
-                ))
+                .child(label(execution_mode(h.asynchronous), 12., p.muted))
                 .child(act(
                     cx,
                     button(format!("clone-rule-{i}"), "复制", p, false),
@@ -529,7 +534,7 @@ impl Desktop {
                 }
                 group = group.child(line.child(act(
                     cx,
-                    button(key, "模拟", p, false),
+                    button(key, "预览匹配", p, false),
                     Cmd::Try(h.clone()),
                 )));
             }
@@ -548,7 +553,7 @@ impl Desktop {
                     .flex_none()
                     .gap_2()
                     .child(label(
-                        "按来源和事件自动触发。序号表示该来源同一事件内的执行顺序。",
+                        "按来源和事件自动触发。序号表示同一来源、同一事件内的声明顺序。",
                         13.,
                         p.muted,
                     ))
@@ -556,8 +561,8 @@ impl Desktop {
                         wrap().children(
                             [
                                 (Filter::All, "全部"),
-                                (Filter::Sync, "同步"),
-                                (Filter::Async, "异步"),
+                                (Filter::Sync, "等待结果"),
+                                (Filter::Async, "后台执行"),
                                 (Filter::Global, "工作流事件"),
                                 (Filter::Web, "联网角色"),
                             ]

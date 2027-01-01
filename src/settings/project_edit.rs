@@ -274,5 +274,7 @@ impl ConfigEdit {
     }
 }
 
+mod model_binding;
+
 #[cfg(test)]
 mod tests;

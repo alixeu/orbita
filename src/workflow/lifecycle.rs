@@ -209,7 +209,7 @@ pub fn agent(
             "Native web search is unavailable for this model or runtime"
         );
     }
-    let target = delegation_target(tool, context);
+    let target = hooks::delegation_target(tool, context);
     if hooks::handlers_with_target(definition, &role, event, tool, target)?.is_empty()
         && !crate::array_items(&definition["roles"][&role]["hooks"][event]).any(|rule| {
             tool.is_some()
@@ -298,12 +298,6 @@ pub fn agent(
     boundary.dispatch(definition)
 }
 
-fn delegation_target<'a>(tool: Option<&str>, context: &'a Value) -> Option<&'a str> {
-    (tool == Some("delegate_task"))
-        .then(|| context["tool_args"]["role"].as_str())
-        .flatten()
-}
-
 impl Boundary<'_> {
     fn current(&self, db: &Db<'_>) -> Result<()> {
         let task = db.get(&self.task.id)?;
@@ -338,19 +332,12 @@ impl Boundary<'_> {
         Ok(())
     }
 
-    fn execute(&self, definition: &Value, call: Call<'_>) -> Result<Reply> {
+    fn execute(&self, definition: &Value, call: Call<'_>, fields: &Value) -> Result<Reply> {
         self.rt.store.read(|db| self.current(db))?;
         let event = self.event;
-        let fields = json!({"role":event.role,"thread_id":self.context["session_id"],"task_id":self.task.id,"run_id":self.run,
-            "cwd":self.cwd.to_str(),"call_id":self.context["tool_call_id"],"parent_call_id":self.context["parent_tool_call_id"]});
-        if let Some(reason) =
-            hooks::matcher::miss(call.declaration, event.event, self.context, &fields)?
-        {
-            return Ok(Reply::Skipped(reason));
-        }
         match call.handler {
             "tool:notify_local" => return external::dispatch(self, definition, &call),
-            "tool:thread_send" => return actions::send(self, definition, &call, &fields),
+            "tool:thread_send" => return actions::send(self, definition, &call, fields),
             "offer_handoff" => {
                 // The checked receipt is the entire effect. No target, job or session.
                 ensure!(

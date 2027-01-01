@@ -75,23 +75,6 @@ pub(super) fn search_field(
         .border_color(p.line)
 }
 
-const VIEWS: [(&str, &str, &str, View); 4] = [
-    ("nav-graph", "workflow", "关系画布", View::Graph),
-    (
-        "nav-manuscript",
-        "file-pen-line",
-        "规则手稿",
-        View::Manuscript,
-    ),
-    ("nav-lanes", "rows-3", "并行轨道", View::Lanes),
-    (
-        "nav-roundtable",
-        "messages-square",
-        "会话圆桌",
-        View::Roundtable,
-    ),
-];
-
 actions!(
     orbita_shell,
     [
@@ -181,51 +164,114 @@ pub(super) fn menus(cx: &mut App) {
     ]);
 }
 
-fn search_results(desktop: &Desktop, query: &str) -> Vec<(String, Action)> {
+fn search_results(desktop: &Desktop, query: &str) -> Vec<(&'static str, String, Action)> {
     let model = &desktop.model;
     let query = query.trim().to_lowercase();
+    let empty = query.is_empty();
     let mut found = Vec::new();
-    let mut add = |name: String, action| {
-        if name.to_lowercase().contains(&query) {
-            found.push((name, action))
+    let mut add = |icon: &'static str, name: String, action| {
+        if empty || name.to_lowercase().contains(&query) {
+            found.push((icon, name, action))
         }
     };
+
+    // These titles come from the current project's in-memory library. Only
+    // opening a result needs to read the underlying conversation.
+    let recent = model.library.recent();
+    for id in recent.iter().take(if empty { 3 } else { recent.len() }) {
+        add(
+            "message-circle",
+            format!("会话 · {}", desktop.chat_row_title(id)),
+            Action::Conversation(conversation::Command::Open(id.clone())),
+        );
+    }
+    if desktop.in_design() {
+        for (icon, name, cmd) in [
+            ("pencil", "重命名工作流", Studio::Rename),
+            ("sparkles", "用一句话修改", Studio::Revise),
+            ("copy", "创建副本", Studio::Duplicate),
+        ] {
+            add(icon, name.into(), Action::Studio(cmd));
+        }
+        if model.studio.key().is_some() {
+            add(
+                "git-compare",
+                "对比历史版本".into(),
+                Action::Editing(editing::Command::History),
+            );
+        }
+    }
+    if model.page != Page::Decision {
+        add("square-pen", "新建会话".into(), Action::NewChat);
+    }
+    if model.page != Page::Chat {
+        add("message-circle", "会话".into(), Action::Go(Page::Chat));
+    }
+    add(
+        "workflow",
+        "新建工作流".into(),
+        Action::Studio(Studio::Home),
+    );
+    add("library-big", "协作库".into(), Action::Collection);
+    if model.library.project().is_some() || !empty {
+        let launch = if desktop.in_design() {
+            Action::Studio(Studio::Launch)
+        } else if model.page == Page::Launch {
+            Action::Go(Page::Launch)
+        } else {
+            Action::Prepare(false)
+        };
+        add("play", "发起任务".into(), launch);
+        add("history", "运行历史".into(), Action::Go(Page::History));
+        if model.run.is_some() || !empty {
+            add("activity", "运行现场".into(), Action::Go(Page::Run));
+            add(
+                "sliders-horizontal",
+                "任务控制".into(),
+                Action::Go(Page::Controls),
+            );
+        }
+    }
+    if model.page == Page::Chat
+        && matches!(model.conversation.view, conversation::View::Messages)
+        && let Some(chat) = &model.talk
+        && recent.contains(&chat.id)
+    {
+        add(
+            "history",
+            "恢复会话…".into(),
+            Action::Resume(chat.id.clone()),
+        );
+    }
+    add("folder-open", "选择项目目录…".into(), Action::ChooseFolder);
+    add("settings", "设置…".into(), Action::Settings);
+    if empty {
+        return found;
+    }
+
+    add("library-big", "工作流库".into(), Action::Go(Page::Library));
+    add("workflow", "工作流编排".into(), Action::Go(Page::Studio));
     if let Some(draft) = &model.studio.draft
         && model.page == Page::Studio
     {
         for id in draft.ids() {
             add(
+                "users-round",
                 format!("角色 · {}  @{id}", draft.label(&id)),
                 Action::Studio(Studio::Role(id)),
             );
         }
     }
     for (key, name) in model.library.choices() {
-        add(format!("工作流 · {name}"), Action::Select(key.to_owned()));
-    }
-    for (_, _, name, view) in VIEWS {
-        add(name.to_owned(), Action::Studio(Studio::View(view)));
-    }
-    add("协作库".into(), Action::Collection);
-    for (name, page) in [
-        ("工作流库", Page::Library),
-        ("会话", Page::Chat),
-        ("工作室", Page::Studio),
-        ("运行现场", Page::Run),
-        ("运行历史", Page::History),
-        ("任务控制", Page::Controls),
-    ] {
-        add(name.to_owned(), Action::Go(page));
-    }
-    add("设置".into(), Action::Settings);
-    for id in model.library.recent() {
         add(
-            format!("会话 · {}", desktop.chat_row_title(id)),
-            Action::Conversation(conversation::Command::Open(id.clone())),
+            "workflow",
+            format!("工作流 · {name}"),
+            Action::Select(key.to_owned()),
         );
     }
     for (id, title, _) in desktop.project_topics() {
         add(
+            "activity",
             format!("主题 · {}", title.replace(['\r', '\n'], " ")),
             Action::OpenRun(id.to_owned()),
         );
@@ -299,11 +345,12 @@ impl Desktop {
     }
 
     pub(super) fn sidebar_surface(&self) -> Surface {
-        // Keep the sidebar on the GPUI layer beneath the scrim and sheet.
-        Surface::new("sidebar", SurfaceRole::Sidebar).when(
-            self.modal() || self.search.is_some() || self.shell.scrim_fraction > 0.,
-            |rail| rail.material(Material::Solid),
-        )
+        // The modal scrim is painted on the base GPUI surface, below native
+        // views. Keep the rail under it while a sheet is open or closing.
+        let covered = self.modal() || self.search.is_some() || self.shell.scrim_fraction > 0.;
+        Surface::new("sidebar", SurfaceRole::Sidebar).when(covered || !self.palette.glass, |rail| {
+            rail.material(Material::Solid)
+        })
     }
 
     fn in_design(&self) -> bool {
@@ -347,9 +394,7 @@ impl Desktop {
     fn move_result(&mut self, down: bool, w: &mut Window, c: &mut Context<Self>) {
         let Some(input) = &self.search else { return };
         let query = input.read(c).value();
-        if query.trim().is_empty()
-            || input.update(c, |state, c| state.marked_text_range(w, c).is_some())
-        {
+        if input.update(c, |state, c| state.marked_text_range(w, c).is_some()) {
             return;
         }
         c.stop_propagation();
@@ -366,55 +411,60 @@ impl Desktop {
         c.notify();
     }
 
-    pub(super) fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.modal() && self.model.busy().is_none() {
-            if self.search.take().is_some() {
-                self.finish_dismissal(window, cx);
-            } else {
-                self.shell.previous_focus = window.focused(cx).map(|focus| focus.downgrade());
-                self.shell.result = 0;
-                self.shell.results_scroll = ScrollHandle::new();
-                let state = cx.new(|c| {
-                    input::InputState::new(window, c)
-                        .placeholder("搜索工作流、角色、主题、会话或页面")
-                });
-                cx.subscribe_in(
-                    &state,
-                    window,
-                    |this, state, event: &input::InputEvent, w, c| {
-                        if this.search.as_ref() != Some(state) {
-                            return;
-                        }
-                        match event {
-                            input::InputEvent::Change => {
-                                this.shell.result = 0;
-                                this.shell.results_scroll.set_offset(Default::default());
-                                c.notify();
-                            }
-                            input::InputEvent::PressEnter { .. } => {
-                                let query = state.read(c).value();
-                                if !query.trim().is_empty()
-                                    && state.update(c, |input, c| {
-                                        input.marked_text_range(w, c).is_none()
-                                    })
-                                    && let Some((_, action)) = search_results(this, &query)
-                                        .into_iter()
-                                        .nth(this.shell.result)
-                                {
-                                    this.dispatch(action, w, c);
-                                }
-                            }
-                            _ => {}
-                        }
-                    },
-                )
-                .detach();
-                window.focus(&state.focus_handle(cx), cx);
-                self.search = Some(state);
-            }
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.take().is_some() {
+            self.finish_dismissal(window, cx);
             cx.notify();
         }
     }
+
+    pub(super) fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_some() {
+            self.close_menu(window, cx);
+            return;
+        }
+        if !self.available() {
+            return;
+        }
+        self.shell.previous_focus = window.focused(cx).map(|focus| focus.downgrade());
+        self.shell.result = 0;
+        self.shell.results_scroll = ScrollHandle::new();
+        let state = cx.new(|c| {
+            input::InputState::new(window, c).placeholder("搜索工作流、角色、主题、会话或页面")
+        });
+        cx.subscribe_in(
+            &state,
+            window,
+            |this, state, event: &input::InputEvent, w, c| {
+                if this.search.as_ref() != Some(state) {
+                    return;
+                }
+                match event {
+                    input::InputEvent::Change => {
+                        this.shell.result = 0;
+                        this.shell.results_scroll.set_offset(Default::default());
+                        c.notify();
+                    }
+                    input::InputEvent::PressEnter { .. } => {
+                        let query = state.read(c).value();
+                        if state.update(c, |input, c| input.marked_text_range(w, c).is_none())
+                            && let Some((_, _, action)) = search_results(this, &query)
+                                .into_iter()
+                                .nth(this.shell.result)
+                        {
+                            this.activate_result(action, w, c);
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        )
+        .detach();
+        window.focus(&state.focus_handle(cx), cx);
+        self.search = Some(state);
+        cx.notify();
+    }
+
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.model.conversation.model_picker.is_some() {
             if self.model.busy().is_none() {
@@ -427,7 +477,7 @@ impl Desktop {
         } else if self.prediction_form_open() {
             self.close_prediction_form(window, cx);
         } else if self.search.is_some() {
-            self.toggle_menu(window, cx);
+            self.close_menu(window, cx);
         } else if self.model.settings_open && self.model.busy().is_none() {
             self.toggle_settings(window, cx);
         } else if self.model.busy().is_none()
@@ -467,9 +517,9 @@ impl Desktop {
 
     pub(super) fn header_height(&self, window: &Window) -> f32 {
         if self.content_width(window) < 900. || window.viewport_size().height < px(760.) {
-            44.
+            50.
         } else {
-            48.
+            52.
         }
     }
 
@@ -562,17 +612,12 @@ impl Desktop {
         let m = &self.model;
         let design = self.in_design();
         let graph = design && m.studio.view == View::Graph;
-        let navigation_hint = if graph {
-            format!("{} · 搜索与导航  ⌘K", self.board.summary())
-        } else {
-            "搜索与导航  ⌘K".to_owned()
-        };
         let live = self.run_page() || m.page == Page::History;
         let (icon, title) = if m.page == Page::Studio {
             match &m.studio.draft {
                 None => ("workflow", "新建工作流".to_owned()),
-                Some(_) if m.studio.view == View::Manuscript => {
-                    ("file-pen-line", "规则手稿".to_owned())
+                Some(draft) if m.studio.view == View::Manuscript => {
+                    ("file-pen-line", draft.name().to_owned())
                 }
                 Some(draft) => ("workflow", draft.name().to_owned()),
             }
@@ -588,6 +633,14 @@ impl Desktop {
         } else {
             ("search", "搜索与导航".to_owned())
         };
+        let chat = m.page == Page::Chat;
+        let navigation_hint = if graph {
+            format!("{} · 搜索与导航  ⌘K", self.board.summary())
+        } else if chat && m.library.project().is_some() {
+            format!("{title} · 搜索与导航  ⌘K")
+        } else {
+            "搜索与导航  ⌘K".to_owned()
+        };
         let left = row()
             .flex_1()
             .min_w_0()
@@ -601,36 +654,45 @@ impl Desktop {
             .when(self.sidebar_width(window) < 116., |el| {
                 el.child(super::sidebar::orbita_logo())
                     .child(self.sidebar_toggle(cx))
+            });
+        let menu = action_row("workspace-menu")
+            .role(Role::Button)
+            .tab_index(0)
+            .aria_label("搜索与导航")
+            .aria_expanded(self.search.is_some())
+            .aria_description(title.clone())
+            .when(chat, |s| s.max_w(px(196.)))
+            .tooltip(move |w, c| {
+                gpui_component::tooltip::Tooltip::new(navigation_hint.clone()).build(w, c)
             })
+            .cursor_pointer()
+            .gap(px(6.))
+            .rounded(px(CONTROL_RADIUS))
+            .h(px(30.))
+            .min_w_0()
+            .px_2()
+            .hover(move |s| s.bg(p.hover))
+            .focus_visible(move |s| s.bg(p.selected))
+            .child(glyph(if chat { "search" } else { icon }, 16., p.muted))
             .child(
-                action_row("workspace-menu")
-                    .role(Role::Button)
-                    .tab_index(0)
-                    .aria_label("搜索与导航")
-                    .aria_expanded(self.search.is_some())
-                    .aria_description(title.clone())
-                    .tooltip(move |w, c| {
-                        gpui_component::tooltip::Tooltip::new(navigation_hint.clone()).build(w, c)
-                    })
-                    .cursor_pointer()
-                    .gap(px(6.))
-                    .rounded(px(CONTROL_RADIUS))
-                    .h(px(30.))
-                    .min_w_0()
-                    .px_2()
-                    .hover(move |s| s.bg(p.hover))
-                    .focus_visible(move |s| s.bg(p.selected))
-                    .child(glyph(icon, 16., p.muted))
-                    .child(
-                        label(title, 14., p.ink)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .child(glyph("chevron-down", 12., p.muted))
-                    .on_click(cx.listener(|this, _, w, c| this.toggle_menu(w, c))),
-            );
-        let mut right = row().min_w_0().justify_end().pr(px(20.)).gap_1();
+                label(
+                    title,
+                    if chat { BODY } else { 14. },
+                    if chat { p.muted } else { p.ink },
+                )
+                .font_weight(FontWeight::SEMIBOLD)
+                .min_w_0()
+                .truncate(),
+            )
+            .when(!chat, |s| s.child(glyph("chevron-down", 12., p.muted)))
+            .on_click(cx.listener(|this, _, w, c| this.toggle_menu(w, c)));
+        let mut right = row().min_w_0().justify_end().pr(px(16.)).gap_1();
+        let left = if chat {
+            right = right.child(menu);
+            left.child(self.chat_header(cx))
+        } else {
+            left.child(menu)
+        };
         if m.busy().is_some() {
             right = right.child(self.busy_controls(cx));
         } else if design {
@@ -667,7 +729,9 @@ impl Desktop {
                         .into_any_element()
                 });
             }
-            right = right.gap_2().child(edits);
+            if self.content_width(window) >= 900. || m.studio.can_undo() || m.studio.can_redo() {
+                right = right.gap_2().child(edits);
+            }
             let dirty = m.studio.dirty() || m.studio.key().is_none();
             right = if dirty {
                 right.child(
@@ -687,36 +751,10 @@ impl Desktop {
                         .child(label("已保存", CAPTION, p.muted)),
                 )
             };
-            if matches!(m.studio.view, View::Graph | View::Manuscript) {
-                right = right
-                    .flex_none()
-                    .gap_2()
-                    .child(self.board_tools(window, cx));
-            }
-        } else if !live && m.page != Page::Library {
-            if m.page == Page::Chat
-                && matches!(m.conversation.view, conversation::View::Messages)
-                && let (Some(chat), Some(project)) = (&m.talk, m.library.project())
-                && m.library.recent().contains(&chat.id)
-            {
-                let id = chat.id.clone();
-                let project = project.to_owned();
-                right = right.child(button("resume-current", "恢复会话…", p, false).on_click(
-                    cx.listener(move |this, _, w, c| {
-                        this.confirm_resume(project.clone(), id.clone(), w, c)
-                    }),
-                ));
-            }
-            if m.library.sidebar_hidden() {
-                right = right.child(
-                    icon_button("open-library", "layers", p)
-                        .aria_label("协作库")
-                        .tooltip(|window, cx| {
-                            gpui_component::tooltip::Tooltip::new("协作库").build(window, cx)
-                        })
-                        .on_click(Desktop::on_click(cx, Action::Collection)),
-                );
-            }
+            right = right
+                .flex_none()
+                .gap_2()
+                .child(self.board_tools(window, cx));
         } else if live && let Some(run) = &m.run {
             let full_id = format!("#{}", run.id);
             right = right.child(
@@ -735,126 +773,16 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn navigation_items(&self, cx: &Context<Self>) -> Div {
-        let p = self.palette;
-        let m = &self.model;
-        let menu_item =
-            |id: &'static str, icon: AnyElement, title: &'static str, action: Action| {
-                menu_option(action_row(id), p)
-                    .aria_label(title)
-                    .h(px(32.))
-                    .gap(px(9.))
-                    .child(icon)
-                    .child(label(title, BODY, p.ink))
-                    .on_click(Desktop::on_click(cx, action))
-            };
-        let item =
-            |id, icon: &str, title, action| menu_item(id, glyph(icon, 16., p.muted), title, action);
-        let section = |title: &'static str| {
-            label(title, CAPTION, p.muted)
-                .font_weight(FontWeight::SEMIBOLD)
-                .px(px(10.))
-                .py(px(6.))
-        };
-        let launch = if self.in_design() {
-            Action::Studio(Studio::Launch)
-        } else if m.page == Page::Launch {
-            Action::Go(Page::Launch)
+    fn activate_result(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        // Resuming can resend a turn. Opening a recent chat must never do so.
+        if let Action::Resume(id) = action {
+            if let Some(project) = self.model.library.project().map(ToOwned::to_owned) {
+                self.close_menu(window, cx);
+                self.confirm_resume(project, id, window, cx);
+            }
         } else {
-            Action::Prepare(false)
-        };
-        let main = col()
-            .flex_1()
-            .min_w_0()
-            .child(section("工作区"))
-            .child(item(
-                "nav-home",
-                "workflow",
-                "工作室首页",
-                Action::Studio(Studio::Home),
-            ))
-            .child(item(
-                "nav-library",
-                "library-big",
-                "协作库",
-                Action::Collection,
-            ))
-            .child(item(
-                "nav-chat",
-                "message-circle",
-                "会话",
-                Action::Go(Page::Chat),
-            ))
-            .child(item("nav-launch", "play", "发起任务", launch))
-            .child(item(
-                "nav-run",
-                "activity",
-                "运行现场",
-                Action::Go(Page::Run),
-            ))
-            .child(item(
-                "nav-history",
-                "history",
-                "运行历史",
-                Action::Go(Page::History),
-            ))
-            .child(item(
-                "nav-controls",
-                "sliders-horizontal",
-                "任务控制",
-                Action::Go(Page::Controls),
-            ))
-            .child(section("应用"))
-            .child(item(
-                "nav-project",
-                "folder-open",
-                "选择项目目录…",
-                Action::ChooseFolder,
-            ))
-            .child(item("nav-settings", "settings", "设置…", Action::Settings));
-        let mut content = row().w_full().min_w_0().items_start().gap_2().child(main);
-        if m.page == Page::Studio {
-            let mut draft = col()
-                .flex_1()
-                .min_w_0()
-                .border_l_1()
-                .border_color(p.line)
-                .pl_2()
-                .child(section("切换视图"));
-            for (id, icon, name, view) in VIEWS {
-                draft = draft.child(
-                    item(id, icon, name, Action::Studio(Studio::View(view)))
-                        .aria_selected(self.in_design() && m.studio.view == view)
-                        .when(self.in_design() && m.studio.view == view, |s| {
-                            s.bg(p.selected)
-                                .child(div().flex_1())
-                                .child(glyph("check", 14., p.accent))
-                        }),
-                );
-            }
-            if self.in_design() {
-                draft = draft.child(section("当前工作流"));
-                for (id, icon, name, cmd) in [
-                    ("nav-rename", "pencil", "重命名", Studio::Rename),
-                    ("nav-brief", "notebook-text", "本次简报", Studio::Brief),
-                    ("nav-trials", "flask-conical", "试跑", Studio::Trials),
-                    ("nav-revise", "sparkles", "用一句话修改", Studio::Revise),
-                    ("nav-copy", "copy", "创建副本", Studio::Duplicate),
-                ] {
-                    draft = draft.child(item(id, icon, name, Action::Studio(cmd)));
-                }
-                if m.studio.key().is_some() {
-                    draft = draft.child(item(
-                        "nav-versions",
-                        "git-compare",
-                        "对比历史版本",
-                        Action::Editing(editing::Command::History),
-                    ));
-                }
-            }
-            content = content.child(draft);
+            self.dispatch(action, window, cx);
         }
-        content
     }
 
     fn panel_frame(&self, travel: Pixels) -> Div {
@@ -862,14 +790,18 @@ impl Desktop {
         let panel = self.shell.panel.clone();
         // Measure the actual sheet, including any change in search results,
         // provider rows or the window's available height.
-        col().on_children_prepainted(move |children, window, _| {
-            panel.set(Some(PanelFrame {
-                page,
-                viewport: window.viewport_size(),
-                bounds: children[0],
-                travel,
-            }));
-        })
+        // Clip Prism's native shadow host to the frame so clicks just outside
+        // still reach the dismiss target behind it.
+        col()
+            .overflow_hidden()
+            .on_children_prepainted(move |children, window, _| {
+                panel.set(Some(PanelFrame {
+                    page,
+                    viewport: window.viewport_size(),
+                    bounds: children[0],
+                    travel,
+                }));
+            })
     }
 
     fn navigation(
@@ -885,61 +817,85 @@ impl Desktop {
         let mut list = col()
             .id("navigation-scroll")
             .w_full()
+            .min_w_0()
             .min_h_0()
-            .overflow_y_scroll();
-        if query.trim().is_empty() {
-            list = list.child(self.navigation_items(cx).flex_none());
-        } else {
-            list = list.track_scroll(&self.shell.results_scroll);
-            let results = search_results(self, &query);
-            if results.is_empty() {
-                list = list.child(label("未找到匹配项", BODY, p.muted).p_3());
-            }
-            for (i, (name, action)) in results.into_iter().enumerate() {
-                let project = m.library.project().map(ToOwned::to_owned);
-                let selected = i == self.shell.result;
-                list = list.child(
-                    menu_option(row().id(("result", i)), p)
-                        .aria_label(name.clone())
-                        .aria_selected(selected)
-                        .h(px(32.))
-                        .gap_2()
-                        .when(selected, |s| s.bg(p.selected))
-                        .child(label(name, BODY, p.ink).flex_1().min_w_0().truncate())
-                        .when(selected, |s| {
-                            s.child(glyph("corner-down-left", 14., p.accent))
-                        })
-                        .on_click(cx.listener(move |this, _, w, c| {
-                            if this.model.library.project() == project.as_deref() {
-                                this.dispatch(action.clone(), w, c);
-                            }
-                        })),
-                );
-            }
+            .overflow_y_scroll()
+            .track_scroll(&self.shell.results_scroll);
+        let results = search_results(self, &query);
+        if results.is_empty() {
+            list = list.child(label("未找到匹配项", BODY, p.muted).p_3());
+        }
+        for (i, (icon, name, action)) in results.into_iter().enumerate() {
+            let project = m.library.project().map(ToOwned::to_owned);
+            let selected = i == self.shell.result;
+            list = list.child(
+                menu_option(row().id(("result", i)), p)
+                    .aria_label(name.clone())
+                    .aria_selected(selected)
+                    .h(px(32.))
+                    .gap_2()
+                    .when(selected, |s| s.bg(p.selected))
+                    .child(glyph(icon, 16., if selected { p.accent } else { p.muted }))
+                    .child(label(name, BODY, p.ink).flex_1().min_w_0().truncate())
+                    .when(selected, |s| {
+                        s.child(glyph("corner-down-left", 14., p.accent))
+                    })
+                    .on_click(cx.listener(move |this, _, w, c| {
+                        if this.model.library.project() == project.as_deref() {
+                            this.activate_result(action.clone(), w, c);
+                        }
+                    })),
+            );
         }
         let top = px(self.header_height(window) + 12.);
+        let dismiss_scrim = cx.processor(|this, (), w, c| {
+            if !w.has_active_prompt() {
+                this.close_menu(w, c);
+            }
+        });
+        let panel_width = px(430.);
         let panel = self
             .panel_frame(px(-5.))
             .mt(top)
-            .w(px(if m.page == Page::Studio { 510. } else { 410. }))
+            .w(panel_width)
             .max_w(viewport.width - px(32.))
             .child(
-                sheet(p)
-                    .id("navigation")
+                named_sheet(p, "navigation")
+                    // Use the actual sheet bounds in capture, before focus changes
+                    // or native composition can consume the matching mouse-up.
+                    .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, w, c| {
+                        if event.button == MouseButton::Left {
+                            w.prevent_default();
+                            c.stop_propagation();
+                            this.close_menu(w, c);
+                        }
+                    }))
                     .w_full()
                     .max_h(px(490.).min(viewport.height - top - px(20.)))
                     .p(px(10.))
                     .gap(px(8.))
                     .child(
-                        div()
+                        row()
+                            .w_full()
+                            .min_w_0()
                             .flex_none()
+                            .gap_2()
                             .capture_action(cx.listener(|this, _: &input::MoveUp, w, c| {
                                 this.move_result(false, w, c)
                             }))
                             .capture_action(cx.listener(|this, _: &input::MoveDown, w, c| {
                                 this.move_result(true, w, c)
                             }))
-                            .child(search_field(state, "搜索工作流、角色、主题、会话或页面", p)),
+                            .child(div().flex_1().min_w_0().child(search_field(
+                                state,
+                                "搜索工作流、角色、主题、会话或页面",
+                                p,
+                            )))
+                            .child(
+                                icon_button("close-search", "x", p)
+                                    .aria_label("关闭搜索")
+                                    .on_click(cx.listener(|this, _, w, c| this.close_menu(w, c))),
+                            ),
                     )
                     .child(list),
             );
@@ -950,12 +906,27 @@ impl Desktop {
             .justify_center()
             .occlude()
             .bg(p.scrim.opacity(self.shell.scrim_fraction))
+            // Keep the accessible target's center outside the sheet. Capture
+            // on the sheet handles physical presses anywhere else on the scrim.
             .child(
                 div()
-                    .id("menu-dismiss")
+                    .id("search-scrim")
                     .absolute()
-                    .inset_0()
-                    .on_click(cx.listener(|this, _, w, c| this.toggle_menu(w, c))),
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(((viewport.width - panel_width) / 2.).max(px(16.)))
+                    .occlude()
+                    .role(Role::Button)
+                    .aria_label("点击遮罩关闭搜索")
+                    .tab_stop(false)
+                    .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
+                        dismiss_scrim((), w, c)
+                    })
+                    .on_click(cx.listener(|this, _, w, c| {
+                        c.stop_propagation();
+                        this.close_menu(w, c);
+                    })),
             )
             .child(motion::enter(
                 panel,
@@ -1037,7 +1008,7 @@ impl Desktop {
                 });
             body = body.child(setting(name, options));
         }
-        let busy = m.active_work();
+        let available = self.demo_available();
         body = body.child(divider(p)).child(
             row()
                 .justify_between()
@@ -1049,17 +1020,17 @@ impl Desktop {
                         .gap_1()
                         .child(label("演示模式", BODY, p.ink))
                         .child(label(
-                            if busy.is_some() {
-                                "请等待当前任务结束后再进入。"
+                            if !available {
+                                "请先完成当前操作，再进入演示。"
                             } else {
-                                "离线浏览只读示例，退出后回到当前工作区。"
+                                "只读浏览 Nexus 组织关系和 Hook 规则，不启动模型或修改工作流。"
                             },
                             CAPTION,
                             p.muted,
                         )),
                 )
                 .child(
-                    button_enabled("enter-demo", "进入演示", p, false, busy.is_none())
+                    button_enabled("enter-demo", "进入演示", p, false, available)
                         .on_click(cx.listener(|s, _, w, c| s.enter_demo(w, c))),
                 ),
         );
@@ -1069,8 +1040,7 @@ impl Desktop {
             .w(px(528.))
             .max_w(window.viewport_size().width - px(32.))
             .child(
-                sheet(p)
-                    .id("settings")
+                named_sheet(p, "settings")
                     .w_full()
                     .max_h(window.viewport_size().height - px(48.))
                     .child(header)
@@ -1261,9 +1231,16 @@ impl Render for Desktop {
             }))
             .on_key_down(cx.listener(Self::handle_key))
             .children(sidebar.map(|rail| {
-                rail.when(covered, |rail| {
-                    rail.a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
-                })
+                // A native host includes a shadow margin, even for a square
+                // rail. Bound it to the visible width during the slide.
+                div()
+                    .w(px(self.sidebar_width(window)))
+                    .h_full()
+                    .flex_none()
+                    .overflow_hidden()
+                    .child(rail.when(covered, |rail| {
+                        rail.a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
+                    }))
             }))
             .child(
                 col()
@@ -1282,7 +1259,12 @@ impl Render for Desktop {
                     })
                     .child(motion::reveal(
                         div().flex_1().min_w_0().min_h_0().child(page),
-                        ("page", self.model.page as usize),
+                        match self.model.page {
+                            Page::Studio if self.in_design() => {
+                                ("editor", self.model.studio.view as usize)
+                            }
+                            page => ("page", page as usize),
+                        },
                         reduce,
                         cx,
                     )),
@@ -1314,6 +1296,7 @@ impl Render for Desktop {
             let alpha = self.shell.scrim_fraction;
             let silhouette = div()
                 .refine_style(sheet(p).style())
+                .bg(p.overlay)
                 .absolute()
                 .left(frame.bounds.origin.x)
                 .top(frame.bounds.origin.y + frame.travel * (1. - alpha))

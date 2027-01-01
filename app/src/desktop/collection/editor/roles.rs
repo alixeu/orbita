@@ -45,6 +45,106 @@ impl Desktop {
             .into_any_element()
     }
 
+    pub(crate) fn model_authorization(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let editing = &self.model.editing;
+        let mut panel = col().min_w_0().gap_2();
+        let Some(project) = self.model.library.project() else {
+            return panel;
+        };
+        let name = project
+            .file_name()
+            .unwrap_or(project.as_os_str())
+            .to_string_lossy();
+        panel = panel.child(label(
+            format!("当前项目 · {}", project.display()),
+            CAPTION,
+            p.muted,
+        ));
+        if editing.missing_configuration() {
+            return panel.child(
+                button(
+                    "model-configure",
+                    format!("为 {name} 创建 .loop.toml"),
+                    p,
+                    false,
+                )
+                .on_click(Desktop::on_click(
+                    cx,
+                    Action::Editing(Command::ConfigureProject(project.to_path_buf())),
+                )),
+            );
+        }
+        let Some(unbound) = editing.unbound_models().filter(|items| !items.is_empty()) else {
+            return panel;
+        };
+        panel = panel.child(label("未授权 · 选择提供商 / 模型", CAPTION, p.muted));
+        let providers = unbound
+            .keys()
+            .filter_map(|id| id.split_once('/').map(|(name, _)| name))
+            .collect::<std::collections::BTreeSet<_>>();
+        if providers.len() > 1 {
+            let mut filters = row().flex_wrap().gap_1();
+            for name in providers {
+                let selected = editing.provider_filter.as_deref() == Some(name);
+                let target = name.to_owned();
+                filters = filters.child(
+                    button(format!("filter-{name}"), name.to_owned(), p, selected).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.model.editing.provider_filter =
+                                (!selected).then(|| target.clone());
+                            this.model.editing.pending_model = None;
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            panel = panel.child(filters);
+        }
+        let mut list = col()
+            .id("unbound-models")
+            .max_h(px(160.))
+            .overflow_y_scroll()
+            .flex_none();
+        for id in unbound.keys().filter(|id| {
+            editing
+                .provider_filter
+                .as_deref()
+                .is_none_or(|provider| id.split_once('/').is_some_and(|(name, _)| name == provider))
+        }) {
+            let selected = editing.pending_model.as_ref() == Some(id);
+            let target = id.clone();
+            list = list.child(
+                ui::menu_option(ui::action_row(format!("request-{id}")), p)
+                    .aria_label(id.clone())
+                    .aria_selected(selected)
+                    .bg(ui::row_selection(p, selected))
+                    .child(label(id.clone(), BODY, p.ink).truncate())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.model.editing.pending_model = Some(target.clone());
+                        cx.notify();
+                    })),
+            );
+        }
+        panel = panel.child(list);
+        if let Some(command) = editing.binding_command()
+            && let Command::Bind { selector: id, .. } = &command
+        {
+            let description = format!(
+                "将 {id} 写入当前项目 .loop.toml，沿用项目的实施阶段思考强度，项目默认模型保持不变。"
+            );
+            panel = panel.child(label(description, CAPTION, p.muted));
+            if let Some(warning) = editing.inheritance_warning(id) {
+                panel = panel.child(label(warning, CAPTION, p.ink));
+            }
+            panel = panel.child(
+                button("authorize-model", format!("授权到项目 {name}"), p, true)
+                    .on_click(Desktop::on_click(cx, Action::Editing(command))),
+            );
+        }
+        panel
+    }
+
     fn model_fields(&mut self, r: &Role, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let mut model = section("模型", p).child(self.asset_text(
@@ -56,16 +156,51 @@ impl Desktop {
             cx,
             |s, id, v| role(s, id).model = v,
         ));
-        let mut actions = row().flex_wrap().gap_2().child(
-            button("asset-model-refresh", "读取本机模型", p, false).on_click(cx.listener(
-                |this, _, w, cx| {
+        let project = self.model.library.project().is_some();
+        let mut actions = row()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                button("asset-model-inherit", "继承项目默认", p, r.model.is_empty()).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        let c = &mut this.collection;
+                        role(&mut c.working, c.selected.as_deref().unwrap())
+                            .model
+                            .clear();
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                button(
+                    "asset-model-refresh",
+                    if project {
+                        "读取项目模型"
+                    } else {
+                        "读取本机模型"
+                    },
+                    p,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
                     this.collection.editor.models_open = true;
-                    this.dispatch(Action::Editing(Command::Discover), w, cx);
-                },
-            )),
-        );
+                    this.dispatch(
+                        Action::Editing(if project {
+                            Command::Models
+                        } else {
+                            Command::Discover
+                        }),
+                        w,
+                        cx,
+                    );
+                })),
+            );
         let editing = &self.model.editing;
-        let catalog = editing.catalog.as_ref();
+        let catalog = if project {
+            editing.authorized_catalog()
+        } else {
+            editing.catalog.as_ref()
+        };
         let open = self.collection.editor.models_open;
         if catalog.is_some() {
             actions = actions.child(
@@ -82,8 +217,21 @@ impl Desktop {
             );
         }
         model = model.child(actions);
+        if !r.model.is_empty() && (!project || !editing.models.contains_key(&r.model)) {
+            model = model.child(label(
+                "指定模型须在目标项目授权。请选择项目后读取项目模型并授权，或继承项目默认。",
+                CAPTION,
+                p.muted,
+            ));
+        }
         if open {
-            model = model.child(label(editing.provider_status.clone(), CAPTION, p.muted));
+            if project {
+                model = model
+                    .child(label(editing.role_status().to_owned(), CAPTION, p.muted))
+                    .child(self.model_authorization(cx));
+            } else {
+                model = model.child(label(editing.provider_status.clone(), CAPTION, p.muted));
+            }
             if let Some(catalog) = catalog {
                 let mut choices = col()
                     .id("asset-model-list")
@@ -141,6 +289,11 @@ impl Desktop {
             );
         }
         model = model.child(section("思考强度", p).child(effort));
+        if r.thinking.is_empty()
+            && let Some(warning) = editing.inheritance_warning(r.model.trim())
+        {
+            model = model.child(label(warning, CAPTION, p.ink));
+        }
         if !r.thinking.is_empty() && levels.is_some_and(|list| !list.contains(&r.thinking)) {
             model = model.child(label(
                 format!(

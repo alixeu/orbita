@@ -1,28 +1,35 @@
 pub(super) mod motion;
 use crate::avatars;
 use gpui::{base::A11yDisabledExt, prelude::*, *};
-use prism_ui::{ActivePrism, Material, Realization, SurfaceRole, ToHsla, tokens::ensure_contrast};
+use prism_ui::{
+    ActivePrism, Material, Placement, Reason, Surface, SurfaceRole, ToHsla, tokens::ensure_contrast,
+};
 use std::{borrow::Cow, collections::BTreeMap, sync::LazyLock};
 
 pub(crate) struct Assets;
 
-pub(crate) const PAGE_PAD: f32 = 24.;
-pub(crate) const SECTION_GAP: f32 = 16.;
-pub(crate) const TITLE: f32 = 22.;
+pub(crate) const PAGE_PAD: f32 = 20.;
+pub(crate) const SECTION_GAP: f32 = 14.;
+pub(crate) const TITLE: f32 = 20.;
 pub(crate) const BODY: f32 = 13.;
 pub(crate) const CAPTION: f32 = 12.;
-pub(crate) const CONTROL_RADIUS: f32 = 7.;
-pub(crate) const FIELD_RADIUS: f32 = 8.;
+pub(crate) const CONTROL_RADIUS: f32 = 9.;
+pub(crate) const FIELD_RADIUS: f32 = 10.;
 
 // Only glyphs absent from Kit’s Lucide catalog live in the app bundle.
 static ICONS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
     let paths: BTreeMap<&str, String> =
         serde_json::from_str(include_str!("../../assets/icons/lucide.json"))
             .expect("Invalid bundled Lucide catalog");
-    paths.into_iter().map(|(name, body)| {
+    let mut icons: BTreeMap<_, _> = paths.into_iter().map(|(name, body)| {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"#);
         (format!("icons/{name}.svg"), svg)
-    }).collect()
+    }).collect();
+    icons.insert(
+        "icons/orbita-hook.svg".into(),
+        include_str!("../../assets/icons/orbita-hook.svg").into(),
+    );
+    icons
 });
 
 impl AssetSource for Assets {
@@ -50,6 +57,7 @@ impl AssetSource for Assets {
 pub(crate) struct Palette {
     pub dark: bool,
     pub glass: bool,
+    native_sheet: bool,
     pub bg: Hsla,
     pub panel: Hsla,
     pub card: Hsla,
@@ -92,17 +100,17 @@ pub(crate) fn palette(cx: &App) -> Palette {
     let geometry = prism.tokens().geometry;
     let dark = prism.is_dark();
     let high = prism.capabilities().accessibility.increase_contrast;
-    // Sheets share the scrollable GPUI layer with their scrim. Let Prism
-    // resolve Reduce Transparency and the user's solid surface preference.
     let role = SurfaceRole::Popover;
-    let sheet = prism.resolve_material(Material::Translucent, role, role.default_placement(), None);
-    let (overlay, glass) = match sheet.realization {
-        Realization::Translucent { fill }
-            if !high && prism.default_material(role) != Material::Solid =>
-        {
-            (fill.mix(c.overlay, 0.5), true)
-        }
-        _ => (c.overlay, false),
+    let material = prism.default_material(role);
+    let sheet = prism.resolve_material(material, role, Placement::Floating, None);
+    let native_sheet = !high && sheet.in_window_native();
+    // Prism also returns a translucent fill when hosting or composition is
+    // unavailable. Reserve that fallback for the explicit translucent setting.
+    let glass = native_sheet || (!high && sheet.reason == Reason::PerformancePolicy);
+    let overlay = if glass {
+        c.overlay.with_alpha(0.96)
+    } else {
+        c.overlay
     };
 
     // Account for a selected row under the press tint, including the
@@ -131,6 +139,7 @@ pub(crate) fn palette(cx: &App) -> Palette {
     Palette {
         dark,
         glass,
+        native_sheet,
         bg: c.background.hsla(),
         panel: c.surface.hsla(),
         card: c.surface_raised.hsla(),
@@ -156,9 +165,9 @@ pub(crate) fn palette(cx: &App) -> Palette {
         primary_tint: primary_tint.hsla(),
         highlight: c.highlight.hsla(),
         disabled: ensure_contrast(c.text_disabled, c.control, 3.).hsla(),
-        control_height: geometry.control_md,
-        row_height: geometry.row_height,
-        popover_radius: geometry.popover_radius,
+        control_height: geometry.control_md.min(30.),
+        row_height: geometry.row_height.min(30.),
+        popover_radius: geometry.popover_radius.max(16.),
         focus: c.focus_ring.with_alpha(1.).hsla(),
         focus_width: geometry.focus_ring_width,
         focus_offset: geometry.focus_ring_offset,
@@ -213,17 +222,50 @@ pub(crate) fn row_selection(p: Palette, selected: bool) -> Hsla {
     }
 }
 
-pub(crate) fn sheet(p: Palette) -> Div {
-    col()
+pub(crate) fn sheet(p: Palette) -> Surface {
+    named_sheet(p, "sheet")
+}
+
+/// Keep scrolling on the inner list. Prism composites the surface's entire
+/// subtree above the glass, so a sibling backdrop would cover the controls.
+pub(super) fn named_sheet(p: Palette, id: &'static str) -> Surface {
+    Surface::new(id, SurfaceRole::Popover)
+        .placement(Placement::Floating)
+        .material(if p.glass {
+            Material::Glass
+        } else {
+            Material::Solid
+        })
+        .radius(p.popover_radius)
+        .elevation(0)
+        .outline(false)
+        // The frame occludes clicks through its padding. The controls and
+        // scroll views supply their own hitboxes, with no extra native shield.
+        .pointer_passthrough()
+        .occlude()
+        .flex()
+        .flex_col()
         .min_w_0()
         .min_h_0()
-        .occlude()
         .rounded(px(p.popover_radius))
-        .bg(p.overlay)
+        .when(p.native_sheet, |s| {
+            s.bg(linear_gradient(
+                145.,
+                linear_color_stop(p.overlay.alpha(0.46), 0.),
+                linear_color_stop(p.overlay.alpha(0.66), 1.),
+            ))
+        })
+        .border_1()
+        .border_color(if p.glass {
+            p.ink.opacity(if p.dark { 0.22 } else { 0.13 })
+        } else {
+            p.line
+        })
         .shadow(vec![
             BoxShadow::new(px(0.), px(12.), p.shadow.opacity(0.8)).blur_radius(px(32.)),
             BoxShadow::new(px(0.), px(2.), p.shadow.opacity(0.45)).blur_radius(px(6.)),
             BoxShadow::new(px(0.), px(1.), p.highlight).inset(),
+            BoxShadow::new(px(0.), px(-1.), p.shadow.opacity(0.3)).inset(),
         ])
 }
 
@@ -300,8 +342,8 @@ pub(super) fn button_enabled(
         .justify_center()
         .h(px(p.control_height))
         .rounded(px(CONTROL_RADIUS))
-        .px(px(12.))
-        .gap(px(6.))
+        .px(px(10.))
+        .gap(px(5.))
         .whitespace_nowrap()
         .text_size(text_length(BODY))
         .line_height(text_length(18.))
@@ -339,6 +381,12 @@ pub(super) fn button_enabled(
         motion::feedback(button, p.hover, p.pressed)
             .bg(p.control)
             .text_color(p.ink)
+            .when(p.glass, |s| {
+                s.shadow(vec![
+                    BoxShadow::new(px(0.), px(1.), p.highlight.alpha(0.13)).inset(),
+                    BoxShadow::new(px(0.), px(-1.), p.shadow.opacity(0.3)).inset(),
+                ])
+            })
             .active(move |s| s.bg(p.control.blend(p.hover)))
     };
     button.child(text)

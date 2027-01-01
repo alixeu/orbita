@@ -20,10 +20,11 @@ fn invitation_policy(msg: &Message, names: &[String]) -> Option<String> {
         .collect::<Vec<_>>();
     let mut policy = Vec::new();
     if exclusive.len() < names.len() {
-        policy.push(if capacity == 1 {
-            "只读限 1 人，依次执行".to_owned()
+        let parallel = capacity.min(names.len() - exclusive.len());
+        policy.push(if parallel == 1 {
+            "只读成员依次执行".to_owned()
         } else {
-            format!("连续只读成员最多 {capacity} 人并行")
+            format!("连续只读成员最多 {parallel} 人并行")
         });
     }
     if !exclusive.is_empty() {
@@ -125,6 +126,37 @@ impl<'a> Origins<'a> {
         format!("{} · #{}", caption(title, 36), compact_id(id))
     }
 
+    fn quote<'b>(
+        &self,
+        thread: &Chat,
+        index: usize,
+        msg: &'b Message,
+    ) -> Option<(String, &'b str)> {
+        let (message, body) = orbita::workflow::chat::workflow_reply_quote(
+            &thread.id,
+            msg.workflow.is_some(),
+            &msg.text,
+        )?;
+        let reply = thread.messages[..index]
+            .iter()
+            .find(|m| m.answer_id() == Some(message) && m.text.contains(body))?;
+        let sender = if let Some(name) = reply
+            .task
+            .as_ref()
+            .and_then(|task| task.role_name.as_deref())
+        {
+            caption(name, 26)
+        } else if let Some(id) = reply.from.as_deref() {
+            self.assistant_title(id)
+        } else {
+            "助手".to_owned()
+        };
+        Some((
+            format!("引用 {sender} 的回复 · #{}", compact_id(message)),
+            body,
+        ))
+    }
+
     // Only structured host receipts identify a sender. Display text may itself
     // contain JSON, a task ID, or a quoted message from an unrelated project.
     fn origin(&self, thread: &Chat, msg: &Message) -> Option<(String, Action)> {
@@ -143,7 +175,7 @@ impl<'a> Origins<'a> {
                         Some("failed") => "回复失败",
                         _ => "点名记录",
                     };
-                    format!("{name} · {state} · #{}", compact_id(id))
+                    format!("{name} · {state}")
                 } else {
                     self.assistant_title(id)
                 };
@@ -237,6 +269,9 @@ impl Desktop {
             .pl_3()
             .border_l_1()
             .border_color(p.accent.opacity(0.35));
+        if !work.progress.is_empty() {
+            detail = detail.child(label(work.progress.clone(), BODY, p.muted).flex_none());
+        }
         for (j, tool) in work.tools.iter().enumerate() {
             let color = match tool.status.as_deref() {
                 Some("error") => p.danger,
@@ -270,6 +305,24 @@ impl Desktop {
                     format!("tool-detail-{id}-{i}-{j}"),
                     Entrance::Row,
                 ));
+                if let Some(bytes) = tool.output_bytes {
+                    row = row.child(label(format!("返回文本 {bytes} B"), CAPTION, p.muted).pl_5());
+                }
+                for item in &tool.plan {
+                    let Some(step) = item["step"].as_str() else {
+                        continue;
+                    };
+                    let (status, tint) = match item["status"].as_str() {
+                        Some("completed") => ("已完成", p.ok),
+                        Some("in_progress") => ("进行中", p.accent),
+                        _ => ("待办", p.muted),
+                    };
+                    row = row.child(
+                        label(format!("{status} · {step}"), BODY, tint)
+                            .pl_5()
+                            .flex_none(),
+                    );
+                }
             }
             detail = detail.child(row);
         }
@@ -484,7 +537,7 @@ impl Desktop {
         if let Some(work) = thread.work.get(&i) {
             body = body.child(self.work_receipt(&thread.id, i, work, cx));
         }
-        if msg.author == "agent"
+        let receipt = if msg.author == "agent"
             && let Some(task) = &msg.task
             && task.status.as_deref() == Some("completed")
             && task.source_thread.as_deref() == Some(thread.id.as_str())
@@ -492,14 +545,48 @@ impl Desktop {
             && task.thread_id == msg.from
             && let Some(run) = task.result["run_id"].as_str()
         {
-            let receipt = format!(
+            Some(format!(
                 "宿主已收到助手结果 · 轮次 #{} · 任务 #{}",
                 compact_id(run),
                 compact_id(&task.task_id)
-            );
-            body = body.child(label(receipt, CAPTION, p.muted));
-        }
+            ))
+        } else {
+            None
+        };
         if let Some((title, action)) = origins.and_then(|links| links.origin(thread, msg)) {
+            // Returning directly from a finished run can leave the chat mounted
+            // with its earlier queue snapshot. Keep copying the original text.
+            let text = if let Action::OpenRun(id) = &action {
+                let phase = orbita_app::engine::details::phase_name;
+                let current = self
+                    .model
+                    .run
+                    .as_ref()
+                    .filter(|run| {
+                        run.terminal
+                            && run.id == *id
+                            && run.context.source_thread.as_deref() == Some(thread.id.as_str())
+                    })
+                    .map(|run| run.phase.as_str())
+                    .or_else(|| origins?.workflows.get(id.as_str())?["phase"].as_str());
+                let mut summary = match current {
+                    Some(value) => format!("当前 · {}", phase(value)),
+                    None => "当前状态待核实".to_owned(),
+                };
+                if let Ok(receipt) = serde_json::from_str::<Value>(&msg.text) {
+                    if let Some(value) = receipt["phase"].as_str() {
+                        summary.push_str(&format!("    当时 · {}", phase(value)));
+                    }
+                    for detail in ["reason", "recovery_error"] {
+                        if let Some(value) = receipt[detail].as_str() {
+                            summary.push_str(&format!("\n当时记录 · {value}"));
+                        }
+                    }
+                }
+                summary
+            } else {
+                text
+            };
             let (open, preview) =
                 self.disclosure(&thread.id, Disclosure::Incoming(i), caption(&text, 128), cx);
             let link = menu_option(action_row(format!("origin-{i}")), p)
@@ -516,7 +603,10 @@ impl Desktop {
                     p.accent,
                 ))
                 .child(label(title, BODY, p.accent).min_w_0().truncate())
-                .child(glyph("chevron-right", 14., p.accent));
+                .child(glyph("chevron-right", 14., p.accent))
+                .when_some(receipt, |link, detail| {
+                    link.tooltip(move |w, c| Tooltip::new(detail.clone()).build(w, c))
+                });
             let link = if self.model.busy().is_none() {
                 link.on_click(cx.listener(move |this, _, window, cx| {
                     if matches!(action, Action::Conversation(_)) {
@@ -547,6 +637,7 @@ impl Desktop {
         let user = msg.author == "user";
         let (author, icon) = match msg.author.as_str() {
             "user" if msg.request_id.is_some() => ("问题答复", "user-round"),
+            "user" if msg.workflow.is_some() => ("工作流简报", "workflow"),
             "user" => ("我", "user-round"),
             "workflow" => ("工作流", "workflow"),
             "assistant" => ("助手回复", "bot"),
@@ -591,6 +682,8 @@ impl Desktop {
             .child(div().flex_1())
             .child(copy);
         if user {
+            let quote = origins.and_then(|links| links.quote(thread, i, msg));
+            let text = quote.as_ref().map_or(text, |(_, body)| (*body).to_owned());
             return body.items_end().child(
                 col()
                     .max_w(relative(0.86))
@@ -602,6 +695,9 @@ impl Desktop {
                     .px_4()
                     .py_2()
                     .child(heading)
+                    .when_some(quote, |b, (source, _)| {
+                        b.child(label(source, CAPTION, p.muted).min_w_0().truncate())
+                    })
                     .when(!msg.recipients.is_empty(), |b| {
                         let names = if msg.recipient_names.len() == msg.recipients.len() {
                             &msg.recipient_names

@@ -45,6 +45,7 @@ struct Edit {
     draft: String,
     range: Range<usize>,
     title: String,
+    instruction: String,
     note: bool,
 }
 
@@ -67,6 +68,7 @@ impl Desktop {
     fn quick_available(&self) -> bool {
         self.model.page == Page::Chat
             && matches!(self.model.conversation.view, View::Messages)
+            && self.model.chat_submission().is_none()
             && !self.model.input_disabled(Key::Message)
             && self.search.is_none()
             && !self.modal()
@@ -205,22 +207,22 @@ impl Desktop {
             return true;
         }
         let mut role = previous;
-        if role.model.is_empty() {
-            self.ensure_text_model(cx);
-            // A shortcut that had to resolve the model opens the menu. Loading
-            // never queues a request, even if the user keeps holding the key.
-            let Some(Ok(model)) = self.text_model() else {
-                self.quick.phase = Phase::Menu;
-                cx.notify();
-                return true;
-            };
-            role.model = model.to_owned();
-        }
-        if displayed_model.is_some_and(|shown| shown != role.model) {
-            self.quick.phase = Phase::Error("模型已更改，请重新打开 Hook 菜单确认。".into());
+        self.ensure_text_model(cx);
+        // Resolving a shortcut never queues work while the picker is loading.
+        let Some(Ok((model, thinking))) = self.quick_model(&role) else {
+            self.quick.phase = Phase::Menu;
+            cx.notify();
+            return true;
+        };
+        let selected = format!("{model} · 思考强度 {thinking}");
+        if displayed_model.is_some_and(|shown| shown != selected) {
+            self.quick.phase =
+                Phase::Error("模型或思考强度已更改，请重新打开 Hook 菜单确认。".into());
             cx.notify();
             return true;
         }
+        role.model = model;
+        role.thinking = thinking;
         let editor = self.message_editor().unwrap().clone();
         let draft = self.model.value(Key::Message);
         let selection = draft[range.clone()].to_owned();
@@ -229,12 +231,13 @@ impl Desktop {
         let edit = Edit {
             editor,
             draft: draft.to_owned(),
+            instruction: orbita::pi::sessions::display_text(&prompt),
             range,
             title: format!(
                 "{} · {} · {scope} · {}",
                 hook.label_in(&self.collection.shelf),
                 role.label_in(&self.collection.shelf),
-                role.model
+                selected
             ),
             note,
         };
@@ -336,17 +339,13 @@ impl Desktop {
             let Some(role) = self.collection.shelf.roles.iter().find(|r| r.id == *role) else {
                 continue;
             };
-            let (model, ready) = if role.model.is_empty() {
-                match self.text_model() {
-                    Some(Ok(model)) => (model, true),
-                    Some(Err(error)) => {
-                        default_error = Some(error);
-                        ("默认模型不可用", false)
-                    }
-                    None => ("正在读取默认模型…", false),
+            let (model, ready) = match self.quick_model(role) {
+                Some(Ok((id, level))) => (format!("{id} · 思考强度 {level}"), true),
+                Some(Err(error)) => {
+                    default_error = Some(error);
+                    ("模型或思考强度不可用".to_owned(), false)
                 }
-            } else {
-                (role.model.as_str(), true)
+                None => ("正在读取本机 Pi 模型…".to_owned(), false),
             };
             let kind = if *note { "旁注" } else { "改写" };
             let key = if shortcut.is_empty() {
@@ -466,33 +465,28 @@ impl Desktop {
             )
     }
 
-    pub(in crate::desktop) fn quick_button(&self, cx: &Context<Self>) -> AnyElement {
-        let p = self.palette;
-        let enabled = self.quick_available() && !self.quick_pending();
-        button_enabled("quick-menu", "Hook", p, false, enabled)
-            .aria_label("输入框 Hook · 处理选区或全文")
-            .h(px(26.))
-            .px_2()
-            .rounded_full()
-            .when(enabled, |b| {
-                b.on_click(cx.listener(|this, _, w, c| {
-                    if matches!(this.quick.phase, Phase::Menu) {
-                        this.dismiss_quick(w, c);
-                        return;
-                    }
-                    this.cancel_prediction(c);
-                    this.collection.reload(this.model.library.root());
-                    if let Some(error) = &this.collection.load_error {
-                        this.quick.phase = Phase::Error(error.clone());
-                        c.notify();
-                        return;
-                    }
-                    this.ensure_text_model(c);
-                    this.quick.phase = Phase::Menu;
-                    c.notify();
-                }))
-            })
-            .into_any_element()
+    pub(in crate::desktop) fn open_quick_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.quick_available() || self.quick_pending() {
+            return;
+        }
+        if matches!(self.quick.phase, Phase::Menu) {
+            self.dismiss_quick(window, cx);
+            return;
+        }
+        self.cancel_prediction(cx);
+        self.collection.reload(self.model.library.root());
+        if let Some(error) = &self.collection.load_error {
+            self.quick.phase = Phase::Error(error.clone());
+            cx.notify();
+            return;
+        }
+        self.ensure_text_model(cx);
+        self.quick.phase = Phase::Menu;
+        cx.notify();
     }
 
     pub(in crate::desktop) fn quick_panel(&self, cx: &Context<Self>) -> AnyElement {
@@ -523,9 +517,9 @@ impl Desktop {
         match &self.quick.phase {
             Phase::Idle => return div().hidden().into_any_element(),
             Phase::Menu => self.quick_menu(cx),
-            Phase::Running(edit, _) => {
-                panel.child(header(format!("{} · 处理中…", edit.title)).child(close("取消")))
-            }
+            Phase::Running(edit, _) => panel
+                .child(header(format!("{} · 处理中…", edit.title)).child(close("取消")))
+                .child(label(format!("要求　{}", edit.instruction), CAPTION, p.muted).truncate()),
             Phase::Preview(edit, text) => {
                 let original = &edit.draft[edit.range.clone()];
                 let action = header(edit.title.clone())
@@ -544,9 +538,16 @@ impl Desktop {
                         .max_h(px(126.))
                         .overflow_y_scroll()
                         .gap_1()
-                        .when(!edit.note, |v| {
-                            v.child(label(format!("原文　{original}"), BODY, p.muted))
-                        })
+                        .child(label(
+                            format!("要求　{}", edit.instruction),
+                            CAPTION,
+                            p.muted,
+                        ))
+                        .child(label(
+                            format!("原文　{}", orbita::pi::sessions::display_text(original)),
+                            BODY,
+                            p.muted,
+                        ))
                         .child(label(
                             if edit.note {
                                 "旁注"
@@ -558,7 +559,7 @@ impl Desktop {
                             CAPTION,
                             p.accent,
                         ))
-                        .child(label(text.clone(), BODY, p.ink)),
+                        .child(label(orbita::pi::sessions::display_text(text), BODY, p.ink)),
                 )
             }
             Phase::Applied(edit) => panel.child(

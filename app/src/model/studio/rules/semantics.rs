@@ -71,6 +71,12 @@ impl FieldChoice {
             && self.field.reference(&condition["value"]).is_some()
     }
 
+    pub fn parse_integer_id(&self, text: &str) -> Result<Value> {
+        self.field
+            .integer_alternative(text)
+            .context("请填写整数。需要保留前导零时，请按文字添加。")
+    }
+
     pub fn parse(&self, text: &str) -> Result<Value> {
         let value = match self.field.schema["type"].as_str() {
             Some("boolean") => json!(text.parse::<bool>().context("请选择是或否。")?),
@@ -89,6 +95,14 @@ impl FieldChoice {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| value.to_string());
+        if self.field.has_integer_alternative() {
+            let kind = if value.is_number() {
+                "数字"
+            } else {
+                "文字"
+            };
+            return format!("{raw}（{kind}）");
+        }
         let options = self.options(d);
         if options.is_empty() {
             return raw;
@@ -128,6 +142,8 @@ impl FieldChoice {
                         "todos" => "待办清单",
                         "result" => "成果",
                         "pending" => "待开始",
+                        "running" => "运行中",
+                        "waiting" => "等待中",
                         "working" => "进行中",
                         "waiting_for_children" => "等待子任务",
                         "waiting_for_parent" => "等待父任务",

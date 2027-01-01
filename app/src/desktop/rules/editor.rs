@@ -63,7 +63,7 @@ fn data(event: Event, handler: &str, asynchronous: bool, p: Palette) -> Div {
         ),
     };
     let read = match handler {
-        rules::LOCAL => "命中时自动记录本地事件。",
+        rules::LOCAL => "命中时写入本地通知记录，仅保存到本地文件。",
         rules::SEND => "发送给已选角色的会话，实际投递以宿主回执为准。",
         "sample" => "只读取触发时冻结的来源会话并附加采样指令。单次请求，无工具或递归 Hook。",
         "github_sync" => "命中后登记同步作业。实际发送取决于项目渠道与授权，登记不代表送达。",
@@ -92,7 +92,7 @@ fn data(event: Event, handler: &str, asynchronous: bool, p: Palette) -> Div {
     }
     if asynchronous {
         details = details.child(label(
-            "异步只使用触发时的输入与版本，过期结果不能替代新结果。",
+            "后台动作使用触发时的输入与版本，过期结果不能替代新结果。",
             12.,
             p.muted,
         ));
@@ -188,19 +188,33 @@ impl Desktop {
                     )
                 })));
             }
-            compare = compare.child(
-                wrap()
-                    .child(act(
-                        cx,
-                        button("add-condition", "添加条件", p, false),
-                        Cmd::AddCondition,
-                    ))
-                    .child(act(
-                        cx,
-                        button("cancel-condition", "取消", p, false),
-                        Cmd::PickField(String::new()),
-                    )),
-            );
+            let mixed = f.field.has_integer_alternative();
+            let mut actions = wrap().child(act(
+                cx,
+                button(
+                    "add-condition",
+                    if mixed {
+                        "按文字添加"
+                    } else {
+                        "添加条件"
+                    },
+                    p,
+                    false,
+                ),
+                Cmd::AddCondition { as_integer: false },
+            ));
+            if mixed {
+                actions = actions.child(act(
+                    cx,
+                    button("add-integer-condition", "按数字添加", p, false),
+                    Cmd::AddCondition { as_integer: true },
+                ));
+            }
+            compare = compare.child(actions.child(act(
+                cx,
+                button("cancel-condition", "取消", p, false),
+                Cmd::PickField(String::new()),
+            )));
             body = body.child(enter(
                 compare,
                 SharedString::from(format!("rule-compare-{}", f.key)),
@@ -418,7 +432,7 @@ impl Desktop {
         if at > 0 {
             order = order.child(act(
                 cx,
-                icon_button("earlier", "arrow-up", p).aria_label("提前执行"),
+                icon_button("earlier", "arrow-up", p).aria_label("提前匹配"),
                 Cmd::Position(at - 1),
             ));
         }
@@ -430,14 +444,14 @@ impl Desktop {
         if at < siblings.len() {
             order = order.child(act(
                 cx,
-                icon_button("later", "arrow-down", p).aria_label("延后执行"),
+                icon_button("later", "arrow-down", p).aria_label("延后匹配"),
                 Cmd::Position(at + 1),
             ));
         }
         trigger = trigger.child(order);
         if let Some(next) = siblings.get(at) {
             trigger = trigger.child(label(
-                format!("在「{}」之前执行", rules::action(d, &next.handler)),
+                format!("在「{}」之前匹配", rules::action(d, &next.handler)),
                 12.,
                 p.muted,
             ));
@@ -454,7 +468,39 @@ impl Desktop {
             SharedString::from(format!("rule-conditions-{}-{}", h.event.name(), h.tool)),
             Entrance::Content,
         ));
-        let mut right = scroll("rule-handler").border_l_1().border_color(p.line);
+        let fields = edit.fields();
+        let mut summary = route(d, h, edit.target.as_deref());
+        if !edit.conditions.is_empty() {
+            let join = if edit.any { "，或" } else { "，且" };
+            let conditions = edit
+                .conditions
+                .iter()
+                .map(|condition| rules::condition_text(d, &fields, condition))
+                .collect::<Vec<_>>()
+                .join(join);
+            summary.push_str(&format!("，当{conditions}时"));
+        }
+        let action = match h.handler.strip_prefix("agent:") {
+            Some(id) if h.asynchronous && rules::fork_allowed(h.event) => {
+                format!("向「{}」分叉提问一次", d.label(id))
+            }
+            Some(id) if !h.asynchronous => format!("等待「{}」独立复核", d.label(id)),
+            _ if h.handler == rules::SEND && !edit.recipient.is_empty() => {
+                format!("向「{}」发送会话消息", d.label(&edit.recipient))
+            }
+            _ => rules::action(d, &h.handler),
+        };
+        let mut right = scroll("rule-handler")
+            .border_l_1()
+            .border_color(p.line)
+            .child(
+                section()
+                    .bg(p.well)
+                    .rounded(px(FIELD_RADIUS))
+                    .p_3()
+                    .child(head("当前来源", p))
+                    .child(label(format!("{summary} → {action}"), BODY, p.ink)),
+            );
         if let Some(f) = form
             && f.sources.len() > 1
         {
@@ -562,6 +608,7 @@ impl Desktop {
                             Cmd::Handler(format!("agent:{id}"))
                         },
                     )
+                    .child(avatar(d.face(id), 18.))
                 })));
         }
         if blocked_question {
@@ -581,14 +628,14 @@ impl Desktop {
             }
         } else if h.handler == rules::LOCAL {
             actions = actions
-                .child(head("预设脚本 · 通知本机", p))
+                .child(head("写入本地通知记录", p))
                 .child(label(
-                    "使用内置 Bash 脚本在本机记录事件。模拟时不会运行脚本。",
+                    "内置 Bash 脚本只写入本地文件。预览匹配时不会运行脚本。",
                     12.,
                     p.muted,
                 ))
                 .child(label(
-                    "执行后可查看通知状态、审计编号、事件和目标。",
+                    "执行后可查看写入结果、审计编号和触发事件。",
                     12.,
                     p.muted,
                 ));
@@ -603,13 +650,14 @@ impl Desktop {
                             format!("recipient-{id}"),
                             d.label(&id).to_owned(),
                             edit.recipient == id,
-                            Cmd::Recipient(id),
+                            Cmd::Recipient(id.clone()),
                         )
+                        .child(avatar(d.face(&id), 18.))
                     })),
                 )
                 .child(head("消息内容", p))
                 .child(self.field(rules::MESSAGE, "填写要发送的消息", true, window, cx));
-            let mut fields = edit.fields();
+            let mut fields = fields;
             if let Some(form) = form {
                 for source in &form.sources {
                     let available = source.fields();
@@ -662,18 +710,19 @@ impl Desktop {
                 ));
             }
             if edit.forward {
-                let fields = edit.fields();
                 let attached = fields
                     .iter()
                     .filter(|f| f.is_result())
                     .map(|f| f.field.label.as_str())
                     .collect::<Vec<_>>()
                     .join("、");
-                actions = actions.child(label(
-                    format!("附带本次可用的{attached}。"),
-                    CAPTION,
-                    p.muted,
-                ));
+                if !attached.is_empty() {
+                    actions = actions.child(label(
+                        format!("附带本次可用的{attached}。"),
+                        CAPTION,
+                        p.muted,
+                    ));
+                }
             }
             actions = actions.child(label(
                 "接收角色须有唯一可用的其他会话。入队后仍需等待对方处理。",
@@ -721,11 +770,11 @@ impl Desktop {
             ));
         }
         let execution = if automatic && (agent.is_none() || can_fork) {
-            "每次命中异步执行一次。动作不会再次触发规则，也不替代交付检查。"
+            "命中后在后台执行一次，不会再次触发规则。交付检查仍须通过。"
         } else if h.asynchronous {
-            "已有规则 · 异步执行，不等待处理结果。"
+            "在后台执行，当前步骤可继续。"
         } else {
-            "已有规则 · 等待处理结果后再继续。"
+            "当前步骤须等待处理结果。"
         };
         if !blocked_question {
             actions = actions.child(label(execution, CAPTION, p.muted));

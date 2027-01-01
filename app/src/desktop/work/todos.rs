@@ -8,10 +8,10 @@ struct TodoActions {
     project: PathBuf,
     thread: String,
     plan: Vec<Value>,
+    version: i64,
     palette: Palette,
     busy: bool,
-    run: Option<String>,
-    from_history: bool,
+    target: Option<usize>,
 }
 
 type Links = Option<Result<Vec<Value>, String>>;
@@ -19,19 +19,16 @@ type Links = Option<Result<Vec<Value>, String>>;
 impl RenderOnce for TodoActions {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = self.palette;
-        let key = format!("todos-{:?}-{:?}-{:?}", self.project, self.thread, self.run);
+        let key = format!(
+            "todos-{:?}-{:?}-{}",
+            self.project, self.thread, self.version
+        );
         let state =
             window.use_keyed_state(SharedString::from(key), cx, |_, cx: &mut Context<Links>| {
-                // A history receipt already supplies the return link for a run
-                // without a plan. There are no Todo attempts to synchronize.
-                if self.plan.is_empty() {
-                    return None;
-                }
                 let project = self.project.clone();
                 let thread = self.thread.clone();
                 let owner = self.owner.clone();
                 let plan = self.plan.clone();
-                let watch = self.run.is_none();
                 cx.spawn(async move |weak, cx| {
                     loop {
                         let repo = project.clone();
@@ -42,10 +39,9 @@ impl RenderOnce for TodoActions {
                                     .map_err(|e| e.to_string())
                             })
                             .await;
-                        let active = watch
-                            && result.as_ref().is_ok_and(|links| {
-                                crate::model::todos::has_active_todos(&plan, links)
-                            });
+                        let active = result
+                            .as_ref()
+                            .is_ok_and(|links| crate::model::todos::has_active_todos(&plan, links));
                         if weak.upgrade().is_none() {
                             break;
                         }
@@ -89,59 +85,37 @@ impl RenderOnce for TodoActions {
         }
         let ready = links.is_some();
         let links = links.map_or(&[][..], Vec::as_slice);
-        if let Some(id) = self.run {
-            if self.from_history || links.iter().any(|link| link["task_id"] == id) {
-                let owner = self.owner;
-                let thread = self.thread;
-                let project = self.project;
-                body = body.child(button("todo-return", "返回来源会话", p, false).on_click(
-                    move |_, window, cx| {
-                        let _ = owner.update(cx, |this, cx| {
-                            if this.model.library.project() == Some(project.as_path())
-                                && this
-                                    .model
-                                    .talk
-                                    .as_ref()
-                                    .is_some_and(|chat| chat.id == thread)
-                                && this.model.run.as_ref().is_some_and(|r| r.id == id)
-                            {
-                                // The chat scroll handle survives navigation. Suppress the
-                                // new-thread auto-scroll when restoring this same source.
-                                this.work.last_turn = this.model.talk.as_ref().map(|chat| {
-                                    (project.clone(), thread.clone(), chat.messages.len())
-                                });
-                                this.dispatch(Action::Go(Page::Chat), window, cx);
-                            }
-                        });
-                    },
-                ));
-            }
-            return body;
-        }
         if result.is_none() {
             body = body.child(label("正在同步任务…", CAPTION, p.muted));
         }
-        for todo in todo_rows(&self.plan, links) {
-            let (status, color) = if todo.completed {
-                ("已完成", p.ok)
-            } else if let Some(reason) = todo.retry_hold.as_deref() {
-                let status = match reason {
-                    "unconfirmed_exit" => "退出待确认",
-                    "decision" => "等待答复",
-                    "unavailable" => "记录待核实",
-                    _ => "暂不可重派",
-                };
-                (status, p.warn)
-            } else if !todo.phase.is_empty() {
-                (
-                    orbita_app::engine::details::phase_name(&todo.phase),
-                    if todo.retryable() { p.warn } else { p.accent },
-                )
-            } else if self.plan[todo.index]["status"] == "in_progress" {
-                ("进行中", p.accent)
-            } else {
-                ("待办", p.muted)
+        let mut rows = todo_rows(&self.plan, links);
+        // Pin the matching original item first even in a long, regenerated list.
+        rows.sort_by_key(|todo| Some(todo.index) != self.target);
+        for todo in rows {
+            let focused = Some(todo.index) == self.target;
+            let hold = todo.retry_hold.as_deref().map(|reason| match reason {
+                "unconfirmed_exit" => "退出待确认",
+                "decision" => "等待答复",
+                "unavailable" => "记录待核实",
+                _ => "暂不可重派",
+            });
+            let (status, color) = match todo.phase.as_str() {
+                "failed" => ("运行失败", p.danger),
+                "cancelled" => ("待办 · 已停止", p.warn),
+                "blocked" => ("已阻塞", p.warn),
+                _ if todo.completed => ("已完成", p.ok),
+                "done" if hold.is_some() => ("待核实", p.warn),
+                "" if self.plan[todo.index]["status"] == "in_progress" => ("进行中", p.accent),
+                "" => ("待办", p.muted),
+                phase => (orbita_app::engine::details::phase_name(phase), p.accent),
             };
+            let reason = todo.reason.as_deref().filter(|text| !text.is_empty());
+            let details = reason
+                .into_iter()
+                .chain(hold)
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let attempt = todo.task.as_deref().map(crate::desktop::live::compact_id);
             let line = row()
                 .w_full()
                 .min_w_0()
@@ -157,8 +131,35 @@ impl RenderOnce for TodoActions {
                     15.,
                     color,
                 ))
-                .child(label(todo.step.clone(), BODY, p.ink).flex_1().min_w_0())
-                .child(label(status, CAPTION, color).flex_none());
+                .when(focused, |r| r.bg(p.selected).rounded(px(6.)).p_1())
+                .child(
+                    label(format!("{}. {}", todo.index + 1, todo.step), BODY, p.ink)
+                        .flex_1()
+                        .min_w_0(),
+                )
+                .child(label(status, CAPTION, color).flex_none())
+                .when_some(attempt, |r, id| {
+                    r.child(label(format!("#{id}"), CAPTION, p.muted))
+                });
+            let line = col()
+                .flex_none()
+                .gap_1()
+                .child(line)
+                .when(!details.is_empty(), |v| {
+                    v.child(
+                        label(
+                            details,
+                            CAPTION,
+                            if todo.phase == "failed" {
+                                p.danger
+                            } else {
+                                p.warn
+                            },
+                        )
+                        .pl(px(23.))
+                        .flex_none(),
+                    )
+                });
             if !ready || (todo.completed && todo.task.is_none()) {
                 body = body.child(line);
                 continue;
@@ -212,20 +213,37 @@ impl RenderOnce for TodoActions {
 
 impl Desktop {
     pub(crate) fn todo_actions(&self, cx: &Context<Self>) -> Div {
+        if self.model.page == Page::Run {
+            let Some(run) = self.model.run.as_ref().filter(|run| {
+                !run.context.read_only
+                    && !run.context.damaged
+                    && run.context.source_thread.is_some()
+            }) else {
+                return div();
+            };
+            let id = run.id.clone();
+            let busy = self.model.busy().is_some();
+            return div().child(
+                button_enabled("todo-return", "返回来源会话", self.palette, false, !busy).when(
+                    !busy,
+                    |b| {
+                        b.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            this.close_live_menu(window, cx);
+                            this.open_chat_info(
+                                ChatAction::ReturnToSource(id.clone()),
+                                event,
+                                window,
+                                cx,
+                            );
+                        }))
+                    },
+                ),
+            );
+        }
         let (Some(project), Some(chat)) = (self.model.library.project(), &self.model.talk) else {
             return div();
         };
-        let run = self
-            .model
-            .run
-            .as_ref()
-            .filter(|_| self.model.page == Page::Run);
-        let from_history = run.is_some_and(|r| {
-            chat.related_workflows
-                .iter()
-                .any(|link| link["task_id"] == r.id)
-        });
-        if chat.plan.is_empty() && !from_history {
+        if chat.plan.is_empty() {
             return div();
         }
         div().child(TodoActions {
@@ -233,10 +251,15 @@ impl Desktop {
             project: project.to_owned(),
             thread: chat.id.clone(),
             plan: chat.plan.clone(),
+            version: chat.version,
             palette: self.palette,
             busy: self.model.busy().is_some(),
-            run: run.map(|r| r.id.clone()),
-            from_history,
+            target: self
+                .model
+                .conversation
+                .returning_task
+                .as_deref()
+                .and_then(|id| chat.workflow_item(id)),
         })
     }
 }

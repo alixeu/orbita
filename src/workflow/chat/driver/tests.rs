@@ -135,10 +135,12 @@ fn interrupted_wait_replays_the_committed_report_once() -> Result<()> {
             acknowledge(db, &owner, &run)?;
             let call =
                 json!({"name":"delegate_task","args":{"task":"next level"},"call_id":"parent"});
-            let parent = calls::dispatch(&chat.repo, db, &owner, &run.id, &call)?
-                .start
-                .unwrap();
+            let dispatch = calls::dispatch(&chat.repo, db, &owner, &run.id, &call)?;
+            assert_eq!(dispatch.value["status"], "pending");
+            let parent = dispatch.start.unwrap();
             let run = begin(db, &parent, None, &chat.session(&parent), false)?.unwrap();
+            let status = calls::status(db, &thread, string(&dispatch.value, "task_id")?)?;
+            assert_eq!(status["status"], "running");
             Ok((parent, run))
         })?;
         chat.invoke(&parent, &run, &Budget::load(temp.path())?, None)?;

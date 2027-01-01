@@ -27,7 +27,7 @@ pub fn local_notification() -> &'static Notification {
     use sha2::{Digest, Sha256};
     static ADAPTER: LazyLock<Notification> = LazyLock::new(|| Notification {
         id: "notify_local",
-        label: "本地通知",
+        label: "写入本地通知记录",
         target: json!({"type":"string","enum":["local"]}),
         host_events: &[
             "before_workflow",
@@ -124,6 +124,21 @@ impl Tool {
 }
 
 impl Field {
+    /// Only mixed identifiers need an explicit choice between text and a number.
+    pub fn has_integer_alternative(&self) -> bool {
+        self.schema["type"].as_array().is_some_and(|types| {
+            types.iter().any(|t| t == "integer") && types.iter().any(|t| t == "string")
+        })
+    }
+
+    pub fn integer_alternative(&self, text: &str) -> Option<Value> {
+        if !self.has_integer_alternative() {
+            return None;
+        }
+        let value = Value::Number(text.parse().ok()?);
+        self.accepts(&value).then_some(value)
+    }
+
     pub fn operators(&self) -> &'static [Operator] {
         use Operator::*;
         if self.sensitive {

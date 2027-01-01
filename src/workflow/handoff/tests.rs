@@ -63,6 +63,65 @@ impl Project {
 }
 
 #[test]
+fn saved_copy_survives_edits_without_merging_identical_handoffs() -> Result<()> {
+    let p = Project::new(TaskMode::Development)?;
+    let thread = p.chat()?;
+    let first = uuid::Uuid::new_v4().to_string();
+    let other = uuid::Uuid::new_v4().to_string();
+    let start = |key: &str| -> Result<String> {
+        let (_, receipt) = launch(
+            &p.repo,
+            &thread,
+            "same",
+            SavedCopy::checked(key, &config::load(&p.workflow)?)?.at(&p.workflow),
+            false,
+            &p.home,
+            |_| Ok(()),
+        )?;
+        Ok(string(&receipt, "task_id")?.to_owned())
+    };
+    let original = start(&first)?;
+    let duplicate = start(&other)?;
+    assert_ne!(original, duplicate);
+    assert_eq!(start(&first)?, original);
+    let legacy = p.launch(&thread, "same")?;
+    assert!(p.runtime()?.workflow_status(string(&legacy, "task_id")?)?["template_id"].is_null());
+    let checked = SavedCopy::checked(&first, &config::load(&p.workflow)?)?;
+    let text = fs::read_to_string(&p.workflow)?;
+    fs::write(
+        &p.workflow,
+        text.replacen("name: development", "name: renamed", 1),
+    )?;
+    assert_error(
+        p.runtime()?
+            .start_workflow_request(checked.at(&p.workflow), "same", false, "stale"),
+        "Workflow changed after preflight",
+    );
+    let edited = start(&first)?;
+    assert_ne!(original, edited);
+    let rt = p.runtime()?;
+    for id in [&original, &edited] {
+        assert_eq!(rt.workflow_status(id)?["template_id"], first);
+    }
+    assert_eq!(rt.workflow_status(&duplicate)?["template_id"], other);
+    rt.store.read(|db| {
+        assert_eq!(
+            db.get(&original)?.workflow_definition()?["name"],
+            "development"
+        );
+        assert_eq!(db.get(&edited)?.workflow_definition()?["name"], "renamed");
+        Ok(())
+    })?;
+    let another = Project::new(TaskMode::Development)?;
+    assert!(
+        Runtime::open_in(&another.repo, p.home.clone())?
+            .workflow_status(&original)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn request_replays_only_the_same_project_intent() -> Result<()> {
     let p = Project::new(TaskMode::Development)?;
     let start = |token: &str, brief: &str| {
@@ -409,7 +468,20 @@ fn launch_is_scoped_to_source_and_snapshot_and_reopens_without_config() -> Resul
     assert_ne!(next["task_id"], first["task_id"]);
     fs::remove_file(&project.workflow)?;
     fs::remove_file(project.repo.join(".loop.toml"))?;
-    assert_eq!(project.updates(&a)?, vec![first, next]);
+    rt.store.write(|db| {
+        for (phase, session) in [("plan", "planner"), ("web_research", "search")] {
+            db.event(
+                "pi_session",
+                json!({"phase":phase, "session_id":session}),
+                Some(&saved),
+                None,
+            )?;
+        }
+        Ok(())
+    })?;
+    let mut started = first;
+    started["thread_id"] = json!("planner");
+    assert_eq!(project.updates(&a)?, vec![started, next]);
     assert_eq!(project.updates(&b)?, vec![other]);
     assert_eq!(rt.store.get(&saved.id)?, saved);
     Ok(())

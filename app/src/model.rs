@@ -10,7 +10,7 @@ pub mod studio;
 pub(crate) mod todos;
 pub mod tracking;
 
-use crate::library::Library;
+use crate::library::{Library, LiveLocation, LiveView, ProjectLocation, SavedView};
 use anyhow::{Context, Result, ensure};
 use launch::LaunchState;
 use orbita_app::{
@@ -117,6 +117,12 @@ pub enum Action {
 }
 
 enum Update {
+    Restored {
+        project: PathBuf,
+        view: SavedView,
+        chat: Result<Option<Box<Chat>>>,
+        run: Result<Option<Box<Run>>>,
+    },
     Launched {
         run: Box<Run>,
         notice: &'static str,
@@ -124,6 +130,11 @@ enum Update {
     },
     Run(Box<Run>),
     Refreshed(Box<Run>, Option<anyhow::Error>),
+    ReturnedRun {
+        target: stop::Target,
+        anchor: Option<(i64, i64)>,
+        run: Box<Run>,
+    },
     Chat(Box<conversation::Reply>),
     Details(Box<details::Response>),
     Editing(Box<editing::Response>),
@@ -221,8 +232,106 @@ pub struct Model {
 impl Model {
     pub fn open(root: PathBuf) -> Result<Self> {
         let mut model = Self::workspace(Library::open(root)?);
-        model.page = Page::Studio;
+        model.restore_location(false)?;
         Ok(model)
+    }
+
+    fn saved_live(&self) -> Option<&LiveLocation> {
+        let run = self.run.as_ref()?;
+        let location = self.library.location()?;
+        let live = location.live.as_ref()?;
+        (location.run.as_deref() == Some(run.id.as_str()) && live.revision == run.context.revision)
+            .then_some(live)
+    }
+
+    pub fn live_location(&self) -> Option<(LiveView, Option<&str>)> {
+        self.saved_live()
+            .map(|live| (live.view, live.selected.as_deref()))
+    }
+
+    pub fn save_live_location(&mut self, view: LiveView, selected: Option<String>) -> Result<()> {
+        ensure!(self.page == Page::Run, "请先打开任务。");
+        let run = self.run.as_ref().context("请选择任务。")?;
+        self.persist_location(
+            SavedView::Run,
+            Some(LiveLocation {
+                revision: run.context.revision,
+                view,
+                selected,
+            }),
+        )
+    }
+
+    fn save_location(&mut self) -> Result<()> {
+        let view = match self.page {
+            Page::Chat
+                if self.conversation.source.is_none()
+                    && matches!(self.conversation.view, conversation::View::Status) =>
+            {
+                SavedView::ChatInfo
+            }
+            Page::Chat => SavedView::Chat,
+            Page::Run => SavedView::Run,
+            Page::Details => SavedView::Details,
+            Page::History => SavedView::History,
+            Page::Library => SavedView::Library,
+            Page::Studio if self.studio.draft.is_none() => SavedView::Studio,
+            _ => return Ok(()),
+        };
+        self.persist_location(view, self.saved_live().cloned())
+    }
+
+    fn persist_location(&mut self, view: SavedView, live: Option<LiveLocation>) -> Result<()> {
+        self.library
+            .save_location(ProjectLocation {
+                view,
+                live,
+                chat: self.talk.as_ref().map(|chat| chat.id.clone()),
+                run: self.run.as_ref().map(|run| run.id.clone()),
+            })
+            .context("未能保存项目浏览位置。")
+    }
+
+    fn restore_location(&mut self, parked: bool) -> Result<()> {
+        let Some(dir) = self.library.project() else {
+            return Ok(());
+        };
+        let mut location = self
+            .library
+            .location()
+            .cloned()
+            .unwrap_or_else(|| ProjectLocation {
+                chat: self.library.recent().first().cloned(),
+                ..Default::default()
+            });
+        // An unsent new conversation has no ID. Never attach it to a saved thread.
+        if parked {
+            location.chat = self.talk.as_ref().map(|chat| chat.id.clone());
+        }
+        self.page = Page::Chat;
+        if location == ProjectLocation::default() {
+            return Ok(());
+        }
+        if dir.canonicalize().as_deref().ok() != Some(dir) || !dir.is_dir() {
+            self.notice = "项目目录已更改，请重新打开。".into();
+            return Ok(());
+        }
+        self.spawn("读取项目记录", move |dir| {
+            let chat = location
+                .chat
+                .map(|id| engine::sessions::source_history(dir, &id, &id).map(Box::new))
+                .transpose();
+            let run = location
+                .run
+                .map(|id| engine::inspect(dir, &id).map(Box::new))
+                .transpose();
+            Ok(Update::Restored {
+                project: dir.to_owned(),
+                view: location.view,
+                chat,
+                run,
+            })
+        })
     }
 
     fn workspace(library: Library) -> Self {
@@ -235,7 +344,7 @@ impl Model {
             preferences,
             library,
             page: Page::Chat,
-            inputs: HashMap::from([(studio::GOAL, studio::PRESETS[0].into())]),
+            inputs: HashMap::new(),
             run: None,
             snapshot: None,
             recording_faces: HashMap::new(),
@@ -281,7 +390,8 @@ impl Model {
     }
 
     pub fn set_input(&mut self, key: Key, value: String) {
-        if key == Key::Message && self.value(key) != value {
+        // A new draft may be identical to the hidden in-flight submission.
+        if key == Key::Message && self.editor_value(key) != value {
             self.discard_suggestion();
         }
         if key == Key::Brief && self.value(key) != value {
@@ -379,6 +489,8 @@ impl Model {
             return Ok(());
         }
         let previous = self.library.project().map(Path::to_owned);
+        let parked = self.chat_projects.contains_key(&path);
+        let had_project = previous.is_some();
         self.park_details();
         self.changing_project(path, resume_page)?;
         // A first directory adopts the text entered before choosing a project.
@@ -403,6 +515,9 @@ impl Model {
         self.inputs.remove(&Key::DetailsText);
         if !resume_page {
             return Ok(());
+        }
+        if had_project && !matches!(self.page, Page::Launch | Page::Blank | Page::Preview) {
+            return self.restore_location(parked);
         }
         if self.page == Page::Controls {
             self.refresh_operations()?;
@@ -529,10 +644,7 @@ impl Model {
             Sync => self.sync_channels()?,
             Continuous => self.start_round(true, None)?,
             Select(key) => self.studio_command(studio::Command::Open(key))?,
-            CloseAgent => {
-                self.tracking.viewer = None;
-                self.page = self.agent_origin;
-            }
+            CloseAgent => self.close_agent()?,
             Prepare(handoff) => self.prepare_launch(handoff)?,
             SwitchBrief(index) => self.switch_brief(index)?,
             Configure => self.spawn("创建项目配置", |repo| {
@@ -555,6 +667,9 @@ impl Model {
             File(i) => self.file = i,
             Repair => self.prepare_repair()?,
             ChooseFolder | Import | Export | ExportTask | ExportSummary | Stop => {}
+        }
+        if self.job.is_none() {
+            self.save_location()?;
         }
         Ok(())
     }
@@ -852,11 +967,120 @@ impl Model {
         };
         self.channels.clear();
         match reply.context("后台操作意外中断，请刷新项目状态。")?? {
+            Update::Restored {
+                project,
+                view,
+                chat,
+                run,
+            } => {
+                ensure!(
+                    self.library.project() == Some(project.as_path())
+                        && project.canonicalize()? == project,
+                    "项目已更改，已忽略之前的浏览位置。"
+                );
+                let mut errors = Vec::new();
+                match chat {
+                    Ok(Some(chat)) => {
+                        if let Err(error) = self.chat_received(conversation::Reply::Open {
+                            chat,
+                            info: view == SavedView::ChatInfo,
+                        }) {
+                            errors.push(format!("无法切换会话 · {error:#}"));
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(error) => {
+                        errors.push(format!("无法恢复会话 · {error:#}"));
+                        // Park the unsent draft under its original ID before leaving a stale thread.
+                        if self.talk.is_some()
+                            && let Err(error) = self.chat_new()
+                        {
+                            errors.push(format!("无法暂存草稿 · {error:#}"));
+                        }
+                    }
+                }
+                match run {
+                    Ok(Some(run)) => self.replace_details_run(*run),
+                    Ok(None) => (),
+                    Err(error) => errors.push(format!("无法恢复任务 · {error:#}")),
+                }
+                match view {
+                    SavedView::Run if self.run.is_some() => self.go(Page::Run)?,
+                    SavedView::Details if self.run.is_some() => self.go(Page::Details)?,
+                    SavedView::History => self.go(Page::History)?,
+                    SavedView::Library => self.go(Page::Library)?,
+                    SavedView::Studio => self.go(Page::Studio)?,
+                    _ => (),
+                }
+                for error in errors {
+                    if !self.notice.is_empty() {
+                        self.notice.push('\n');
+                    }
+                    self.notice.push_str(&error);
+                }
+                return Ok(true);
+            }
             Update::Refreshed(run, error) => {
                 self.replace_details_run(*run);
                 if let Some(error) = error {
                     return Err(error);
                 }
+                return Ok(true);
+            }
+            Update::ReturnedRun {
+                target,
+                anchor,
+                run,
+            } => {
+                let project = self.library.project();
+                if self.page != Page::Run {
+                    return Ok(true);
+                }
+                if !project.is_some_and(|repo| target.matches(repo, &run)) {
+                    if let Some(repo) = project
+                        && target.same_task(repo, &run)
+                        && self
+                            .run
+                            .as_ref()
+                            .is_some_and(|current| target.same_task(repo, current))
+                    {
+                        self.notice = "任务身份已更改，请重新打开运行。".into();
+                    }
+                    return Ok(true);
+                }
+                let Some(current) = self
+                    .run
+                    .as_ref()
+                    .filter(|current| project.is_some_and(|repo| target.matches(repo, current)))
+                else {
+                    return Ok(true);
+                };
+                let Some(background) = self.background.iter().find(|entry| entry.matches(&target))
+                else {
+                    return Ok(true);
+                };
+                if !background.accepts_returned(&run)
+                    || (current.terminal && !run.terminal)
+                    || (current.phase == "cancelled" && run.phase != "cancelled")
+                    || (current.context.read_only && !run.context.read_only)
+                    || current.events.iter().map(|event| event.id).max()
+                        > run.events.iter().map(|event| event.id).max()
+                {
+                    return Ok(true);
+                }
+                let anchor = anchor
+                    .map(|(revision, event)| {
+                        run.events
+                            .iter()
+                            .position(|item| item.revision == revision && item.id == event)
+                            .context("找不到返回位置，请刷新运行记录。")
+                    })
+                    .transpose()?;
+                self.replace_returned_run(*run);
+                if let Some(index) = anchor {
+                    self.event = index;
+                }
+                return Ok(true);
             }
             Update::Launched {
                 run,
@@ -910,6 +1134,7 @@ impl Model {
                 self.review = Some(review);
             }
         }
+        self.save_location()?;
         Ok(true)
     }
 }

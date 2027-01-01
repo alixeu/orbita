@@ -77,6 +77,87 @@ fn fixture_with_rules(dir: &Path, tool_rules: bool) -> Result<(Runtime, Task, St
     Ok((rt, task, run, context))
 }
 
+const HOOK_USAGE_PEER: &str = r#"#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { appendFileSync, readFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const arg = name => process.argv[process.argv.indexOf(name) + 1];
+const file = arg('--session');
+const header = JSON.parse(readFileSync(file, 'utf8').split('\n')[0]);
+const context = JSON.parse(readFileSync(process.env.ORBITA_CONTEXT, 'utf8'));
+assert.equal(context.agent_workflow, true);
+const mode = readFileSync('hook-usage-mode', 'utf8').trim();
+const send = frame => console.log(JSON.stringify(frame));
+const response = (id, data) => send({type:'response',id,success:true,data});
+const snapshot = (id, tokens) => send({type:'extension_ui_request',method:'input',id,
+  title:'orbita:context_usage:'+context.token,
+  placeholder:JSON.stringify({tokens,contextWindow:4096})});
+for await (const line of createInterface({input:process.stdin})) {
+  const frame = JSON.parse(line);
+  switch (frame.type) {
+    case 'get_state':
+      response(frame.id,{sessionFile:file,sessionId:header.id,model:{provider:'fixture',id:'critic'}});
+      break;
+    case 'get_commands':
+      response(frame.id,{commands:[{source:'extension',name:'orbita-protocol'}]});
+      break;
+    case 'prompt':
+      response(frame.id,{disposition:'started'});
+      send({type:'turn_start',turnIndex:0});
+      send({type:'message_end',message:{role:'assistant',stopReason:'toolUse',
+        content:[{type:'toolCall',id:'read-1',name:'read',arguments:{path:'proposal.md'}}],
+        usage:{input:10,output:2,cacheRead:4,cacheWrite:1,totalTokens:17}}});
+      send({type:'tool_execution_start',toolName:'read',toolCallId:'read-1',args:{path:'proposal.md'}});
+      send({type:'tool_execution_end',toolName:'read',toolCallId:'read-1',isError:false,result:{content:[{type:'text',text:'proposal'}]}});
+      send({type:'message_end',message:{role:'toolResult',toolName:'read',toolCallId:'read-1',isError:false,
+        content:[{type:'text',text:'proposal'}],
+        usage:{input:2,output:1,cacheRead:0,cacheWrite:0,totalTokens:3}}});
+      if (mode === 'duplicate') {
+        send({type:'tool_execution_start',toolName:'read',toolCallId:'read-1',args:{path:'proposal.md'}});
+      }
+      snapshot('context-1',123);
+      break;
+    case 'extension_ui_response':
+      appendFileSync('hook-usage-responses',JSON.stringify(frame)+'\n');
+      if (frame.id === 'context-1' && mode === 'fault') {
+        send({type:'agent_settled',aborted:true});
+        break;
+      }
+      if (frame.id === 'context-1' && mode === 'crash') process.exit(7);
+      if (frame.id === 'context-1') {
+        send({type:'turn_end',turnIndex:0});
+        send({type:'compaction_end',reason:'auto',aborted:false,
+          result:{usage:{input:1,output:2,cacheRead:0,cacheWrite:0,totalTokens:3}}});
+        send({type:'turn_start',turnIndex:1});
+        send({type:'message_end',message:{role:'assistant',stopReason:'stop',
+          content:[{type:'text',text:'Reviewing the result.'}],
+          usage:{input:20,output:3,cacheRead:6,cacheWrite:2,totalTokens:31}}});
+        snapshot('context-2',null);
+        break;
+      }
+      if (frame.id === 'context-2') {
+        send({type:'turn_end',turnIndex:1});
+        send({type:'turn_start',turnIndex:2});
+        const message = {role:'assistant',stopReason:'stop',
+          content:[{type:'text',text:'{\"passed\":true,\"feedback\":\"Usage was checked.\"}' }]};
+        if (mode === 'complete') {
+          message.usage = {input:4,output:1,cacheRead:2,cacheWrite:0,totalTokens:7};
+        }
+        send({type:'message_end',message});
+        snapshot('context-3',null);
+        break;
+      }
+      assert.equal(frame.id,'context-3');
+      send({type:'turn_end',turnIndex:2});
+      send({type:'agent_settled',aborted:false});
+      break;
+    default:
+      throw Error('Unexpected RPC request '+frame.type);
+  }
+}
+"#;
+
 #[test]
 #[ignore = "requires npm ci --prefix tests/offline"]
 fn pinned_pi_extra_hook_full_access() -> Result<()> {
@@ -134,6 +215,41 @@ exec env -i PATH="$PATH" HOME="$PWD" TMPDIR="$PWD" PI_OFFLINE=1 PI_CODING_AGENT_
         "pinned",
     )?;
     assert_eq!(verdict["passed"], true);
+    let started = rt
+        .store
+        .task_events(&task, "workflow_hook_agent_started", 20)?
+        .into_iter()
+        .find(|event| event["data"]["key"] == "pinned")
+        .context("Missing pinned Reviewer start")?;
+    let reviewer_session = string(&started["data"], "session_id")?;
+    let mut pi_traces = rt.store.task_events(&task, "pi_trace", 100)?;
+    pi_traces.retain(|event| event["data"]["loop_session_id"] == reviewer_session);
+    pi_traces.sort_by_key(|event| event["id"].as_i64());
+    let reads = pi_traces
+        .iter()
+        .filter(|event| {
+            event["data"]["type"] == "tool_execution_end" && event["data"]["toolName"] == "read"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reads.len(), 1, "{pi_traces:?}");
+    let read = reads[0];
+    assert_eq!(read["data"]["isError"], false);
+    assert_eq!(read["data"]["parentToolCallId"], "call_0");
+    assert!(read["data"]["toolCallId"].as_str().is_some());
+    assert!(read["data"].get("args").is_none());
+    assert!(read["data"].get("result").is_none());
+    assert!(read["data"].get("content").is_none());
+    let contexts = pi_traces
+        .iter()
+        .filter(|event| event["data"]["type"] == "context_usage")
+        .collect::<Vec<_>>();
+    assert!(!contexts.is_empty(), "{pi_traces:?}");
+    assert!(read["id"].as_i64() < contexts[0]["id"].as_i64());
+    assert_eq!(read["task_id"], task.id);
+    assert_eq!(read["revision"], task.revision);
+    assert_eq!(read["run_id"], source);
+    assert_eq!(read["data"]["loop_role"], "critic");
+    assert_eq!(read["data"]["loop_session_id"], reviewer_session);
     assert_eq!(fs::read_to_string(root.join("hook-write"))?, "hook");
     let events = rt
         .store
@@ -390,6 +506,296 @@ fn extra_hook_has_native_tools_and_task_collaboration_in_an_isolated_session() -
         active,
         "read,write,edit,bash,grep,find,ls,codemode,orchestrator_capabilities,task_status,task_cancel,thread_list,thread_read,thread_send,request_decision"
     );
+    Ok(())
+}
+
+#[test]
+fn hook_usage_is_projected_per_assistant_message_with_live_context_clear() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (rt, task, source, context) = fixture(dir.path())?;
+    write_script(&dir.path().join("fixture.mjs"), HOOK_USAGE_PEER, 0o700)?;
+    fs::write(rt.root.join("hook-usage-mode"), "complete")?;
+    run(
+        &rt,
+        &task,
+        &source,
+        "implement",
+        &context,
+        "critic",
+        "usage-success",
+    )?;
+
+    let replies = fs::read_to_string(rt.root.join("hook-usage-responses"))?;
+    let replies = replies
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert!(
+        replies.iter().all(|reply| reply["value"] == "recorded"),
+        "{replies:?}"
+    );
+    assert!(
+        replies.iter().all(|reply| reply["cancelled"] != true),
+        "{replies:?}"
+    );
+
+    let started = rt
+        .store
+        .task_events(&task, "workflow_hook_agent_started", 10)?
+        .into_iter()
+        .find(|event| event["data"]["key"] == "usage-success")
+        .context("Missing Reviewer hook start")?;
+    assert_eq!(started["data"]["role"], "critic");
+    let session = string(&started["data"], "session_id")?;
+    let launch = rt
+        .store
+        .task_events(&task, "pi_session", 20)?
+        .into_iter()
+        .find(|event| event["data"]["session_id"] == session)
+        .context("Missing Reviewer Pi session")?;
+    assert_eq!(launch["data"]["hook_key"], "usage-success");
+    assert_eq!(launch["data"]["workflow_role"], "critic");
+    assert_eq!(launch["run_id"], source);
+
+    let mut traces = rt.store.task_events(&task, "pi_trace", 40)?;
+    traces.retain(|event| event["data"]["loop_session_id"] == session);
+    traces.sort_by_key(|event| event["id"].as_i64());
+    let reads = traces
+        .iter()
+        .filter(|event| {
+            event["data"]["type"] == "tool_execution_end"
+                && event["data"]["toolName"] == "read"
+                && event["data"]["toolCallId"] == "read-1"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reads.len(), 1, "{traces:?}");
+    let read = reads[0];
+    assert_eq!(read["data"]["isError"], false);
+    assert_eq!(read["data"]["parentToolCallId"], Value::Null);
+    assert!(read["data"].get("args").is_none());
+    assert!(read["data"].get("result").is_none());
+    assert!(read["data"].get("content").is_none());
+    assert_eq!(traces.len(), 9, "{traces:?}");
+    assert_eq!(read["task_id"], task.id);
+    assert_eq!(read["revision"], task.revision);
+    assert_eq!(read["run_id"], source);
+    assert_eq!(read["data"]["loop_role"], "critic");
+    assert_eq!(read["data"]["loop_session_id"], session);
+    for event in &traces {
+        let data = &event["data"];
+        assert_eq!(event["task_id"], task.id);
+        assert_eq!(event["revision"], task.revision);
+        assert_eq!(event["run_id"], source);
+        assert_eq!(data["loop_role"], "critic");
+        assert_eq!(data["loop_session_role"], "critic");
+        assert_eq!(data["loop_phase"], "hook_agent");
+        assert_eq!(data["loop_session_id"], session);
+        assert_eq!(data["loop_model"], "fixture/critic");
+        assert_eq!(data["workflow_hook_key"], "usage-success");
+    }
+    let assistant = traces
+        .iter()
+        .filter(|event| {
+            event["data"]["type"] == "message_end"
+                && event["data"]["message"]["role"] == "assistant"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(assistant.len(), 3, "{traces:?}");
+    assert_eq!(assistant[0]["data"]["message"]["usage"]["input"], 10);
+    assert_eq!(assistant[0]["data"]["message"]["usage"]["cacheRead"], 4);
+    assert_eq!(assistant[1]["data"]["message"]["usage"]["input"], 20);
+    assert_eq!(assistant[1]["data"]["message"]["usage"]["cacheWrite"], 2);
+    assert_eq!(assistant[2]["data"]["message"]["usage"]["input"], 4);
+    assert_eq!(assistant[2]["data"]["message"]["usage"]["cacheRead"], 2);
+    assert!(traces.iter().any(|event| {
+        event["data"]["type"] == "message_end"
+            && event["data"]["message"]["role"] == "toolResult"
+            && event["data"]["message"]["usage"]["totalTokens"] == 3
+    }));
+    assert_eq!(
+        traces
+            .iter()
+            .filter(|event| event["data"]["type"] == "context_usage")
+            .count(),
+        3
+    );
+    let contexts = traces
+        .iter()
+        .filter(|event| event["data"]["type"] == "context_usage")
+        .collect::<Vec<_>>();
+    assert_eq!(contexts[0]["data"]["contextUsage"]["tokens"], 123);
+    assert!(read["id"].as_i64() < contexts[0]["id"].as_i64());
+    assert_eq!(contexts[1]["data"]["contextUsage"]["tokens"], Value::Null);
+    assert_eq!(contexts[2]["data"]["contextUsage"]["tokens"], Value::Null);
+
+    let projected = rt
+        .store
+        .read(|db| crate::workflow::activity::executions(db, &task))?;
+    let metrics = &projected[&launch["id"].as_i64().context("Missing launch event ID")?];
+    assert_eq!(metrics["context_tokens"], Value::Null);
+    assert_eq!(metrics["context_window"], 4096);
+    assert_eq!(metrics["tokens"], 61);
+    assert_eq!(metrics["input"], 37);
+    assert_eq!(metrics["output"], 9);
+    assert_eq!(metrics["cache_read"], 12);
+    assert_eq!(metrics["cache_write"], 3);
+    assert_eq!(metrics["cache_hit_rate"], 12.0 / 52.0);
+    assert_eq!(metrics["partial"], false);
+    Ok(())
+}
+
+#[test]
+fn hook_usage_without_a_provider_receipt_keeps_known_totals_partial() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (rt, task, source, context) = fixture(dir.path())?;
+    write_script(&dir.path().join("fixture.mjs"), HOOK_USAGE_PEER, 0o700)?;
+    fs::write(rt.root.join("hook-usage-mode"), "unreported")?;
+    run(
+        &rt,
+        &task,
+        &source,
+        "implement",
+        &context,
+        "critic",
+        "usage-unreported",
+    )?;
+    let session = rt
+        .store
+        .task_events(&task, "workflow_hook_agent_started", 10)?
+        .into_iter()
+        .find(|event| event["data"]["key"] == "usage-unreported")
+        .context("Missing unreported Reviewer hook start")?["data"]["session_id"]
+        .clone();
+    let launch = rt
+        .store
+        .task_events(&task, "pi_session", 20)?
+        .into_iter()
+        .find(|event| event["data"]["session_id"] == session)
+        .context("Missing unreported Reviewer Pi session")?;
+    let projected = rt
+        .store
+        .read(|db| crate::workflow::activity::executions(db, &task))?;
+    let metrics = &projected[&launch["id"].as_i64().context("Missing launch event ID")?];
+    assert_eq!(metrics["tokens"], 54);
+    assert_eq!(metrics["partial"], true);
+    assert_eq!(metrics["context_tokens"], Value::Null);
+    assert!(metrics.get("input").is_none(), "{metrics}");
+    assert!(metrics.get("cache_read").is_none(), "{metrics}");
+    assert!(metrics.get("cache_hit_rate").is_none(), "{metrics}");
+    Ok(())
+}
+
+#[test]
+fn hook_native_tool_receipts_reject_reused_pi_call_ids() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (rt, task, source, context) = fixture(dir.path())?;
+    write_script(&dir.path().join("fixture.mjs"), HOOK_USAGE_PEER, 0o700)?;
+    fs::write(rt.root.join("hook-usage-mode"), "duplicate")?;
+    let error = run(
+        &rt,
+        &task,
+        &source,
+        "implement",
+        &context,
+        "critic",
+        "usage-duplicate",
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Duplicate Pi tool call ID"),
+        "{error:#}"
+    );
+
+    let session = rt
+        .store
+        .task_events(&task, "workflow_hook_agent_started", 10)?
+        .into_iter()
+        .find(|event| event["data"]["key"] == "usage-duplicate")
+        .context("Missing duplicate-call Reviewer start")?["data"]["session_id"]
+        .clone();
+    let traces = rt
+        .store
+        .task_events(&task, "pi_trace", 20)?
+        .into_iter()
+        .filter(|event| event["data"]["loop_session_id"] == session)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        traces
+            .iter()
+            .filter(|event| {
+                event["data"]["type"] == "tool_execution_end"
+                    && event["data"]["toolName"] == "read"
+                    && event["data"]["toolCallId"] == "read-1"
+            })
+            .count(),
+        1,
+        "{traces:?}"
+    );
+    assert!(
+        !traces
+            .iter()
+            .any(|event| event["data"]["type"] == "context_usage")
+    );
+    Ok(())
+}
+
+#[test]
+fn hook_usage_survives_a_failed_reviewer_after_real_receipts() -> Result<()> {
+    for mode in ["fault", "crash"] {
+        let dir = tempfile::tempdir()?;
+        let (rt, task, source, context) = fixture(dir.path())?;
+        write_script(&dir.path().join("fixture.mjs"), HOOK_USAGE_PEER, 0o700)?;
+        fs::write(rt.root.join("hook-usage-mode"), mode)?;
+        let error = run(
+            &rt,
+            &task,
+            &source,
+            "implement",
+            &context,
+            "critic",
+            &format!("usage-{mode}"),
+        )
+        .unwrap_err();
+        assert!(!format!("{error:#}").is_empty());
+
+        let replies = fs::read_to_string(rt.root.join("hook-usage-responses"))?;
+        let reply: Value =
+            serde_json::from_str(replies.lines().next().context("Missing route reply")?)?;
+        assert_eq!(reply["value"], "recorded");
+        let traces = rt.store.task_events(&task, "pi_trace", 20)?;
+        let session = rt
+            .store
+            .task_events(&task, "workflow_hook_agent_started", 10)?
+            .into_iter()
+            .find(|event| event["data"]["key"] == format!("usage-{mode}"))
+            .context("Missing failed Reviewer hook start")?["data"]["session_id"]
+            .clone();
+        let traces = traces
+            .into_iter()
+            .filter(|event| event["data"]["loop_session_id"] == session)
+            .collect::<Vec<_>>();
+        assert_eq!(traces.len(), 4, "mode={mode} traces={traces:?}");
+        assert!(traces.iter().any(|event| {
+            event["data"]["type"] == "message_end"
+                && event["data"]["message"]["usage"]["totalTokens"] == 17
+        }));
+        assert!(traces.iter().any(|event| {
+            event["data"]["type"] == "tool_execution_end"
+                && event["data"]["toolName"] == "read"
+                && event["data"]["toolCallId"] == "read-1"
+                && event["data"]["isError"] == false
+        }));
+        assert!(traces.iter().any(|event| {
+            event["data"]["type"] == "message_end"
+                && event["data"]["message"]["role"] == "toolResult"
+                && event["data"]["message"]["usage"]["totalTokens"] == 3
+        }));
+        assert!(traces.iter().any(|event| {
+            event["data"]["type"] == "context_usage"
+                && event["data"]["contextUsage"]["tokens"] == 123
+        }));
+    }
     Ok(())
 }
 
@@ -859,12 +1265,41 @@ fn asynchronous_hook_is_not_a_research_dependency_and_can_read_a_recorded_run() 
 }
 
 #[test]
+fn delegated_caller_cannot_restart_the_entry_through_a_hook() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (rt, task, run, _) = fixture(dir.path())?;
+    rt.store.write(|db| {
+        let parent = dag::open_independent_follow_up(db, &task, Some(&run), None, "counterexample", "Counterexample", "Check assumptions")?;
+        db.event("pi_session", json!({"session_id":"delegated", "workflow_role":"critic", "orch_node_id":parent.node_id, "assignment_generation":parent.generation}), Some(&task), Some(&run))?;
+        let context = json!({"workflow_role":"critic", "session_id":"delegated", "thread_id":parent.node_id});
+        let mut request = Request {rt:&rt, task:&task, run:&run, phase:"research_analyze", context:&context, role:"developer", key:"nested"};
+        request.chain()?;
+        let error = request.start_child(db, "blocked").unwrap_err();
+        assert!(error.to_string().contains("self_call_limit"), "{error:#}");
+        request.role = "code_reviewer";
+        let reviewer = request.start_child(db, "independent")?;
+        assert_eq!(reviewer.parent_id.as_deref(), Some(parent.node_id.as_str()));
+        Ok(())
+    })
+}
+
+#[test]
 fn recursion_unknown_role_and_invalid_answers_do_not_grant_approval() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (rt, task, source, mut context) = fixture(dir.path())?;
     let invoke =
         |ctx: &Value, role: &str| run(&rt, &task, &source, "implement", ctx, role, "recursive");
     assert!(invoke(&context, "missing").is_err());
+    let forged = crate::patch(
+        &context,
+        json!({
+            "workflow_role":"code_reviewer",
+            "workflow_hook_chain":["agent:code_reviewer", "agent:critic"]
+        }),
+    );
+    assert!(invoke(&forged, "critic").is_err());
+    context["workflow_hook_chain"] = json!(["agent:other", "agent:critic"]);
+    assert!(invoke(&context, "critic").is_err());
     context["workflow_hook_chain"] = json!(["agent:critic", "agent:developer", "agent:critic"]);
     assert!(invoke(&context, "critic").is_err());
     assert!(

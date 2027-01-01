@@ -1,4 +1,5 @@
 use super::*;
+use orbita_app::engine::details::{DocumentDelivery, Version};
 
 fn select(selection: Selection) -> Action {
     Action::DetailsCommand(Detail::Select(selection))
@@ -9,6 +10,112 @@ fn origin_name(origin: &str) -> &str {
         "独立任务  ·  local" => "独立任务  ·  本地",
         other => other,
     }
+}
+
+fn delivery_title(v: &Version) -> String {
+    match &v.delivery {
+        Some(d) => format!(
+            "第 {} 版 · {}",
+            v.version,
+            if d.delivered {
+                "已交付"
+            } else {
+                "候选稿"
+            }
+        ),
+        None => v.title.clone(),
+    }
+}
+
+// Keep document text inert. Only style heading lines, leaving links, images,
+// code and any other markup as literal text. Batch adjacent lines for layout.
+fn document_text(p: Palette, path: &str, text: &str) -> Div {
+    let mut page = group()
+        .border_l_2()
+        .border_color(p.line)
+        .pl_3()
+        .child(label(path.to_owned(), CAPTION, p.muted));
+    let markdown = path.ends_with(".md") || path.ends_with(".markdown");
+    let mut fence = None;
+    let mut paragraph = String::new();
+    for line in text.lines() {
+        if markdown
+            && let Some(marker) = ["```", "~~~"]
+                .into_iter()
+                .find(|m| line.trim_start().starts_with(*m))
+        {
+            if fence == Some(marker) {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some(marker);
+            }
+        }
+        if markdown
+            && fence.is_none()
+            && let Some((level, title)) = line.split_once(' ')
+            && (1..=6).contains(&level.len())
+            && level.bytes().all(|c| c == b'#')
+            && !title.trim().is_empty()
+        {
+            if !paragraph.trim().is_empty() {
+                page = page.child(prose(p, paragraph.trim_end_matches('\n').to_owned()));
+            }
+            paragraph.clear();
+            page = page.child(heading(p, title.to_owned()).mt_1());
+        } else if !paragraph.is_empty() || !line.is_empty() {
+            paragraph.push_str(line);
+            paragraph.push('\n');
+        }
+    }
+    if !paragraph.is_empty() {
+        page = page.child(prose(p, paragraph.trim_end_matches('\n').to_owned()));
+    }
+    page
+}
+
+fn evidence(p: Palette, delivery: &DocumentDelivery) -> Div {
+    let Some(review) = &delivery.evaluation else {
+        return group()
+            .child(heading(p, "独立复核"))
+            .child(prose(p, "暂无与此候选稿匹配的复核回执。"));
+    };
+    let mut observations = group().child(heading(p, "宿主观察"));
+    for (name, count) in [("读取文件", &review.reads), ("列出文件", &review.listings)] {
+        if count.total > 0 {
+            observations = observations.child(fact(
+                p,
+                name,
+                format!("成功 {} 次，共 {} 次", count.succeeded, count.total),
+            ));
+        }
+    }
+    let checks = &review.commands;
+    observations = observations.child(fact(
+        p,
+        "Bash 命令",
+        if checks.total == 0 {
+            "未记录命令校验".into()
+        } else {
+            format!("成功 {} 次，共 {} 次", checks.succeeded, checks.total)
+        },
+    ));
+    group()
+        .child(divider(p))
+        .child(heading(
+            p,
+            if review.verified {
+                "独立复核 · 通过"
+            } else {
+                "独立复核 · 需修改"
+            },
+        ))
+        .child(prose(p, "这是复核者的判断。复核说明见下方原始记录。"))
+        .child(observations.mt_2())
+        .child(label(
+            "工具执行成功仅说明操作完成。宿主未核实操作与结论的相关性，也未验证文档中的陈述。",
+            BODY,
+            p.muted,
+        ))
 }
 
 fn context(p: Palette, run: &Run) -> Div {
@@ -189,7 +296,9 @@ impl Desktop {
             ));
         }
         if !m.details.cards.is_empty() {
-            side = side.child(nav_heading(p, "待办操作").mt(px(SECTION_GAP)));
+            side = side.child(
+                nav_heading(p, crate::desktop::live::action_heading(run)).mt(px(SECTION_GAP)),
+            );
         }
         for (i, action) in m.details.cards.iter().enumerate() {
             let target = Selection::Action(i);
@@ -211,17 +320,18 @@ impl Desktop {
         }
         for (i, v) in results.versions.iter().enumerate() {
             let target = Selection::Version(i);
+            let title = delivery_title(v);
             side = side.child(
                 item(
                     p,
                     format!("version-{i}"),
                     "file-check-2",
-                    v.title.clone(),
+                    title.clone(),
                     selection == target,
                     select(target),
                     cx,
                 )
-                .tooltip(thread_tooltip(v.title.clone())),
+                .tooltip(thread_tooltip(title)),
             );
         }
         if !results.comparison.is_empty() {
@@ -326,7 +436,17 @@ impl Desktop {
             run.id,
             m.details.confirmation.is_some()
         );
-        let mut body = scroll(key.clone()).child(context(p, run));
+        let mut body = scroll(key.clone());
+        if let Selection::Version(i) = selection
+            && results
+                .versions
+                .get(i)
+                .is_some_and(|v| v.delivery.is_some())
+        {
+            body = body.bg(p.panel);
+        } else {
+            body = body.child(context(p, run));
+        }
         match selection {
             Selection::Overview => {
                 if let Some(i) = run.events.len().checked_sub(1) {
@@ -352,13 +472,16 @@ impl Desktop {
                             )),
                     );
                 }
-                body = body.child(section(p, "当前进展", &run.detail)).when(
-                    !run.context.damaged,
-                    |el| {
+                body = body
+                    .child(section(
+                        p,
+                        "当前进展",
+                        crate::desktop::live::progress_detail(run),
+                    ))
+                    .when(!run.context.damaged, |el| {
                         el.child(section(p, "任务来源", origin_name(&run.context.origin)))
                             .child(section(p, "任务简报", &run.context.brief))
-                    },
-                );
+                    });
                 let usage = &results.usage;
                 let mut lines = vec![];
                 for (group, fields) in [
@@ -416,7 +539,61 @@ impl Desktop {
                     )));
             }
             Selection::Version(i) => {
-                if let Some(v) = results.versions.get(i) {
+                if let Some(v) = results.versions.get(i)
+                    && let Some(delivery) = &v.delivery
+                {
+                    let expanded = window.use_keyed_state(
+                        SharedString::from(format!(
+                            "delivery-source-{}-{}",
+                            run.id, delivery.candidate
+                        )),
+                        cx,
+                        |_, _| false,
+                    );
+                    let open = *expanded.read(cx);
+                    let toggle = button(
+                        "delivery-original",
+                        if open {
+                            "收起原始记录"
+                        } else {
+                            "查看复核记录与文件原文"
+                        },
+                        p,
+                        false,
+                    )
+                    .on_click(move |_, _, cx| {
+                        expanded.update(cx, |open, cx| {
+                            *open = !*open;
+                            cx.notify();
+                        })
+                    });
+                    body = body.child(
+                        group()
+                            .child(heading(p, delivery_title(v)))
+                            .when(!v.summary.is_empty(), |el| {
+                                el.child(prose(p, v.summary.clone()))
+                            }),
+                    );
+                    for file in &delivery.files {
+                        body = body.child(document_text(p, &file.path, &file.content));
+                    }
+                    if delivery.truncated {
+                        body = body.child(label(
+                            "文档预览达到显示上限，部分内容未显示。",
+                            BODY,
+                            p.warn,
+                        ));
+                    }
+                    body = body.child(evidence(p, delivery))
+                        .child(group()
+                            .child(fact(p, "候选编号", delivery.candidate.clone()))
+                            .child(row().child(toggle))
+                            .when(open, |el| el
+                                .child(label("原始记录中的命令校验合计包含文件操作。下文按记录原样显示，已脱敏，长内容可能截断。", BODY, p.muted))
+                                .child(source_text(p, "复核原始记录与文件原文", &v.body))))
+                        .child(divider(p))
+                        .child(context(p, run));
+                } else if let Some(v) = results.versions.get(i) {
                     body = body.child(
                         group()
                             .child(

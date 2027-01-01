@@ -4,8 +4,6 @@ mod git;
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
-
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -71,14 +69,15 @@ pub fn review_binding(task: &Task) -> Result<(String, String, String)> {
     Ok((branch, owner, base.to_owned()))
 }
 
-pub fn start(
+pub fn start<'a>(
     rt: &Runtime,
-    path: &Path,
+    path: impl Into<super::handoff::Selection<'a>>,
     brief: &str,
     selection: &Value,
     require_publication: bool,
 ) -> Result<Task> {
-    let (snapshot, mode) = rt.freeze_workflow(path, require_publication)?;
+    let selection_file = path.into();
+    let (snapshot, mode) = rt.freeze_workflow(selection_file.path, require_publication)?;
     ensure!(
         mode.is_development(),
         "Repair requires a code delivery workflow with run_checks."
@@ -112,6 +111,9 @@ pub fn start(
         settings::DEFAULT_CONSTRAINTS
     ));
     let mut data = json!({"agent_workflow":snapshot, "review_input":input});
+    if let Some(id) = selection_file.template_id(&snapshot)? {
+        data["workflow_template_id"] = id;
+    }
     if require_publication {
         data["require_publication"] = json!(true);
         data["publication_destination"] = publication::destination(&rt.settings);

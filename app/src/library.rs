@@ -19,6 +19,46 @@ struct CopyDetails {
     original: String,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedView {
+    #[default]
+    Chat,
+    ChatInfo,
+    Run,
+    Details,
+    History,
+    Library,
+    Studio,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveView {
+    #[default]
+    Graph,
+    Time,
+    Sessions,
+    Journal,
+    Hooks,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveLocation {
+    pub revision: i64,
+    pub view: LiveView,
+    pub selected: Option<String>,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectLocation {
+    pub chat: Option<String>,
+    pub run: Option<String>,
+    pub live: Option<LiveLocation>,
+    pub view: SavedView,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
@@ -28,8 +68,11 @@ struct Preferences {
     sidebar_hidden: bool,
     imports: BTreeMap<String, String>,
     copies: BTreeMap<String, CopyDetails>,
+    locations: BTreeMap<PathBuf, ProjectLocation>,
     chats: BTreeMap<PathBuf, Vec<String>>,
     chat_titles: BTreeMap<PathBuf, BTreeMap<String, String>>,
+    // Display only. A team digest alone cannot identify a template copy.
+    chat_templates: BTreeMap<PathBuf, BTreeMap<String, ChatTemplate>>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -43,7 +86,14 @@ pub fn lock_folder(folder: &Path) -> Result<fs::File> {
     Ok(lock)
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct ChatTemplate {
+    key: String,
+    digest: String,
+}
+
 pub struct LibraryWrite {
+    template: Option<String>,
     _lock: fs::File,
 }
 
@@ -143,6 +193,22 @@ impl Library {
         self.persist(prefs)
     }
 
+    pub fn location(&self) -> Option<&ProjectLocation> {
+        self.prefs.locations.get(self.project()?)
+    }
+
+    pub fn save_location(&mut self, location: ProjectLocation) -> Result<()> {
+        let Some(dir) = self.project() else {
+            return Ok(());
+        };
+        if self.location() == Some(&location) {
+            return Ok(());
+        }
+        let mut prefs = self.prefs.clone();
+        prefs.locations.insert(dir.to_owned(), location);
+        self.persist(prefs)
+    }
+
     pub fn recent(&self) -> &[String] {
         self.project()
             .and_then(|dir| self.prefs.chats.get(dir))
@@ -166,6 +232,24 @@ impl Library {
         list.retain(|v| v != id);
         list.insert(0, id.to_owned());
         list.truncate(30);
+        if let Some(write) = &guard {
+            let links = prefs.chat_templates.entry(dir.clone()).or_default();
+            links.remove(id);
+            if let Some(key) = &write.template {
+                let digest = chat
+                    .team
+                    .as_ref()
+                    .and_then(|team| team["digest"].as_str())
+                    .context("Missing saved team digest")?;
+                links.insert(
+                    id.clone(),
+                    ChatTemplate {
+                        key: key.clone(),
+                        digest: digest.to_owned(),
+                    },
+                );
+            }
+        }
         let titles = prefs.chat_titles.entry(dir).or_default();
         titles.retain(|key, _| list.contains(key));
         // A team's temporary label lasts only until the first user message.
@@ -294,14 +378,7 @@ impl Library {
             draft.brief = details.brief.clone();
             draft.original = details.original.clone();
         }
-        for role in &flow.roles {
-            let face = details
-                .and_then(|d| d.faces.get(&role.id))
-                .copied()
-                .filter(|i| *i < avatars::COUNT)
-                .unwrap_or_else(|| avatars::pick(draft.faces.values().copied(), None));
-            draft.faces.insert(role.id.clone(), face);
-        }
+        draft.faces = Self::resolve_faces(flow, details, key);
         draft
     }
 
@@ -414,49 +491,36 @@ impl Library {
 impl Preferences {
     fn index_copy(&mut self, key: &str, workflow: &Workflow) {
         self.imports.insert(key.into(), workflow.name.clone());
-        let faces = &mut self.copies.entry(key.into()).or_default().faces;
-        let mut used = workflow
-            .roles
-            .iter()
-            .filter_map(|role| faces.get(&role.id).copied())
-            .collect::<Vec<_>>();
-        for role in &workflow.roles {
-            if faces.get(&role.id).is_some_and(|&i| i < avatars::COUNT) {
-                continue;
-            }
-            let portrait = avatars::pick(used.iter().copied(), None);
-            used.push(portrait);
-            faces.insert(role.id.clone(), portrait);
-        }
+        let copy = self.copies.entry(key.into()).or_default();
+        let faces = Library::resolve_faces(workflow, Some(copy), key);
+        copy.faces.extend(faces);
     }
 }
 
 impl Library {
-    // Match the frozen definition without changing the selected copy.
-    fn recording_copy(&self, flow: &Workflow) -> Option<&CopyDetails> {
-        if let Some(current) = &self.workflow
-            && current.definition() == flow.definition()
-            && let Some(details) = self.active().and_then(|key| self.prefs.copies.get(key))
-        {
-            return Some(details);
-        }
-        // The journal has no copy ID. The ordered index gives duplicate copies
-        // a stable tie-breaker. Normalize inline copies without resolving files.
-        self.prefs.imports.iter().find_map(|(key, title)| {
-            if title != &flow.name {
-                return None;
-            }
-            let details = self.prefs.copies.get(key)?;
-            let text = fs::read_to_string(self.path_for(key).ok()?).ok()?;
-            let candidate = Workflow::from_text(&text).ok()?;
-            (candidate.definition() == flow.definition()).then_some(details)
-        })
+    // A matching definition alone cannot distinguish two independent copies.
+    fn recording_copy(&self, key: &str, flow: &Workflow) -> Option<&CopyDetails> {
+        let details = self.prefs.copies.get(key)?;
+        let text = fs::read_to_string(self.path_for(key).ok()?).ok()?;
+        let candidate = Workflow::from_text(&text).ok()?;
+        (candidate.definition() == flow.definition()).then_some(details)
     }
 
     /// Called at run replacement, never in a render pass.
-    pub fn recording_faces(&self, flow: &Workflow) -> HashMap<String, usize> {
-        let fingerprint = orbita::settings::digest(flow.definition());
-        let saved = self.recording_copy(flow);
+    pub fn recording_faces(&self, flow: &Workflow, key: Option<&str>) -> HashMap<String, usize> {
+        if let Some(key) = key
+            && let Some(saved) = self.recording_copy(key, flow)
+        {
+            return Self::resolve_faces(flow, Some(saved), key);
+        }
+        Self::resolve_faces(flow, None, &orbita::settings::digest(flow.definition()))
+    }
+
+    fn resolve_faces(
+        flow: &Workflow,
+        saved: Option<&CopyDetails>,
+        fingerprint: &str,
+    ) -> HashMap<String, usize> {
         let mut faces: HashMap<_, _> = flow
             .roles
             .iter()
@@ -474,7 +538,7 @@ impl Library {
         }
         for role in &flow.roles {
             faces.entry(role.id.clone()).or_insert_with(|| {
-                let start = Self::fallback_face(&fingerprint, &role.id);
+                let start = Self::fallback_face(fingerprint, &role.id);
                 let face = (0..avatars::COUNT)
                     .map(|i| (start + i) % avatars::COUNT)
                     .find(|&i| !used[i])
@@ -499,19 +563,38 @@ impl Library {
     }
 
     pub fn face(&self, id: &str) -> usize {
-        if let Some(&index) = self
-            .active()
-            .and_then(|key| self.prefs.copies.get(key))
-            .and_then(|details| details.faces.get(id))
-            .filter(|&&i| i < avatars::COUNT)
-        {
-            return index;
-        }
-        Self::fallback_face(self.active().unwrap_or_default(), id)
+        self.copy_face(self.active().unwrap_or_default(), id)
     }
 
-    pub fn begin_team_save(&self) -> Result<LibraryWrite> {
+    pub fn copy_face(&self, key: &str, id: &str) -> usize {
+        self.prefs
+            .copies
+            .get(key)
+            .and_then(|copy| copy.faces.get(id))
+            .copied()
+            .filter(|&i| i < avatars::COUNT)
+            .unwrap_or_else(|| Self::fallback_face(key, id))
+    }
+
+    pub fn team_face(&self, thread: &str, team: &serde_json::Value, id: &str) -> usize {
+        if team["library"] == true {
+            return Self::fallback_face("library", id);
+        }
+        let digest = team["digest"].as_str().unwrap_or(thread);
+        let source = self
+            .project()
+            .and_then(|dir| self.prefs.chat_templates.get(dir))
+            .and_then(|links| links.get(thread))
+            .filter(|link| link.digest == digest);
+        match source {
+            Some(link) => self.copy_face(&link.key, id),
+            None => Self::fallback_face(digest, id),
+        }
+    }
+
+    pub fn begin_team_save(&self, template: Option<String>) -> Result<LibraryWrite> {
         let guard = LibraryWrite {
+            template,
             _lock: lock_folder(&self.root)?,
         };
         self.ensure_current()?;
@@ -530,6 +613,7 @@ impl Library {
 
     fn persist(&mut self, prefs: Preferences) -> Result<()> {
         let guard = LibraryWrite {
+            template: None,
             _lock: lock_folder(&self.root)?,
         };
         self.persist_locked(prefs, guard)

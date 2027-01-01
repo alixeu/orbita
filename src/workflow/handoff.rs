@@ -12,25 +12,79 @@ use crate::progress::task_progress;
 use crate::store::{Db, Store, Task, TaskMode, damaged_row, is_database_error};
 use crate::{Runtime, state, string, workspace};
 
+#[derive(Clone, PartialEq)]
+pub struct SavedCopy {
+    key: uuid::Uuid,
+    digest: String,
+}
+
+impl SavedCopy {
+    pub fn checked(key: &str, snapshot: &Value) -> Result<Self> {
+        let id = uuid::Uuid::parse_str(key)?;
+        ensure!(id.to_string() == key, "Invalid template ID.");
+        Ok(Self {
+            key: id,
+            digest: string(snapshot, "digest")?.to_owned(),
+        })
+    }
+
+    pub fn at<'a>(&'a self, path: &'a Path) -> Selection<'a> {
+        Selection {
+            path,
+            copy: Some(self),
+        }
+    }
+}
+
+/// The file supplies executable content. Only the host knows which saved copy
+/// was selected, since the file can be a temporary export of that copy.
+#[derive(Clone, Copy)]
+pub struct Selection<'a> {
+    pub(super) path: &'a Path,
+    copy: Option<&'a SavedCopy>,
+}
+
+impl<'a, P: AsRef<Path> + ?Sized> From<&'a P> for Selection<'a> {
+    fn from(path: &'a P) -> Self {
+        Self {
+            path: path.as_ref(),
+            copy: None,
+        }
+    }
+}
+
+impl Selection<'_> {
+    pub(super) fn template_id(self, snapshot: &Value) -> Result<Option<Value>> {
+        let Some(copy) = self.copy else {
+            return Ok(None);
+        };
+        ensure!(
+            snapshot["digest"] == copy.digest,
+            "Workflow changed after preflight."
+        );
+        Ok(Some(json!(copy.key.to_string())))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Intent<'a> {
     Legacy,
     Request(&'a str),
-    Todo(&'a Value),
+    Todo(&'a Value, Option<(&'a str, i64)>),
 }
 
 impl Runtime {
     /// Retry one confirmed launch without merging independent confirmations.
-    pub fn start_workflow_request(
+    pub fn start_workflow_request<'a>(
         &self,
-        path: &Path,
+        path: impl Into<Selection<'a>>,
         brief: &str,
         require_publication: bool,
         request_id: &str,
     ) -> Result<Task> {
         ensure!(!request_id.trim().is_empty(), "Empty workflow request ID.");
         self.enqueue_workflow(
-            path,
+            path.into(),
             brief,
             require_publication,
             None,
@@ -44,7 +98,13 @@ impl Runtime {
         brief: &str,
         require_publication: bool,
     ) -> Result<Task> {
-        self.enqueue_workflow(path, brief, require_publication, None, Intent::Legacy)
+        self.enqueue_workflow(
+            path.into(),
+            brief,
+            require_publication,
+            None,
+            Intent::Legacy,
+        )
     }
 
     /// Resolve prompts and check project admission without creating a task or workspace.
@@ -109,13 +169,14 @@ impl Runtime {
 
     fn enqueue_workflow(
         &self,
-        path: &Path,
+        selection: Selection<'_>,
         brief: &str,
         require_publication: bool,
         source: Option<(&str, &str)>,
         intent: Intent<'_>,
     ) -> Result<Task> {
-        let (snapshot, mode) = self.freeze_workflow(path, require_publication)?;
+        let (snapshot, mode) = self.freeze_workflow(selection.path, require_publication)?;
+        let template_id = selection.template_id(&snapshot)?;
         let spec = mode.spec_from_text(brief)?;
         let source_thread = source.map(|(thread, _)| thread);
         let binding = source.map(|(thread, dir)| {
@@ -127,7 +188,7 @@ impl Runtime {
         let identity = match intent {
             Intent::Legacy => None,
             Intent::Request(id) => Some(json!(["request", self.project_id, id])),
-            Intent::Todo(item) => Some(json!(["todo", binding, item])),
+            Intent::Todo(item, _) => Some(json!(["todo", binding, item])),
         };
         let key = identity.map(|v| format!("workflow_request:{}", crate::settings::digest(&v)));
         let contract =
@@ -135,7 +196,12 @@ impl Runtime {
         let (task, created) = self.store.write(|db| {
             if let Some(key) = &key {
                 let receipt = db.meta(key)?;
-                if !receipt.is_null() {
+                if receipt.is_null() {
+                    ensure!(
+                        !matches!(intent, Intent::Todo(_, Some(_))),
+                        "Missing original task for retry."
+                    );
+                } else {
                     let task = db.get(string(&receipt, "task_id")?)?;
                     let original = db.meta(&format!("workflow_intent:{}", task.id))?;
                     ensure!(
@@ -152,14 +218,30 @@ impl Runtime {
                             "Workflow source changed."
                         );
                     }
-                    if let Intent::Todo(item) = intent {
+                    let retry = if let Intent::Todo(item, expected) = intent {
                         ensure!(
                             original["todo"] == *item && original["contract"].is_string(),
                             "Invalid todo binding."
                         );
-                    }
-                    let retry = matches!(intent, Intent::Todo(_))
-                        && matches!(task.phase.as_str(), "cancelled" | "failed" | "blocked");
+                        let retryable =
+                            matches!(task.phase.as_str(), "cancelled" | "failed" | "blocked");
+                        if retryable {
+                            ensure!(
+                                expected == Some((task.id.as_str(), task.revision)),
+                                "任务已变化，请刷新事项后重新派单。原任务 {}。",
+                                task.id
+                            );
+                        } else if let Some(previous) = expected {
+                            // Only replay the exact retry that produced this attempt.
+                            ensure!(
+                                original["retry_of"] == json!(previous),
+                                "重派来源已变化，请刷新事项。"
+                            );
+                        }
+                        retryable
+                    } else {
+                        false
+                    };
                     if retry {
                         if let Some(hold) = todo_retry_hold(db, &task)? {
                             let reason = match hold {
@@ -172,6 +254,7 @@ impl Runtime {
                     } else {
                         ensure!(
                             receipt["contract"] == contract
+                                && task.data.get("workflow_template_id") == template_id.as_ref()
                                 && task.mode == mode
                                 && task.workflow_definition()? == &snapshot["definition"]
                                 && task.data["agent_workflow_digest"] == snapshot["digest"]
@@ -188,6 +271,7 @@ impl Runtime {
                 mode,
                 &snapshot,
                 source_thread,
+                template_id.as_ref(),
                 require_publication,
             )? {
                 publication::require_destination(self, &task)?;
@@ -200,6 +284,9 @@ impl Runtime {
                 return Ok((task, false));
             }
             let mut data = json!({"agent_workflow": snapshot});
+            if let Some(id) = template_id {
+                data["workflow_template_id"] = id;
+            }
             if let Some(thread) = source_thread {
                 data["workflow_source_thread"] = json!(thread);
             }
@@ -212,8 +299,11 @@ impl Runtime {
                 // Root data can be rebuilt during revision and brainstorming admission.
                 // Keep the original intent independent of the mutable task body.
                 let mut original = json!({"key":key,"contract":contract});
-                if let Intent::Todo(item) = intent {
+                if let Intent::Todo(item, expected) = intent {
                     original["todo"] = item.clone();
+                    if let Some(previous) = expected {
+                        original["retry_of"] = json!(previous);
+                    }
                 }
                 db.set_meta(&format!("workflow_intent:{}", task.id), &original)?;
                 db.set_meta(key, &json!({"task_id":task.id,"contract":contract}))?;
@@ -264,11 +354,11 @@ fn launch_in(
     .map(|(_, receipt)| receipt)
 }
 
-pub(super) fn launch(
+pub(super) fn launch<'a>(
     repo: &Path,
     source_thread: &str,
     brief: &str,
-    path: &Path,
+    path: impl Into<Selection<'a>>,
     require_publication: bool,
     home: &Path,
     before_enqueue: impl FnOnce(&Runtime) -> Result<()>,
@@ -286,11 +376,11 @@ pub(super) fn launch(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn launch_intent(
+pub(super) fn launch_intent<'a>(
     repo: &Path,
     source_thread: &str,
     brief: &str,
-    path: &Path,
+    path: impl Into<Selection<'a>>,
     require_publication: bool,
     home: &Path,
     intent: Intent<'_>,
@@ -314,7 +404,7 @@ pub(super) fn launch_intent(
     );
     before_enqueue(&rt)?;
     let task = rt.enqueue_workflow(
-        path,
+        path.into(),
         brief,
         require_publication,
         Some((source_thread, dir)),
@@ -334,6 +424,34 @@ fn source_binding(db: &Db<'_>, id: &str) -> Result<Value> {
         "Missing or ambiguous workflow handoff."
     );
     Ok(bindings.remove(0))
+}
+
+impl Runtime {
+    /// Return a navigation hint for a root loaded in this read transaction.
+    /// Opening the chat still requires a matching task receipt in that chat.
+    pub fn workflow_source_thread_in(&self, db: &Db<'_>, task: &Task) -> Result<Option<String>> {
+        let Some(thread) = task
+            .data
+            .get("workflow_source_thread")
+            .and_then(Value::as_str)
+        else {
+            return Ok(None);
+        };
+        if task.source != "local" || task.parent_id.is_some() || !crate::valid_id(thread) {
+            return Ok(None);
+        }
+        let binding = source_binding(db, &task.id)?;
+        let dir = Path::new(string(&binding, "source_dir")?);
+        Ok((db.directory == self.store.directory
+            && db.meta("project_root")? == json!(self.root)
+            && binding["project_id"] == self.project_id
+            && binding["source_thread"] == thread
+            && dir.strip_prefix(&self.root).is_ok_and(|path| {
+                path.components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+            }))
+        .then(|| thread.to_owned()))
+    }
 }
 
 /// Only an explicit thread_read may cross back into the originating chat.
@@ -404,10 +522,6 @@ fn chat_store(home: &Path, dir: &str) -> Result<Store> {
     Ok(Store::at(&directory))
 }
 
-pub(super) fn updates(repo: &Path, source_thread: &str) -> Result<Vec<Value>> {
-    updates_in(repo, source_thread, &state::home()?)
-}
-
 pub(super) fn updates_in(repo: &Path, source_thread: &str, home: &Path) -> Result<Vec<Value>> {
     project_updates(repo, source_thread, home, |db, ids| {
         Ok(ids
@@ -438,7 +552,7 @@ pub(super) fn todo_updates_in(repo: &Path, source_thread: &str, home: &Path) -> 
             };
             // A broken work state can prevent Task construction. Only the
             // verified link and indexed cancellation evidence remain usable.
-            let (phase, hold) = match db.get(&id) {
+            let (phase, revision, hold, reason) = match db.get(&id) {
                 Ok(task) => {
                     let hold = if valid_contract {
                         match todo_retry_hold(db, &task) {
@@ -451,7 +565,19 @@ pub(super) fn todo_updates_in(repo: &Path, source_thread: &str, home: &Path) -> 
                     } else {
                         Some(RetryHold::Unavailable)
                     };
-                    (task.phase, hold)
+                    // Block details can contain arbitrary model and command output.
+                    let reason = match task.phase.as_str() {
+                        "cancelled" => Some("工作流已停止"),
+                        "failed" | "blocked" => Some(match task.data["block"]["reason"].as_str() {
+                            Some("task_budget") => "任务额度已用尽",
+                            Some("action_limit") => "已达到操作次数上限",
+                            Some("repair_limit") => "已达到修复次数上限",
+                            Some("check_environment_unavailable") => "检查环境不可用",
+                            _ => "请打开原任务查看详情",
+                        }),
+                        _ => None,
+                    };
+                    (task.phase, task.revision, hold, reason)
                 }
                 Err(error) if damaged_row(&error) => {
                     let (phase, revision): (String, i64) = db.query_row(
@@ -461,11 +587,11 @@ pub(super) fn todo_updates_in(repo: &Path, source_thread: &str, home: &Path) -> 
                     )?;
                     let hold =
                         stop_hold(db, &id, &phase, revision)?.or(Some(RetryHold::Unavailable));
-                    (phase, hold)
+                    (phase, revision, hold, None)
                 }
                 Err(error) => return Err(error),
             };
-            links.push(json!({"task_id":id,"todo":item,"phase":phase,"retry_hold":hold}));
+            links.push(json!({"task_id":id,"todo":item,"phase":phase,"revision":revision,"retry_hold":hold,"reason":reason}));
         }
         Ok(links)
     })
@@ -604,7 +730,9 @@ fn update(db: &Db<'_>, id: &str, source_thread: &str) -> Result<Value> {
     );
     let decision = current_decision(db, &task)?;
     let mut receipt = json!({
-        "task_id": task.id, "thread_id": task.id, "source_thread": source_thread,
+        "task_id": task.id,
+        "thread_id": super::threads::task_session(db, &task)?.as_deref().unwrap_or(&task.id),
+        "source_thread": source_thread,
         "workflow": definition["name"], "entry": definition["entry"],
         "phase": task.phase, "revision": task.revision, "version": task.data["work_version"],
         "progress": task_progress(&task, None).snapshot(), "decision": decision,

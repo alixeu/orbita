@@ -6,15 +6,13 @@ pub(super) const TITLES: [&str; 3] = ["兼容性报告", "修复登录", "发布
 
 pub(super) struct Example {
     pub index: usize,
-    changed: bool,
     diagram: Result<Diagram>,
 }
 
 impl Example {
-    pub fn new(index: usize, changed: bool) -> Self {
+    pub fn new(index: usize) -> Self {
         Self {
             index,
-            changed,
             diagram: Diagram::new(studio::PRESETS[index]),
         }
     }
@@ -26,17 +24,11 @@ impl Example {
                 return label(format!("无法预览示例 · {error:#}"), BODY, p.warn).into_any_element();
             }
         };
-        // The shell already animates the page on arrival. Only transition the
-        // diagram when the selected example changes, leaving the input in place.
-        if self.changed {
-            motion::enter(
-                diagram,
-                ("starter-example", self.index),
-                motion::Entrance::Content,
-            )
-        } else {
-            diagram.into_any_element()
-        }
+        motion::enter(
+            diagram,
+            ("starter-example", self.index),
+            motion::Entrance::Content,
+        )
     }
 }
 

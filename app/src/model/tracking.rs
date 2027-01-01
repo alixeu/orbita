@@ -244,7 +244,17 @@ impl Model {
                 );
                 self.load_events(Some((revision, event)))?;
             }
-            Command::Back => self.close_document()?,
+            Command::Back => {
+                if self.page == Page::Agent
+                    && self
+                        .viewer()
+                        .is_some_and(|viewer| viewer.documents.len() == 1)
+                {
+                    self.close_agent()?;
+                } else {
+                    self.close_document()?;
+                }
+            }
             Command::ConfirmAnswer(id) => {
                 ensure!(
                     self.page == Page::Run

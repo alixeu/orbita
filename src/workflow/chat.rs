@@ -12,6 +12,8 @@ use super::{decision, handoff, sample};
 use crate::store::{Db, Store, Task, private_directory};
 use crate::{id, now, string};
 
+mod activity;
+pub use activity::latest_messages;
 mod calls;
 mod driver;
 pub use driver::stream::{ChatBatch, ChatControl, ChatOutcome, ChatStream, stream_pair};
@@ -293,25 +295,47 @@ impl Thread {
         self.related(db, target)
     }
 
+    fn delegation_title(&self, db: &Db<'_>) -> Result<Option<String>> {
+        let Some(id) = &self.task_id else {
+            return Ok(None);
+        };
+        Ok(db.scalar(
+            "SELECT json_extract(spec,'$.title') FROM tasks WHERE id=?",
+            [id],
+        )?)
+    }
+
     fn list(&self, db: &Db<'_>, args: &Value) -> Result<Value> {
         let (offset, limit) = page(args)?;
-        let mut ids: Vec<String> = db.column(
-            "SELECT substr(key,length('chat_thread:')+1) FROM metadata
+        let mut matches = db.rows(
+            "SELECT substr(key,length('chat_thread:')+1), json_extract(t.spec,'$.title')
+             FROM metadata LEFT JOIN tasks t ON t.id=json_extract(value,'$.task_id')
+                AND t.source='chat' AND json_extract(t.data,'$.thread_id')=json_extract(value,'$.thread_id')
              WHERE key GLOB 'chat_thread:*' AND json_extract(value,'$.owner')=?6
              AND (?1 IS NULL OR json_extract(value,'$.member.id')=?1)
              AND (?2 IS NULL OR json_extract(value,'$.task_id')=?2)
-             AND (?3 IS NULL OR instr(key,?3)>0 OR EXISTS (SELECT 1 FROM events WHERE kind='chat_message'
+             AND (?3 IS NULL OR instr(key,?3)>0
+                OR instr(lower(json_extract(t.spec,'$.title')),lower(?3))>0
+                OR EXISTS (SELECT 1 FROM events WHERE kind='chat_message'
                 AND json_extract(data,'$.thread_id')=json_extract(value,'$.thread_id')
                 AND instr(lower(json_extract(data,'$.text')),lower(?3))>0))
              ORDER BY key LIMIT ?4 OFFSET ?5",
-            params![args["role"].as_str(), args["task_id"].as_str(), args["query"].as_str(), limit+1, offset, self.owner],
+            params![
+                args["role"].as_str(),
+                args["task_id"].as_str(),
+                args["query"].as_str(),
+                limit + 1,
+                offset,
+                self.owner
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )?;
-        let next = (ids.len() > limit as usize).then(|| offset + limit);
-        ids.truncate(limit as usize);
-        let mut rows = Vec::with_capacity(ids.len());
-        for id in ids {
+        let next = (matches.len() > limit as usize).then(|| offset + limit);
+        matches.truncate(limit as usize);
+        let mut rows = Vec::with_capacity(matches.len());
+        for (id, title) in matches {
             let other = self.related(db, &id)?;
-            rows.push(json!({"thread_id":id,"task_id":other.task_id,
+            rows.push(json!({"thread_id":id,"task_id":other.task_id,"title":title,
                 "role":other.member.map(|member|member.id),"model":other.model,"run_id":other.last_run}));
         }
         Ok(json!({"threads":rows,"next_offset":next}))
@@ -321,7 +345,8 @@ impl Thread {
         let other = self.resolve(db, text(args, "thread_id")?)?;
         let target = &other.thread_id;
         let view = text(args, "view")?;
-        let mut response = json!({"thread_id":target,"view":view,"task_id":other.task_id});
+        let mut response = json!({"thread_id":target,"view":view,"task_id":other.task_id,
+            "title":other.delegation_title(db)?});
         match view {
             "messages" => {
                 let (offset, limit) = page(args)?;
@@ -598,6 +623,24 @@ impl Thread {
     }
 }
 
+/// Recognize only the generated first line of a linked workflow brief.
+/// A matching string typed into an ordinary chat is still user text.
+pub fn workflow_reply_quote<'a>(
+    thread: &str,
+    handoff: bool,
+    text: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    if !handoff {
+        return None;
+    }
+    let (heading, body) = text.split_once('\n')?;
+    let (source, message) = heading
+        .strip_prefix("# Quoted reply · ")?
+        .split_once(" · ")?;
+    (source == thread && crate::valid_id(message) && !body.trim().is_empty())
+        .then_some((message, body))
+}
+
 /// Read the selected ordinary chat or one of its assistants without waking Pi,
 /// recovering interrupted runs or creating a store.
 pub fn source_history(repo: &Path, root: &str, source: &str) -> Result<Value> {
@@ -605,14 +648,59 @@ pub fn source_history(repo: &Path, root: &str, source: &str) -> Result<Value> {
 }
 
 fn source_history_in(repo: &Path, home: &Path, root: &str, source: &str) -> Result<Value> {
-    let (_, store) = existing_chat_store(repo, home)?;
-    store.read(|db| {
-        if source == root {
-            return history(db, root);
+    let (repo, store) = existing_chat_store(repo, home)?;
+    if source != root {
+        return store.read(|db| {
+            let assistant = Thread::root(db, root)?.related(db, source)?;
+            display_history(db, assistant)
+        });
+    }
+    let snapshot = store.read(|db| root_snapshot(db, root))?;
+    Ok(project_history(&repo, home, root, snapshot))
+}
+
+fn root_snapshot(db: &Db<'_>, root: &str) -> Result<(Value, bool)> {
+    let view = history(db, root)?;
+    Ok((view, db.meta(&format!("chat_handoff:{root}"))? == true))
+}
+
+// Read the project only after the chat transaction closes. A failed queue
+// refresh must not turn a committed team edit or delivered message into a retry.
+fn project_history(
+    repo: &Path,
+    home: &Path,
+    root: &str,
+    (mut view, linked): (Value, bool),
+) -> Value {
+    if !linked {
+        return view;
+    }
+    let updates = match handoff::updates_in(repo, root, home) {
+        Ok(updates) => updates,
+        Err(error) => {
+            view["workflow_error"] = json!(crate::redact(&format!("{error:#}")));
+            Vec::new()
         }
-        let assistant = Thread::root(db, root)?.related(db, source)?;
-        display_history(db, assistant)
-    })
+    };
+    let phases: std::collections::HashMap<_, _> = updates
+        .iter()
+        .filter_map(|update| Some((update["task_id"].as_str()?, update["phase"].as_str()?)))
+        .collect();
+    for link in view["related_workflows"].as_array_mut().unwrap() {
+        link["phase"] = json!(link["task_id"].as_str().and_then(|id| phases.get(id)));
+    }
+    for update in updates {
+        let item = &update["todo"];
+        if update["phase"] == "done"
+            && let Some(index) = item["index"].as_u64()
+            && view["todo_boundaries"][index as usize] == item["boundary"]
+            && let Some(row) = view["plan"].get_mut(index as usize)
+            && row["step"] == item["step"]
+        {
+            row["status"] = json!("completed");
+        }
+    }
+    view
 }
 
 pub(crate) fn history(db: &Db<'_>, thread_id: &str) -> Result<Value> {
@@ -764,9 +852,12 @@ fn display_history(db: &Db<'_>, thread: Thread) -> Result<Value> {
     let mut output = json!({"thread_id":thread_id,"session_id":thread_id,"model":thread.model,
         "run_id":thread.last_run,"reported_model":last["model"],"thinking":last["thinking"],
         "usage":last["usage"],
+        "todo_boundaries":todo::boundaries(db, &thread)?,
         "plan":todo::effective_plan(db, &thread)?,"version":thread.version});
     output["work"] = Value::Object(work);
-    if thread.task_id.is_some() {
+    if let Some(id) = &thread.task_id {
+        output["task_id"] = json!(id);
+        output["title"] = json!(thread.delegation_title(db)?);
         output["messages"] = Value::Array(messages);
         return Ok(output);
     }
@@ -839,6 +930,7 @@ type Invoke = fn(
 
 struct Chat {
     repo: PathBuf,
+    home: PathBuf,
     store: Store,
     invoke: Invoke,
 }
@@ -870,9 +962,15 @@ impl Chat {
         private_directory(&store.directory.join("sessions"))?;
         Ok(Self {
             repo,
+            home: home.to_owned(),
             store,
             invoke: rpc::run_chat,
         })
+    }
+
+    fn projected_history(&self, thread: &str) -> Result<Value> {
+        let snapshot = self.store.read(|db| root_snapshot(db, thread))?;
+        Ok(project_history(&self.repo, &self.home, thread, snapshot))
     }
 
     fn record_updates(&self, thread: &str, updates: Vec<Value>, field: &str) -> Result<Vec<Value>> {
@@ -927,11 +1025,11 @@ pub fn launch_with_publication(
 
 /// Check the admitting runtime before recording the handoff. Return that same
 /// runtime so callers can read the task without resolving the project again.
-pub fn launch_with_admission(
+pub fn launch_with_admission<'a>(
     repo: &Path,
     thread: &str,
     brief: &str,
-    path: &Path,
+    path: impl Into<handoff::Selection<'a>>,
     require_publication: bool,
     check: impl FnOnce(&crate::Runtime) -> Result<()>,
 ) -> Result<(crate::Runtime, Value)> {
@@ -939,6 +1037,7 @@ pub fn launch_with_admission(
     let home = crate::state::home()?;
     let chat = Chat::open_in(repo, &home)?;
     let _guard = chat.store.lock(thread)?;
+    let path = path.into();
     let (rt, task) = handoff::launch(
         &chat.repo,
         thread,
@@ -954,7 +1053,7 @@ pub fn launch_with_admission(
                 state.event(
                     db,
                     "chat_message",
-                    json!({"role":"user","message_id":id(),"text":brief,"workflow":path}),
+                    json!({"role":"user","message_id":id(),"text":brief,"workflow":path.path}),
                 )
             })
         },

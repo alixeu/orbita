@@ -24,7 +24,7 @@ impl Desktop {
         let name = self.field(NAME, "角色名称", false, w, cx);
         let desc = self.inspector_field(
             DESC,
-            "角色职责 · 给其他角色看",
+            "角色职责",
             "用一句话说明什么时候需要这个角色",
             false,
             w,
@@ -58,10 +58,93 @@ impl Desktop {
         if !web {
             form = form.child(self_calls(&s.role, p, cx));
         }
+        let mut title = row().gap_2().child(heading("角色提示词", p).flex_1());
+        if s.localized() {
+            title = title.child(btn("prompt-original", "显示原文", C::Original, p, cx));
+        }
+        title = title.child(
+            button("role-mention", "@ 引用角色", p, false).on_click(cx.listener(
+                |this, _, w, cx| {
+                    let cmd = this
+                        .field_selection(PROMPT, cx)
+                        .map_or(C::Mention, |r| C::MentionAt(r.start, r.end));
+                    this.dispatch(action(cmd), w, cx);
+                },
+            )),
+        );
+        form = form
+            .child(divider(p))
+            .child(col().gap_1().child(title).child(prompt).child(note(
+                if web {
+                    "公开检索回合不发起委派。"
+                } else if s.role["tools"].is_object()
+                    && s.role["tools"].get("delegate_task").is_none()
+                {
+                    "当前未选 delegate_task，@ 引用不会启用主动委派。"
+                } else {
+                    "用 @ 引用角色，说明何时委派。"
+                },
+                p,
+            )));
+        let references = studio::reference_spans(self.model.value(PROMPT));
+        if !references.is_empty() {
+            let d = self.model.studio.design().unwrap();
+            let mut tokens = row().gap_1().flex_wrap();
+            for (offset, target) in references {
+                tokens = tokens.child(
+                    click(
+                        format!("token-{offset}"),
+                        p,
+                        C::RemoveToken(offset, target.clone()),
+                        cx,
+                    )
+                    .aria_label(format!("移除对 @{target} 的引用"))
+                    .bg(p.control)
+                    .when(d.role(&target).is_object(), |el| {
+                        el.child(avatar(d.face(&target), 18.))
+                    })
+                    .child(
+                        note(format!("@{}", d.label(&target)), p)
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(glyph("x", 13., p.muted)),
+                );
+            }
+            form = form.child(tokens);
+        }
+        form = form.child(
+            click("show-prompt", p, C::Full, cx)
+                .aria_expanded(s.full)
+                .child(glyph(
+                    if s.full {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    15.,
+                    p.faint,
+                ))
+                .child(heading("预览完整提示词", p)),
+        );
+        if s.full {
+            form = form.child(enter(
+                label(self.model.inspector_prompt(), BODY, p.ink),
+                "role-prompt-preview",
+                Entrance::Row,
+            ));
+        }
         let d = self.model.studio.design().unwrap();
-        let mut advanced = col().gap(px(2.)).child(
+        let model = self.model.value(MODEL).trim();
+        let summary = role_model(model, s.role["thinking"].as_str());
+        form = form.child(
             click("role-advanced", p, C::Advanced, cx)
+                .w_full()
+                .aria_label(format!("{summary} · 设置模型、思考强度、能力与入口"))
                 .aria_expanded(s.advanced)
+                .child(glyph("settings", 15., p.muted))
+                .child(heading(summary, p).flex_1().min_w_0())
+                .child(note("能力与入口", p).flex_none())
                 .child(glyph(
                     if s.advanced {
                         "chevron-down"
@@ -70,32 +153,8 @@ impl Desktop {
                     },
                     15.,
                     p.faint,
-                ))
-                .child(heading("模型、能力与入口设置", p)),
+                )),
         );
-        if !s.advanced {
-            let model = self.model.value(MODEL);
-            let profile = self.model.editing.models.get(model).map(String::as_str);
-            advanced = advanced.child(
-                note(
-                    if model.is_empty() {
-                        "跟随项目模型与思考强度".to_string()
-                    } else if let Some(profile) = profile {
-                        format!("{model} · {profile}")
-                    } else {
-                        model.to_owned()
-                    },
-                    p,
-                )
-                .pl(px(32.)),
-            );
-        }
-        if !s.advanced
-            && let Some(level) = s.role["thinking"].as_str()
-        {
-            advanced = advanced.child(note(format!("思考强度 · {level}"), p).pl(px(32.)));
-        }
-        form = form.child(advanced);
         if s.advanced {
             let new = s.new;
             let mut more = block();
@@ -155,6 +214,14 @@ impl Desktop {
                 ));
             }
             more = more.child(heading("思考强度", p)).child(options);
+            if level.is_none()
+                && let Some(warning) = self
+                    .model
+                    .editing
+                    .inheritance_warning(self.model.value(MODEL).trim())
+            {
+                more = more.child(note(warning, p));
+            }
             if let Some(value) = level.filter(|value| !levels.iter().any(|v| v == value)) {
                 more = more.child(note(format!("当前值 · {value}（尚未确认模型支持）"), p));
             }
@@ -172,15 +239,27 @@ impl Desktop {
             if !self.model.editing.role_status().is_empty() {
                 more = more.child(note(self.model.editing.role_status().to_owned(), p));
             }
+            if self.model.library.project().is_some() {
+                more = more.child(self.model_authorization(cx));
+                let selected = self.model.value(MODEL).trim();
+                if !selected.is_empty() && !self.model.editing.models.contains_key(selected) {
+                    more = more.child(note(
+                        "请读取项目模型并授权当前模型，或选择继承项目默认。",
+                        p,
+                    ));
+                }
+            }
             more = more.child(choice(
                 "role-follow-project",
-                "跟随项目模型与思考强度",
+                "继承项目默认",
                 self.model.value(MODEL).is_empty(),
                 C::Model(String::new()),
                 p,
                 cx,
             ));
-            if let Some(catalog) = self.model.editing.role_catalog() {
+            if self.model.library.project().is_none()
+                && let Some(catalog) = self.model.editing.role_catalog()
+            {
                 for key in catalog
                     .keys()
                     .filter(|key| !self.model.editing.models.contains_key(*key))
@@ -208,77 +287,6 @@ impl Desktop {
             }
             more = more.child(divider(p)).child(self.role_tools(cx));
             form = form.child(enter(more, "role-model-options", Entrance::Row));
-        }
-        let s = &self.model.studio.inspector;
-        let mut title = row()
-            .gap_2()
-            .child(heading("角色提示词 · 给本人看", p).flex_1());
-        if s.localized() {
-            title = title.child(btn("prompt-original", "显示原文", C::Original, p, cx));
-        }
-        title = title.child(
-            button("role-mention", "@ 引用角色", p, false).on_click(cx.listener(
-                |this, _, w, cx| {
-                    let cmd = this
-                        .field_selection(PROMPT, cx)
-                        .map_or(C::Mention, |r| C::MentionAt(r.start, r.end));
-                    this.dispatch(action(cmd), w, cx);
-                },
-            )),
-        );
-        form = form
-            .child(divider(p))
-            .child(col().gap_1().child(title).child(prompt).child(note(
-                if web {
-                    "公开检索回合不发起委派。"
-                } else if s.role["tools"].is_object()
-                    && s.role["tools"].get("delegate_task").is_none()
-                {
-                    "当前未选 delegate_task，@ 引用不会启用主动委派。"
-                } else {
-                    "可用 @ 引用工作流中的任意角色，说明何时委派。"
-                },
-                p,
-            )));
-        let references = studio::reference_spans(self.model.value(PROMPT));
-        if !references.is_empty() {
-            let mut tokens = row().gap_1().flex_wrap();
-            for (offset, target) in references {
-                tokens = tokens.child(
-                    click(
-                        format!("token-{offset}"),
-                        p,
-                        C::RemoveToken(offset, target.clone()),
-                        cx,
-                    )
-                    .aria_label(format!("移除对 @{target} 的引用"))
-                    .bg(p.control)
-                    .child(note(format!("@{target}"), p).min_w_0().truncate())
-                    .child(glyph("x", 13., p.muted)),
-                );
-            }
-            form = form.child(tokens);
-        }
-        form = form.child(
-            click("show-prompt", p, C::Full, cx)
-                .aria_expanded(s.full)
-                .child(glyph(
-                    if s.full {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    },
-                    15.,
-                    p.faint,
-                ))
-                .child(heading("预览完整提示词", p)),
-        );
-        if s.full {
-            form = form.child(enter(
-                label(self.model.inspector_prompt(), BODY, p.ink),
-                "role-prompt-preview",
-                Entrance::Row,
-            ));
         }
 
         form
@@ -383,14 +391,17 @@ impl Desktop {
             for from in targets.iter().filter(|id| *id != current && !d.is_web(id)) {
                 any = true;
                 let selected = d.prefers(from, current) != s.incoming_changes.contains(from);
-                incoming = incoming.child(choice(
-                    format!("incoming-{from}"),
-                    format!("{} · @{from}", d.label(from)),
-                    selected,
-                    C::Incoming(from.clone()),
-                    p,
-                    cx,
-                ));
+                incoming = incoming.child(
+                    choice(
+                        format!("incoming-{from}"),
+                        format!("{} · @{from}", d.label(from)),
+                        selected,
+                        C::Incoming(from.clone()),
+                        p,
+                        cx,
+                    )
+                    .child(avatar(d.face(from), 18.)),
+                );
             }
             if any {
                 form = form

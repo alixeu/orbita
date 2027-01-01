@@ -79,7 +79,7 @@ fn disclosure(id: &'static str, title: &'static str, collapsed: bool, p: Palette
 }
 
 impl Desktop {
-    fn library_rules(&self, id: &str, cx: &Context<Self>) -> Div {
+    fn library_rules(&self, d: &Design, id: &str, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let open = self.model.studio.show_library_hooks;
         let mut view = block().child(
@@ -116,20 +116,29 @@ impl Desktop {
             let target = id.to_owned();
             let hook = item.clone();
             let title = format!("{} · {scope}", item.name);
-            let mut details = vec![event.clone()];
-            for field in ["tool", "handler", "target", "recipient"] {
-                if let Some(value) = rule[field].as_str() {
-                    details.push(format!("{field} {value}"));
-                }
+            let mut details = vec![
+                Event::ALL
+                    .into_iter()
+                    .find(|e| e.name() == event)
+                    .map(crate::desktop::rules::event_name)
+                    .unwrap_or("未知事件")
+                    .to_owned(),
+            ];
+            if let Some(tool) = rule["tool"].as_str() {
+                details.push(catalog::tool_label(tool));
             }
-            details.push(
-                if rule["async"] == true {
-                    "异步"
-                } else {
-                    "同步"
-                }
-                .into(),
-            );
+            if let Some(handler) = rule["handler"].as_str() {
+                details.push(catalog::action(d, handler));
+            }
+            if let Some(role) = rule["target"].as_str() {
+                details.push(format!("委派给 {}", d.label(role)));
+            }
+            if rule["handler"] == catalog::SEND
+                && let Some(role) = rule["recipient"].as_str()
+            {
+                details.push(format!("发送给 {}", d.label(role)));
+            }
+            details.push(crate::desktop::rules::execution_mode(rule["async"] == true).into());
             view = view.child(
                 menu_option(action_row(format!("reuse-hook-{}", item.id)), p)
                     .aria_label(format!("追加 {title}"))
@@ -213,9 +222,13 @@ impl Desktop {
                     .child(glyph("pencil", 15., p.muted)),
             )
             .child(note(d.caption(&id).to_owned(), p));
-        if let Some(model) = role["model"].as_str() {
-            identity = identity.child(note(format!("模型 · {model}"), p));
-        }
+        identity = identity.child(note(
+            role_model(
+                role["model"].as_str().unwrap_or_default(),
+                role["thinking"].as_str(),
+            ),
+            p,
+        ));
         let reply = d.raw["outcome"] == "reply";
         let summary = if reply {
             "仅回复 · 不使用工具".into()
@@ -368,7 +381,7 @@ impl Desktop {
                     .filter(|h| {
                         (!h.event.global() && h.role == id)
                             || h.handler.strip_prefix("agent:") == Some(id.as_str())
-                            || catalog::raw(d, h)["recipient"] == id.as_str()
+                            || d.hook_recipient(h) == Some(id.as_str())
                             || d.hook_filters(h).any(|peer| peer == id)
                     })
                     .peekable();
@@ -394,8 +407,13 @@ impl Desktop {
                                         .gap_1()
                                         .child(heading(group.name, p).min_w_0().flex_1().truncate())
                                         .child(
-                                            note(if h.asynchronous { "异步" } else { "同步" }, p)
-                                                .flex_none(),
+                                            note(
+                                                crate::desktop::rules::execution_mode(
+                                                    h.asynchronous,
+                                                ),
+                                                p,
+                                            )
+                                            .flex_none(),
                                         ),
                                 )
                                 .children(descriptions),
@@ -425,7 +443,7 @@ impl Desktop {
             .child(targets)
             .child(divider(p))
             .child(hooks)
-            .when(!reply, |panel| panel.child(self.library_rules(&id, cx)))
+            .when(!reply, |panel| panel.child(self.library_rules(d, &id, cx)))
             .child(divider(p))
             .child(export)
             .when(show_delivery, |panel| {

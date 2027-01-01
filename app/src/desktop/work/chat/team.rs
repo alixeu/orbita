@@ -3,10 +3,116 @@ use crate::desktop::collection::{AssetLabel, asset_label};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-// Chat rosters carry no template copy ID. Keep their portraits independent
-// of the workflow currently open in the editor.
-fn portrait(team: &str, role: &str, size: f32) -> AnyElement {
-    avatar(crate::library::Library::fallback_face(team, role), size)
+fn welcome_faces() -> [usize; 5] {
+    const IDS: [&str; 5] = [
+        "portrait-0",
+        "portrait-1",
+        "portrait-2",
+        "portrait-3",
+        "portrait-4",
+    ];
+    let mut used = BTreeSet::new();
+    std::array::from_fn(|index| {
+        let start = crate::library::Library::fallback_face("orbita-welcome", IDS[index]);
+        (0..crate::avatars::COUNT)
+            .map(|offset| (start + offset) % crate::avatars::COUNT)
+            .find(|face| used.insert(*face))
+            .expect("avatar sheet has room for five welcome portraits")
+    })
+}
+
+fn welcome_orbit(p: Palette) -> Div {
+    const PORTRAITS: [(f32, f32, f32); 5] = [
+        (28., 27., 24.),
+        (69., 41., 30.),
+        (110., 23., 36.),
+        (151., 40., 30.),
+        (192., 22., 24.),
+    ];
+    const NODES: [(f32, f32, f32); 5] = [
+        (2., 36., 4.),
+        (68., 8., 3.),
+        (110., 56., 3.),
+        (151., 9., 3.),
+        (218., 31., 4.),
+    ];
+    let lines = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let at = |x, y| bounds.origin + point(px(x), px(y));
+            let mut main = PathBuilder::stroke(px(1.1));
+            main.move_to(at(2., 36.));
+            main.cubic_bezier_to(at(15., 29.), at(19., 27.), at(28., 27.));
+            main.cubic_bezier_to(at(45., 27.), at(53., 41.), at(69., 41.));
+            main.cubic_bezier_to(at(85., 41.), at(94., 23.), at(110., 23.));
+            main.cubic_bezier_to(at(126., 23.), at(135., 40.), at(151., 40.));
+            main.cubic_bezier_to(at(168., 40.), at(179., 22.), at(192., 22.));
+            main.line_to(at(218., 31.));
+            if let Ok(path) = main.build() {
+                window.paint_path(path, p.accent.opacity(0.24));
+            }
+
+            let mut upper = PathBuilder::stroke(px(0.9)).dash_array(&[px(2.), px(3.)]);
+            upper.move_to(at(28., 27.));
+            upper.cubic_bezier_to(at(42., 7.), at(55., 7.), at(69., 8.));
+            upper.cubic_bezier_to(at(82., 9.), at(95., 23.), at(110., 23.));
+            upper.cubic_bezier_to(at(126., 23.), at(137., 8.), at(151., 9.));
+            upper.cubic_bezier_to(at(166., 10.), at(179., 22.), at(192., 22.));
+            if let Ok(path) = upper.build() {
+                window.paint_path(path, p.accent.opacity(0.16));
+            }
+
+            let mut lower = PathBuilder::stroke(px(0.9)).dash_array(&[px(2.), px(3.)]);
+            lower.move_to(at(69., 41.));
+            lower.cubic_bezier_to(at(82., 49.), at(96., 56.), at(110., 56.));
+            lower.cubic_bezier_to(at(125., 56.), at(139., 44.), at(151., 40.));
+            if let Ok(path) = lower.build() {
+                window.paint_path(path, p.accent.opacity(0.16));
+            }
+        },
+    );
+    let mut orbit = div()
+        .relative()
+        .w(px(220.))
+        .h(px(62.))
+        .flex_none()
+        .child(lines.size_full());
+    for (x, y, size) in NODES {
+        let diameter = size;
+        orbit = orbit.child(
+            div()
+                .absolute()
+                .left(px(x - diameter / 2.))
+                .top(px(y - diameter / 2.))
+                .size(px(diameter))
+                .rounded_full()
+                .bg(p.accent.opacity(0.32)),
+        );
+    }
+    for (face, (x, y, size)) in welcome_faces().into_iter().zip(PORTRAITS) {
+        orbit = orbit.child(
+            div()
+                .absolute()
+                .left(px(x - (size + 6.) / 2.))
+                .top(px(y - (size + 6.) / 2.))
+                .rounded_full()
+                .border_1()
+                .border_color(p.line)
+                .p(px(2.))
+                .child(avatar(face, size)),
+        );
+    }
+    orbit
+}
+
+fn recipient_access(role: &Value) -> &'static str {
+    match role["access"].as_str() {
+        Some("shell") => "可写 · Shell",
+        Some("write") => "可写",
+        Some("read_only") => "只读",
+        Some("reply") => "仅回复",
+        _ => "权限未知",
+    }
 }
 
 pub(super) fn member_name(id: &str, name: Option<&str>) -> String {
@@ -64,10 +170,14 @@ impl Desktop {
     pub(super) fn chat_identity(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let mut identity = row().flex_none().justify_center().gap_2();
-        let Some((name, roles)) = self.saved_team() else {
+        let saved = self.model.talk.as_ref().and_then(|chat| {
+            let team = chat.team.as_ref()?;
+            Some((&chat.id, team, team["roles"].as_array()?))
+        });
+        let Some((thread, team, roles)) = saved else {
             let library = &self.model.library;
             let (Some(key), Some(flow)) = (library.active(), library.workflow.as_ref()) else {
-                return identity.child(glyph("orbit", 46., p.accent));
+                return identity.child(welcome_orbit(p));
             };
             // This is a shortcut to the picker. No template roles are available
             // for delegation until the operator applies a roster.
@@ -79,7 +189,7 @@ impl Desktop {
                 .gap_2()
                 .aria_label(title.clone());
             for role in flow.roles.iter().take(5) {
-                preview = preview.child(portrait(&flow.name, &role.id, 34.));
+                preview = preview.child(avatar(library.face(&role.id), 34.));
             }
             preview = preview
                 .child(label(title, BODY, p.ink).min_w_0().truncate())
@@ -107,7 +217,7 @@ impl Desktop {
                     .border_1()
                     .border_color(p.line)
                     .p(px(2.))
-                    .child(portrait(name, id, 40.))
+                    .child(avatar(self.model.library.team_face(thread, team, id), 40.))
                     .tooltip(move |w, c| Tooltip::new(title.clone()).build(w, c)),
             );
         }
@@ -163,8 +273,9 @@ impl Desktop {
                 continue;
             };
             let name = role["name"].as_str().unwrap_or(id);
+            let access = recipient_access(role);
             let title = format!(
-                "{} · {}",
+                "{} · {access} · {}",
                 member_name(id, Some(name)),
                 self.recipient_model(role)
             );
@@ -180,7 +291,11 @@ impl Desktop {
             options = options.child(
                 self.work_button(
                     format!("recipient-{id}"),
-                    format!("@{short}"),
+                    if checked {
+                        format!("@{short} · {access}")
+                    } else {
+                        format!("@{short}")
+                    },
                     false,
                     chat(ChatAction::Address(Some(id.to_owned()))),
                     cx,
@@ -211,9 +326,23 @@ impl Desktop {
                 }
                 n => format!("仅发给选中的 {n} 人，分别回答"),
             };
-            format!("{scope} · 不自动附带聊天历史，可加载项目上下文并使用获准工具。")
+            format!("{scope} · 不附带聊天历史，可加载项目上下文。")
         };
-        let mut picker = col().gap_1().min_w_0().child(options);
+        let mut picker = col()
+            .gap_1()
+            .min_w_0()
+            .when_some(self.saved_team(), |v, (name, roles)| {
+                v.child(
+                    self.chat_shortcut(
+                        "change-chat-team",
+                        format!("{name} · {} 人", roles.len()),
+                        chat(ChatAction::Team),
+                        cx,
+                    )
+                    .child(glyph("users-round", 14., p.accent)),
+                )
+            })
+            .child(options);
         let mut line = row().gap_1().child(
             label(hint, CAPTION, if stale { p.warn } else { p.muted })
                 .min_w_0()
@@ -262,7 +391,7 @@ impl Desktop {
 
     pub(super) fn chat_team(
         &self,
-        snapshot: Option<&Value>,
+        snapshot: Option<&(String, Value)>,
         selected: &BTreeSet<String>,
         roster: Option<&(String, Vec<String>)>,
         cx: &mut Context<Self>,
@@ -328,7 +457,7 @@ impl Desktop {
             .child(row().items_start().gap_2().flex_none().child(glyph("shield-check", 15., p.muted))
                 .child(label("协作库成员沿用角色模型和工具设置。模板成员使用会话模型。「仅回复」模板禁用可选工具，其他模板遵循显式工具限制，未设置则沿用普通工具。工具可访问本机文件。组队不会启动工作流或继承审批。", CAPTION, p.muted).flex_1().min_w_0()))
             .child(separator(p));
-        if let Some(snapshot) = snapshot {
+        if let Some((key, snapshot)) = snapshot {
             let definition = &snapshot["definition"];
             let name = definition["name"].as_str().unwrap();
             body = body
@@ -386,7 +515,7 @@ impl Desktop {
                         17.,
                         if checked { p.accent } else { p.muted },
                     ))
-                    .child(portrait(name, id, 28.))
+                    .child(avatar(self.model.library.copy_face(key, id), 28.))
                     .child(summary);
                 let member = if idle {
                     member.on_click(Desktop::on_click(
@@ -518,7 +647,10 @@ impl Desktop {
                         17.,
                         if checked { p.accent } else { p.muted },
                     ))
-                    .child(portrait("library", id, 28.))
+                    .child(avatar(
+                        crate::library::Library::fallback_face("library", id),
+                        28.,
+                    ))
                     .child(summary);
                 body = body.child(
                     option

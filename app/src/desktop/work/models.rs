@@ -2,6 +2,21 @@ use super::*;
 use gpui::base::A11yDisabledExt;
 
 impl Desktop {
+    pub(in crate::desktop) fn composer_model_label(&self) -> String {
+        let talk = self.model.talk.as_ref();
+        let selected = self.model.conversation.model.as_deref();
+        let model = selected
+            .or_else(|| talk.and_then(|chat| chat.model.as_deref()))
+            .unwrap_or("项目默认模型");
+        let short_model = model.rsplit('/').next().unwrap_or(model);
+        let strength = match (selected, self.model.conversation.thinking.as_deref()) {
+            (Some(_), Some("off")) => "思考关闭",
+            (Some(_), Some(level)) => level,
+            _ => "默认强度",
+        };
+        format!("{short_model} · {strength}")
+    }
+
     pub(in crate::desktop) fn chat_model_overlay(
         &mut self,
         window: &mut Window,
@@ -170,6 +185,7 @@ impl Desktop {
         }
         for (i, (id, levels)) in matches {
             let selected = current == Some(id);
+            let off_only = matches!(levels.as_slice(), [level] if level == "off");
             let enabled = self.model.busy().is_none();
             let pick = match &state.thinking {
                 Some(level) if levels.contains(level) => {
@@ -188,9 +204,12 @@ impl Desktop {
                         .min_w_0(),
                 )
                 .when(
-                    state.thinking.is_some() && matches!(pick, ChatAction::Select(_)),
+                    !off_only && state.thinking.is_some() && matches!(pick, ChatAction::Select(_)),
                     |item| item.child(label("使用默认强度", CAPTION, p.muted)),
                 )
+                .when(off_only, |item| {
+                    item.child(label("此模型仅支持关闭思考", CAPTION, p.muted))
+                })
                 .when(selected, |item| item.child(glyph("check", 15., p.accent)));
             let mut entry = col()
                 .w_full()
@@ -205,7 +224,44 @@ impl Desktop {
                     }
                     .a11y_disabled(!enabled),
                 );
-            if !levels.is_empty() {
+            if off_only && selected {
+                let (description, title, command) = match state.thinking.as_deref() {
+                    None => (
+                        "沿用默认设置，当前模型不启用思考。",
+                        "固定为关闭",
+                        ChatAction::Thinking(id.clone(), "off".into()),
+                    ),
+                    Some("off") => (
+                        "已固定关闭，每次发送时校验。",
+                        "恢复继承",
+                        ChatAction::Select(Some(id.clone())),
+                    ),
+                    Some(_) => (
+                        "已选强度不受支持，请改为关闭。",
+                        "改为关闭",
+                        ChatAction::Thinking(id.clone(), "off".into()),
+                    ),
+                };
+                entry = entry.child(
+                    row()
+                        .gap_2()
+                        .px_2()
+                        .pb_1()
+                        .child(label(description, CAPTION, p.muted).flex_1().min_w_0())
+                        .child(
+                            self.work_button(
+                                format!("effort-binding-{i}"),
+                                title,
+                                false,
+                                action(command),
+                                cx,
+                            )
+                            .h(px(24.))
+                            .px_2()
+                            .text_size(rems(CAPTION / BODY)),
+                        ),
+                );
+            } else if !off_only && !levels.is_empty() {
                 let mut options = row().flex_wrap().gap_1().px_2().pb_1().child(label(
                     "思考强度",
                     CAPTION,
@@ -222,7 +278,11 @@ impl Desktop {
                         ),
                         Some(level) => (
                             format!("effort-{i}-{}", j - 1),
-                            level.as_str(),
+                            if level == "off" {
+                                "关闭"
+                            } else {
+                                level.as_str()
+                            },
                             ChatAction::Thinking(id.clone(), level.clone()),
                         ),
                     };

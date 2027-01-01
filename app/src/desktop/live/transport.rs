@@ -34,8 +34,9 @@ impl Desktop {
                     _ => 0,
                 };
                 let id = nodes[rows[index]].id.clone();
-                self.live.selected = Some(id.clone());
-                self.live.inspect = Some(id);
+                self.live.select_evidence(id);
+                self.live.center_inspected = true;
+                self.remember_live_location(window, cx);
                 if self.live.view == View::Time {
                     // The timeline’s dependency canvas is the first scroll child.
                     self.live.timeline_scroll.scroll_to_item(index + 1);
@@ -52,8 +53,11 @@ impl Desktop {
             }
             "escape" if self.live.more.is_some() => self.close_live_menu(window, cx),
             "escape" if self.live.hook_menu.is_some() => self.live.hook_menu = None,
-            "escape" if self.live.inspect.is_some() => self.live.inspect = None,
-            "escape" if self.live.view != View::Graph => self.live.switch_view(View::Graph),
+            "escape" if self.live.inspect.is_some() => self.close_evidence(window, cx),
+            "escape" if self.live.view != View::Graph => {
+                self.live.switch_view(View::Graph);
+                self.remember_live_location(window, cx);
+            }
             "0" | "+" | "=" | "-" if self.live.view == View::Time => {
                 self.live.time_zoom = match key {
                     "0" => 0,

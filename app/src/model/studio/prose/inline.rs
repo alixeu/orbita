@@ -141,8 +141,82 @@ impl CallLine {
     }
 }
 
+// Like file references, these are instructions in the entry prompt. They
+// never grant capabilities or change the workflow's review requirements.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Constraints {
+    entry: String,
+    pub lines: Vec<String>,
+}
+
+impl Constraints {
+    const PREFIX: &'static str = "Execution constraint: ";
+
+    fn split(mut body: &str) -> (&str, Vec<String>) {
+        let mut lines = Vec::new();
+        while let Some((before, line)) = body.rsplit_once('\n') {
+            let Some(value) = line.strip_prefix(Self::PREFIX) else {
+                break;
+            };
+            lines.push(value.to_owned());
+            body = before;
+        }
+        lines.reverse();
+        (body, lines)
+    }
+
+    pub fn summary(body: &str) -> &str {
+        Self::split(FileKind::without_paths(body)).0
+    }
+
+    pub fn read(d: &Design) -> Self {
+        let prompt = d.role(d.entry())["prompt"].as_str().unwrap_or_default();
+        let body = inspector::split_prompt(prompt).0;
+        Self {
+            entry: d.entry().into(),
+            lines: Self::split(FileKind::without_paths(body)).1,
+        }
+    }
+
+    fn replace(&self, d: &mut Design, lines: Vec<String>) -> Result<()> {
+        ensure!(Self::read(d) == *self, "入口或约束已变化，请重新编辑。");
+        let prompt = d.role(&self.entry)["prompt"]
+            .as_str()
+            .context("请先设置入口角色指令。")?;
+        let (body, calls) = inspector::split_prompt(prompt);
+        let end = FileKind::without_paths(body).len();
+        let start = Self::summary(body).len();
+        let mut next = prompt[..start].to_owned();
+        for line in &lines {
+            next.push('\n');
+            next.push_str(Self::PREFIX);
+            next.push_str(line);
+        }
+        next.push_str(&prompt[end..]);
+        let (updated, parsed) = inspector::split_prompt(&next);
+        ensure!(
+            parsed == calls && Self::split(FileKind::without_paths(updated)).1 == lines,
+            "请检查约束中的代码块和角色引用，保留原有委派说明。"
+        );
+        d.raw["roles"][&self.entry]["prompt"] = Value::String(next);
+        Ok(())
+    }
+
+    pub(super) fn move_to(&self, d: &mut Design, from: usize, to: usize) -> Result<()> {
+        let mut lines = self.lines.clone();
+        ensure!(
+            from < lines.len() && to < lines.len(),
+            "约束位置已变化，请重新排序。"
+        );
+        let line = lines.remove(from);
+        lines.insert(to, line);
+        self.replace(d, lines)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Inline {
+    Constraint(Arc<Constraints>, usize),
     Call(CallLine, CallField),
     File(FileKind, String, String),
     Duty(String, String),
@@ -157,6 +231,7 @@ impl Inline {
                 CallField::Material => &line.call().material,
                 CallField::Source | CallField::Target => "",
             },
+            Self::Constraint(list, index) => list.lines.get(*index).map_or("", String::as_str),
             Self::File(_, _, original) | Self::Duty(_, original) => original,
         }
     }
@@ -175,6 +250,19 @@ impl Inline {
                 ensure!(!value.trim().is_empty(), "请填写{}。", field.label());
                 *slot = value.into();
                 line.replace(d, &calls)
+            }
+            Self::Constraint(list, index) => {
+                ensure!(!value.contains(['\n', '\r']), "每条约束请填写一行。");
+                let mut lines = list.lines.clone();
+                if *index == lines.len() {
+                    ensure!(!value.trim().is_empty(), "请填写约束。");
+                    lines.push(value.into());
+                } else if value.trim().is_empty() {
+                    lines.remove(*index);
+                } else {
+                    lines[*index] = value.into();
+                }
+                list.replace(d, lines)
             }
             Self::File(kind, entry, original) => {
                 ensure!(

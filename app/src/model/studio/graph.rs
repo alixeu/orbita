@@ -117,6 +117,10 @@ impl Design {
     }
 
     pub fn hook_recipient(&self, hook: &Hook) -> Option<&str> {
+        // notify_local uses the literal "local" even when a role has that ID.
+        if hook.handler != super::rules::SEND {
+            return None;
+        }
         super::rules::raw(self, hook)["recipient"].as_str()
     }
 

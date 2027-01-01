@@ -9,6 +9,7 @@ pub(super) struct Identity {
     execution: Option<std::sync::Arc<serde_json::Value>>,
     pub receipt: String,
     pub trigger: Option<String>,
+    pub trigger_session: Option<String>,
     receipt_number: String,
     pub event: String,
     pub handler: String,
@@ -40,28 +41,143 @@ impl Identity {
         Some((done, todos.len()))
     }
 
-    pub fn metrics(&self) -> String {
+    pub fn context_fraction(&self) -> Option<f64> {
         let data = self.execution();
+        let used = data["context_tokens"].as_u64()?;
+        let window = data["context_window"].as_u64().filter(|&v| v > 0)?;
+        Some(used as f64 / window as f64)
+    }
+
+    pub fn progress_fraction(&self, n: &Node) -> Option<f32> {
+        if n.status == "done" {
+            return Some(1.);
+        }
+        self.plan_progress()
+            .map(|(done, total)| done as f32 / total as f32)
+    }
+
+    pub fn card_metrics(&self) -> Option<(String, Option<String>)> {
+        if self.session.is_empty() {
+            return None;
+        }
+        let data = self.execution();
+        if data["tokens"].as_u64().is_none()
+            && data["cache_hit_rate"].as_f64().is_none()
+            && data["context_tokens"].as_u64().is_none()
+        {
+            return Some(("用量未上报".into(), None));
+        }
+        let partial = data["partial"] == true;
+        let tokens = match data["tokens"].as_u64() {
+            Some(tokens) if !partial || tokens > 0 => {
+                let tokens = format_count(tokens);
+                if partial {
+                    format!("已报 {tokens} tok")
+                } else {
+                    format!("{tokens} tok")
+                }
+            }
+            _ => "Token —".into(),
+        };
+        let cache = data["cache_hit_rate"]
+            .as_f64()
+            .map(|rate| format!("缓存 {:.0}%", rate * 100.))
+            .unwrap_or_else(|| "缓存 —".into());
+        let context = if let Some(fraction) = self.context_fraction() {
+            format!("上下文 {:.0}%", 100. * fraction)
+        } else if let Some(used) = data["context_tokens"].as_u64() {
+            format!("上下文 {}", format_count(used))
+        } else {
+            "上下文 —".into()
+        };
+        Some((tokens, Some(format!("{cache} · {context}"))))
+    }
+
+    pub fn metrics(&self) -> String {
+        if self.session.is_empty() {
+            return String::new();
+        }
+        let data = self.execution();
+        let partial = data["partial"] == true;
         let mut parts = vec![];
-        if let Some(tokens) = data["tokens"].as_u64() {
-            parts.push(if tokens >= 1000 {
-                format!("{:.1}k tok", tokens as f64 / 1000.)
+        if let Some(tokens) = data["tokens"]
+            .as_u64()
+            .filter(|tokens| !partial || *tokens > 0)
+        {
+            parts.push(if partial {
+                format!("已报告 Token {tokens}（统计不完整）")
             } else {
-                format!("{tokens} tok")
+                format!("Token 合计 {tokens}")
             });
+        } else if partial {
+            parts.push("Token 用量统计不完整".into());
+        } else {
+            parts.push("Token 未上报".into());
+        }
+        for (label, key) in [("输入", "input"), ("输出", "output")] {
+            if let Some(value) = data[key].as_u64().filter(|value| !partial || *value > 0) {
+                parts.push(if partial {
+                    format!("已报告{label} {value} Token")
+                } else {
+                    format!("{label} {value} Token")
+                });
+            }
+        }
+        for (label, key) in [("缓存读取", "cache_read"), ("缓存写入", "cache_write")] {
+            if let Some(value) = data[key].as_u64().filter(|value| !partial || *value > 0) {
+                parts.push(if partial {
+                    format!("已报告{label} {value} Token")
+                } else {
+                    format!("{label} {value} Token")
+                });
+            }
         }
         if let Some(rate) = data["cache_hit_rate"].as_f64() {
-            parts.push(format!("缓存 {:.0}%", rate * 100.));
+            parts.push(format!("缓存命中率 {:.0}%", rate * 100.));
+        } else if partial && data["tokens"].as_u64().is_some() {
+            parts.push("缓存命中率统计不完整，暂不可用".into());
+        } else {
+            parts.push("缓存命中率未上报".into());
         }
-        if let Some(used) = data["context_tokens"].as_u64() {
-            if let Some(window) = data["context_window"].as_u64().filter(|&v| v > 0) {
-                parts.push(format!("上下文 {:.0}%", 100. * used as f64 / window as f64));
-            } else {
-                parts.push(format!("上下文 {used}"));
-            }
+        if let (Some(used), Some(window)) = (
+            data["context_tokens"].as_u64(),
+            data["context_window"].as_u64().filter(|&v| v > 0),
+        ) {
+            parts.push(format!(
+                "上下文 {used} / {window} Token（{:.0}%）",
+                100. * used as f64 / window as f64
+            ));
+        } else if let Some(used) = data["context_tokens"].as_u64() {
+            parts.push(format!("上下文 {used} Token，窗口未上报"));
+        } else {
+            parts.push("上下文未上报".into());
         }
         parts.join(" · ")
     }
+}
+
+fn format_count(tokens: u64) -> String {
+    if tokens >= 1000 {
+        format!("{:.1}k", tokens as f64 / 1000.)
+    } else {
+        tokens.to_string()
+    }
+}
+
+pub(super) fn status_icon_visible(n: &Node, ended: bool) -> bool {
+    !ended
+        || matches!(
+            n.status.as_str(),
+            "failed"
+                | "timeout"
+                | "cancelled"
+                | "error"
+                | "interrupted"
+                | "stopped"
+                | "stale"
+                | "skipped"
+                | "waiting"
+        )
 }
 
 pub(super) struct Records {
@@ -249,7 +365,7 @@ impl Records {
         for (i, n) in nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.status == "failed")
+            .filter(|(_, n)| matches!(n.status.as_str(), "failed" | "timeout"))
         {
             if n.kind == "hook" && out.parent[i].is_some_and(|j| nodes[j].status == "failed") {
                 continue;
@@ -272,6 +388,9 @@ impl Records {
     fn bind_hook_events(&mut self, run: &Run) {
         let mut current = HashMap::new();
         let mut starts = HashMap::new();
+        let mut launches = std::collections::HashSet::new();
+        let mut registrations = HashMap::new();
+        let mut results = Vec::new();
         for link in run.context.links.iter() {
             let Some(e) = &link.record else { continue };
             let key = (link.task.as_str(), e.revision, link.hook.as_str());
@@ -282,7 +401,14 @@ impl Records {
                 link.node.as_str(),
             );
             let event = (e.revision, e.id);
+            let session = (link.task.as_str(), e.revision, e.session.as_str());
             match e.kind.as_str() {
+                "pi_session" if !e.session.is_empty() => {
+                    launches.insert(session);
+                }
+                "workflow_hook_result" if !link.hook.is_empty() => {
+                    results.push(((key, e.tool.as_str()), event));
+                }
                 "workflow_hook" | "workflow_hook_agent_started" => {
                     if !link.hook.is_empty()
                         && let Some(&i) = self.hook_events.get(&event)
@@ -296,6 +422,12 @@ impl Records {
                     let receipt = &mut self.ids[i];
                     if e.kind == "workflow_hook" {
                         receipt.trigger = Some(format!("{}:{}", link.task, e.id));
+                        // Session history only accepts a launch at or before the anchor.
+                        receipt.trigger_session =
+                            launches.contains(&session).then(|| e.session.clone());
+                        if link.status == "queued" && !link.hook.is_empty() {
+                            registrations.insert((key, e.tool.as_str()), i);
+                        }
                         receipt.handler = e.tool.clone();
                         receipt.asynchronous |= link.asynchronous;
                     } else if !e.session.is_empty()
@@ -314,6 +446,13 @@ impl Records {
                     }
                 }
                 _ => {}
+            }
+        }
+        // A fast worker can finish before its registration commits. Descendant
+        // receipts and old pages have no index in the root's visible journal.
+        for (registration, event) in results {
+            if let Some(&i) = registrations.get(&registration) {
+                self.hook_events.insert(event, i);
             }
         }
     }

@@ -11,14 +11,16 @@ impl Request<'_> {
             .map(crate::strings)
             .transpose()?
             .unwrap_or_default();
+        let origin = string(self.context, "workflow_role")?;
+        let caller = format!("agent:{origin}");
         if chain.is_empty() {
-            if let Some(origin) = nonempty_text(&self.context["workflow_role"]) {
-                chain.push(format!("agent:{origin}"));
-            }
+            chain.push(caller.clone());
             chain.push(target.clone());
         }
         ensure!(
-            self.context["workflow_role"] != self.role
+            origin != self.role
+                && chain.len() <= 8
+                && chain.iter().rev().nth(1) == Some(&caller)
                 && chain.last() == Some(&target)
                 && !chain.iter().any(|s| s == "sample")
                 && !chain

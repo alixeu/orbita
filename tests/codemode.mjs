@@ -227,7 +227,8 @@ test('nested wait delegation yields and keeps the reservation on the child resul
 
 test('accepted chat yield closes admission until the next assistant turn', async () => {
   const name = 'delegate_task';
-  const args = {task:'Check',mode:'yield'};
+  const args = {task:'Check',title:'Review evidence',mode:'yield',
+    references:[{message_id:'local'},{thread_id:'sibling',message_id:'remote'}]};
   const workflow_tools = [{name,description:'Delegate.',parameters:{type:'object'}}];
   for (const nested of [false,true]) {
     const session = await openSession({...profiles.chat,workflow_tools}, ['codemode',name,'write']);

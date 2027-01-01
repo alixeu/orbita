@@ -67,7 +67,7 @@ impl Model {
         self.studio.inspector = State {
             screen: Screen::Role,
             source,
-            advanced: new,
+            advanced: false,
             new,
             entry: id == d.entry(),
             id,

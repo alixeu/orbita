@@ -18,6 +18,7 @@ pub(super) struct Activity {
 pub(super) struct History<'a> {
     pub first: i64,
     pub last: i64,
+    pub ticking: bool,
     pub stopped: Option<i64>,
     pub activity: Vec<Activity>,
     pub decisions: Vec<Decision<'a>>,
@@ -26,7 +27,7 @@ pub(super) struct History<'a> {
 }
 
 impl<'a> History<'a> {
-    pub fn new(run: &'a Run, lanes: &Lanes, nodes: &[Node]) -> Self {
+    pub fn new(run: &'a Run, lanes: &Lanes, nodes: &[Node], has_pending: bool) -> Self {
         let links = run
             .context
             .links
@@ -76,7 +77,10 @@ impl<'a> History<'a> {
             let scope = (link.task.as_str(), e.revision);
             let assignment = (scope, link.node.as_str(), link.generation);
             let root = link.task == run.id;
-            scope_ends.insert(scope, e.at.max(link.finished.unwrap_or(e.at)));
+            // A launch's finish can postdate the last event in its revision.
+            let end = e.end.unwrap_or(e.at).max(link.finished.unwrap_or(e.at));
+            let until = scope_ends.entry(scope).or_insert(end);
+            *until = (*until).max(end);
             match e.kind.as_str() {
                 "workflow_stopped" if root && e.revision == run.context.revision => {
                     stopped = Some(e.at)
@@ -133,9 +137,29 @@ impl<'a> History<'a> {
                 _ => {}
             }
         }
+        // Only live intervals advance with wall time. A closed run, older
+        // revision or detached descendant keeps its recorded boundary.
+        let current = (run.id.as_str(), run.context.revision);
+        let ticking = !run.terminal
+            && stopped.is_none()
+            && (has_pending
+                || waiting.keys().any(|(scope, ..)| *scope == current)
+                || launches.iter().any(|(&(scope, _), sessions)| {
+                    scope == current
+                        && sessions.last().is_some_and(|&(_, i, finished)| {
+                            let n = &nodes[i];
+                            (n.end.is_none() && super::working(n))
+                                || (n.status == "waiting" && finished.is_some())
+                        })
+                }));
+        let last = if ticking {
+            last.max(orbita::now())
+        } else {
+            last
+        };
         // Never extend a parked round into a replacement revision or beyond a stop.
         let horizon = |scope| {
-            if scope == (run.id.as_str(), run.context.revision) {
+            if scope == current {
                 stopped.unwrap_or(last)
             } else {
                 scope_ends[&scope]
@@ -216,6 +240,7 @@ impl<'a> History<'a> {
         Self {
             first,
             last,
+            ticking,
             stopped,
             activity,
             decisions,

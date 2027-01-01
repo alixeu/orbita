@@ -163,6 +163,112 @@ fn replay_verifies_the_staged_delegation_for_both_definitions() -> Result<()> {
 }
 
 #[test]
+fn replay_reopens_original_read_receipts_without_expanding_their_scope() -> Result<()> {
+    for (tool, args, receipt, extra, field, value) in [
+        (
+            "thread_read",
+            json!({"thread_id":"parent","view":"messages"}),
+            json!({"version":7}),
+            json!({"thread_id":"host-1","view":"messages","offset":0,"total":1}),
+            "version",
+            "7",
+        ),
+        (
+            "thread_list",
+            json!({}),
+            json!({"total":1}),
+            json!({"offset":0}),
+            "total",
+            "1",
+        ),
+        (
+            "task_status",
+            json!({"task_id":"task-1"}),
+            json!({"task_id":"task-1"}),
+            json!({"role":"host","status":"running"}),
+            "task_id",
+            "task-1",
+        ),
+    ] {
+        let dir = tempdir()?;
+        let open = || local_runtime(dir.path(), "[pi]\nmodel='fixture/test'\n");
+        let rt = open()?;
+        let path = dir.path().join("current.yaml");
+        let proposal = dir.path().join("next.yaml");
+        let definition = |key: &str, expected: &str| {
+            BASE.replace(
+                "      after_agent:",
+                &format!(
+                    r#"      after_tool:
+        - handler: github_sync
+          tool: {tool}
+          matcher:
+            mode: all
+            conditions:
+              - {{field: receipt.{key}, op: equals, value: {expected}}}
+              - {{field: context.cwd, op: equals, value: /project}}
+      after_agent:"#
+                ),
+            )
+        };
+        fs::write(&path, definition(field, value))?;
+        let task = start(&rt, &path)?;
+        let file = crate::pi::sessions::new_path(&rt.store)?;
+        let header = json!({"type":"session","id":"host-1","cwd":"/project"});
+        let call = json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"read","name":tool,"arguments":args}]}});
+        let result = json!({"type":"message","message":{"role":"toolResult","toolCallId":"read","toolName":tool,"isError":false,"details":{"workflow":{"name":tool,"call_id":"read","result":crate::patch(&receipt,extra.clone())}}}});
+        let transcript = format!("{header}\n{call}\n{result}\n");
+        fs::write(&file, &transcript)?;
+        // a0881ae8 pinned only the original public columns, including numeric versions.
+        let inner = hooks::matcher::evidence_from_receipt(
+            tool,
+            "succeeded",
+            &json!({"tool_args":args}),
+            &receipt,
+        );
+        let pin = hooks::matcher::evidence_with_cwd(&inner, Some("/project"));
+        rt.store.write(|db| {
+            let run = db.start(&task)?;
+            let launch =
+                json!({"phase":"brainstorm_overall","session_id":"host-1","workflow_role":"host"});
+            db.event(
+                "pi_session",
+                crate::patch(&launch, json!({"session_file":file})),
+                Some(&task),
+                Some(&run),
+            )?;
+            db.event(
+                "workflow_hook",
+                crate::patch(
+                    &launch,
+                    json!({"source":"source","version":"v1",
+                "event":"after_tool","tool":tool,"tool_call_id":"read","status":"succeeded"}),
+                ),
+                Some(&task),
+                Some(&run),
+            )?;
+            let id = crate::settings::digest(&json!(["source", "v1", "host", "after_tool"]));
+            db.set_meta(&format!("workflow:hook-evidence:{id}"), &json!(pin))
+        })?;
+        drop(rt);
+        let rt = open()?;
+        let compare = |proposal: &Path| improve(&rt, &task, &path, proposal, None, false);
+        assert_eq!(compare(&path)?["replay"]["before"]["matched"], true);
+        for (key, expected) in extra.as_object().unwrap() {
+            fs::write(&proposal, definition(key, &expected.to_string()))?;
+            assert!(compare(&proposal).is_err());
+        }
+        fs::write(&file, transcript.replace("/project", "/elsewhere"))?;
+        assert!(compare(&path).is_err());
+        let mut changed = result;
+        changed["message"]["details"]["workflow"]["result"][field] = Value::Null;
+        fs::write(&file, format!("{header}\n{call}\n{changed}\n"))?;
+        assert!(compare(&path).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn replay_respects_the_original_compact_delegation_projection() -> Result<()> {
     let dir = tempdir()?;
     let rt = local_runtime(dir.path(), "[pi]\nmodel='fixture/test'\n")?;

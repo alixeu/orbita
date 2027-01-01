@@ -1,4 +1,4 @@
-//! One producer per foreground turn. A slow UI retains one batch, never a queue of frames.
+//! One pending batch per foreground session, including each named assistant.
 use super::*;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
@@ -7,9 +7,36 @@ struct Shared {
     stop: Arc<AtomicBool>,
     pending: Mutex<Option<ChatBatch>>,
     preview: Mutex<String>,
+    trace: Mutex<Trace>,
+    assistants: Mutex<Vec<AssistantStreamEntry>>,
 }
 
+type AssistantStreamEntry = (String, String, String, Arc<Shared>);
+
+#[derive(Default)]
+struct Trace {
+    progress: String,
+    tools: Vec<LiveTool>,
+}
+
+#[derive(Clone)]
+pub struct LiveTool {
+    id: String,
+    pub name: String,
+    pub nested: bool,
+    pub status: &'static str,
+    pub output_bytes: Option<usize>,
+}
+
+#[derive(Clone)]
 pub struct ChatStream(Arc<Shared>, Option<String>);
+
+pub struct AssistantUpdate {
+    pub thread: String,
+    pub role: String,
+    pub name: String,
+    pub batch: ChatBatch,
+}
 pub struct ChatControl(Arc<Shared>);
 
 pub enum ChatOutcome {
@@ -22,6 +49,11 @@ pub struct ChatBatch {
     pub reset: bool,
     pub text: String,
     pub tools_started: usize,
+    pub progress: Option<String>,
+    pub tools: Option<Vec<LiveTool>>,
+    pub thinking: Option<bool>,
+    pub assistants: Vec<AssistantUpdate>,
+    pub phase: Option<String>,
 }
 
 pub fn stream_pair() -> (ChatControl, ChatStream) {
@@ -30,6 +62,38 @@ pub fn stream_pair() -> (ChatControl, ChatStream) {
 }
 
 impl ChatBatch {
+    pub fn apply(&mut self, update: Self) {
+        for assistant in update.assistants {
+            if let Some(current) = self
+                .assistants
+                .iter_mut()
+                .find(|a| a.thread == assistant.thread)
+            {
+                current.batch.apply(assistant.batch);
+            } else {
+                self.assistants.push(assistant);
+            }
+        }
+        if update.reset {
+            self.text.clear();
+            self.phase = None;
+        }
+        if update.phase.is_some() {
+            self.phase = update.phase;
+        }
+        Self::append_preview(&mut self.text, &update.text);
+        self.tools_started += update.tools_started;
+        if update.progress.is_some() {
+            self.progress = update.progress;
+        }
+        if update.tools.is_some() {
+            self.tools = update.tools;
+        }
+        if update.thinking.is_some() {
+            self.thinking = update.thinking;
+        }
+    }
+
     // Cap both sides of the preview. Durable history still uses Pi's settled message.
     pub fn append_preview(target: &mut String, delta: &str) {
         const LIMIT: usize = 128 * 1024;
@@ -56,7 +120,21 @@ impl ChatControl {
     }
 
     pub fn drain(&self) -> Option<ChatBatch> {
-        self.0.pending.lock().unwrap().take()
+        let mut pending = self.0.pending.lock().unwrap().take();
+        for (thread, role, name, child) in self.0.assistants.lock().unwrap().iter() {
+            if let Some(batch) = child.pending.lock().unwrap().take() {
+                pending
+                    .get_or_insert_with(ChatBatch::default)
+                    .assistants
+                    .push(AssistantUpdate {
+                        thread: thread.clone(),
+                        role: role.clone(),
+                        name: name.clone(),
+                        batch,
+                    });
+            }
+        }
+        pending
     }
 }
 
@@ -85,16 +163,61 @@ impl ChatStream {
         self.0.stop.clone()
     }
 
-    // The desktop has one preview pane. Background siblings share cancellation
-    // and thinking settings, but keep partial text private to their own run.
-    pub(super) fn sibling(&self) -> Self {
-        Self(
-            Arc::new(Shared {
-                stop: self.flag(),
-                ..Shared::default()
-            }),
-            self.1.clone(),
-        )
+    pub(super) fn assistant(&self, thread: &str, member: &Member) -> Self {
+        let shared = Arc::new(Shared {
+            stop: self.flag(),
+            ..Shared::default()
+        });
+        self.0.assistants.lock().unwrap().push((
+            thread.to_owned(),
+            member.id.clone(),
+            member.name.clone(),
+            shared.clone(),
+        ));
+        Self(shared, self.1.clone())
+    }
+
+    // Publish only after the task and its notification have committed.
+    pub(super) fn settled(&self, phase: String, text: Option<&str>) {
+        let mut pending = self.0.pending.lock().unwrap();
+        let batch = pending.get_or_insert_with(ChatBatch::default);
+        batch.reset = true;
+        batch.text.clear();
+        if phase == "completed"
+            && let Some(text) = text
+        {
+            ChatBatch::append_preview(&mut batch.text, text);
+        }
+        batch.phase = Some(phase);
+        batch.thinking = Some(false);
+    }
+
+    pub(super) fn begin_run(&self) {
+        let mut pending = self.0.pending.lock().unwrap();
+        self.take_preview();
+        *self.0.trace.lock().unwrap() = Trace::default();
+        *pending = Some(ChatBatch {
+            reset: true,
+            progress: Some(String::new()),
+            tools: Some(Vec::new()),
+            thinking: Some(false),
+            ..Default::default()
+        });
+    }
+
+    pub(super) fn progress(&self) -> String {
+        self.0.trace.lock().unwrap().progress.clone()
+    }
+
+    pub(super) fn output_bytes(&self, id: &str) -> Option<usize> {
+        self.0
+            .trace
+            .lock()
+            .unwrap()
+            .tools
+            .iter()
+            .find(|tool| tool.id == id)?
+            .output_bytes
     }
 
     pub(super) fn take_preview(&self) -> String {
@@ -118,17 +241,81 @@ impl ChatStream {
                 Some(text)
             }
             "message_start" if frame["message"]["role"] == "assistant" => None,
-            "auto_retry_start" | "tool_execution_start" => None,
+            "message_update"
+                if matches!(
+                    event["type"].as_str(),
+                    Some("thinking_start" | "thinking_end")
+                ) =>
+            {
+                None
+            }
+            "message_end"
+                if frame["message"]["role"] == "assistant"
+                    && frame["message"]["stopReason"] == "toolUse" =>
+            {
+                None
+            }
+            "auto_retry_start" | "tool_execution_start" | "tool_execution_end" => None,
             _ => return,
         };
         let mut pending = self.0.pending.lock().unwrap();
         let batch = pending.get_or_insert_with(ChatBatch::default);
+        // Only expose the phase of reasoning. Never copy thinking content or signatures.
+        batch.thinking = Some(kind == "message_update" && event["type"] == "thinking_start");
         if let Some(text) = delta {
             ChatBatch::append_preview(&mut batch.text, text);
             ChatBatch::append_preview(&mut self.0.preview.lock().unwrap(), text);
-        } else if kind == "tool_execution_start" {
-            batch.tools_started += 1;
+        } else if kind.starts_with("tool_execution_") {
+            let mut trace = self.0.trace.lock().unwrap();
+            if kind == "tool_execution_start" {
+                batch.tools_started += 1;
+                if let Some(id) = frame["toolCallId"].as_str() {
+                    trace.tools.push(LiveTool {
+                        id: id.to_owned(),
+                        name: super::display_tool_name(&frame["toolName"]).to_owned(),
+                        nested: frame["parentToolCallId"].is_string(),
+                        status: "running",
+                        output_bytes: None,
+                    });
+                }
+            } else if let Some(tool) = trace
+                .tools
+                .iter_mut()
+                .rev()
+                .find(|tool| frame["toolCallId"] == tool.id)
+            {
+                tool.status = match frame["isError"].as_bool() {
+                    Some(true) => "error",
+                    Some(false) => "ok",
+                    None => "unknown",
+                };
+                tool.output_bytes = frame["result"]["content"].as_array().map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter(|b| b["type"] == "text")
+                        .filter_map(|b| b["text"].as_str())
+                        .map(str::len)
+                        .sum()
+                });
+            }
+            batch.tools = Some(trace.tools.clone());
+        } else if kind == "message_update" {
+            // The phase change above is the whole update.
         } else {
+            if kind == "message_end" {
+                let public = crate::array_items(&frame["message"]["content"])
+                    .filter(|b| b["type"] == "text")
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<String>();
+                if !public.trim().is_empty() {
+                    let mut trace = self.0.trace.lock().unwrap();
+                    if !trace.progress.is_empty() {
+                        trace.progress.push('\n');
+                    }
+                    ChatBatch::append_preview(&mut trace.progress, &crate::redact(public.trim()));
+                    batch.progress = Some(trace.progress.clone());
+                }
+            }
             batch.reset = true;
             batch.text.clear();
             self.0.preview.lock().unwrap().clear();
@@ -178,7 +365,7 @@ impl Chat {
                     && error.root_cause().to_string() == "Execution was interrupted." =>
             {
                 // Read only. Calling turn again could restart unacknowledged work.
-                Ok(ChatOutcome::Stopped(self.store.read(|db| history(db, id))?))
+                Ok(ChatOutcome::Stopped(self.projected_history(id)?))
             }
             Err(error) => Err(error),
         }

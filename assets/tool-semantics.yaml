@@ -74,7 +74,13 @@
   effect: workflow_read
   triggers: [before, after]
   inputs: [[task_id, 查询任务, task]]
-  receipts: [[task_id, 任务编号, task], [work_state, 工作状态, state], [children, 子任务, private], [result, 工作成果, private]]
+  receipts:
+    - [task_id, 任务编号, task]
+    - [status, 任务状态, task_status]
+    - [work_state, 协作节点状态, state]
+    - [role, 执行角色, role]
+    - [children, 子任务, private]
+    - [result, 工作成果, private]
 - id: task_cancel
   source: orbita
   label: 取消任务
@@ -90,7 +96,7 @@
   effect: workflow_read
   triggers: [before, after]
   inputs: [[task_id, 所属任务, task], [role, 执行角色, role], [query, 关键词, text], [offset, 跳过条数, number], [limit, 每页条数, number]]
-  receipts: [[threads, 会话列表, private], [total, 总条数, count], [next_offset, 下一页起点, count]]
+  receipts: [[threads, 会话列表, private], [total, 总条数, count], [offset, 本页起点, count], [next_offset, 下一页起点, count]]
 - id: thread_read
   source: orbita
   label: 阅读会话
@@ -98,7 +104,16 @@
   effect: workflow_read
   triggers: [before, after]
   inputs: [[thread_id, 来源会话, session], [view, 阅读范围, choice], [message_id, 指定消息, identifier], [version, 分页版本, identifier], [offset, 跳过条数, number], [limit, 每页条数, number]]
-  receipts: [[messages, 消息记录, private], [todos, 待办事项, private], [result, 成果, private], [version, 版本, identifier], [next_offset, 下一页起点, count]]
+  receipts:
+    - [thread_id, 实际读取会话, session]
+    - [view, 实际阅读范围, view]
+    - [messages, 消息记录, private]
+    - [todos, 待办事项, private]
+    - [result, 成果, private]
+    - [version, 分页版本, version]
+    - [total, 总条数, count]
+    - [offset, 本页起点, count]
+    - [next_offset, 下一页起点, count]
 - id: thread_send
   source: orbita
   label: 发送会话消息
@@ -125,12 +140,12 @@
   receipts: [[role, 调用角色, role], [roles, 可选角色, private], [models, 模型列表, private], [tools, 当前工具, private], [delegation, 委派能力, private]]
 - id: notify_local
   source: orbita
-  label: 发送本地通知
-  description: 命中规则时自动记录本地事件。脚本由宿主固定，事件类型由触发现场提供。
+  label: 写入本地通知记录
+  description: 命中规则后，宿主通过固定脚本将本地目标标记和触发事件类型写入文件。成功仅表示文件已写入。
   effect: local_notification
   action: notify_local
-  inputs: [[recipient, 本地目标, choice]]
-  receipts: [[state, 通知状态, notification], [id, 审计编号, identifier], [event, 触发事件, event], [target, 通知目标, local], [sha256, 已核验脚本摘要, private]]
+  inputs: [[recipient, 写入目标, choice]]
+  receipts: [[state, 写入状态, notification], [id, 审计编号, identifier], [event, 触发事件, event], [target, 写入目标, local], [sha256, 已核验脚本摘要, private]]
 - id: update_plan
   source: orbita
   label: 更新待办清单

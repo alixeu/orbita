@@ -108,8 +108,16 @@ impl Desktop {
         let Some(target) = self.model.stop_target() else {
             return div().into_any_element();
         };
-        let stopping = self.model.workflow_stopping();
-        let enabled = !stopping && (self.model.busy().is_none() || self.model.can_stop());
+        let background = self
+            .model
+            .background
+            .iter()
+            .find(|b| b.target == target && b.active());
+        let stopping =
+            background.map_or_else(|| self.model.workflow_stopping(), |b| !b.stoppable());
+        let enabled = !stopping
+            && (background.is_some() || self.model.busy().is_none() || self.model.can_stop());
+        let parked = background.is_some();
         let p = self.palette;
         let label = if stopping {
             "停止中"
@@ -127,6 +135,10 @@ impl Desktop {
             ui::action_row("live-stop-workflow").role(Role::Button)
         }
         .size(px(30.))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(p.danger.opacity(0.32))
+        .bg(p.danger.opacity(0.09))
         .flex_none()
         .justify_center()
         .aria_label(label)
@@ -157,7 +169,16 @@ impl Desktop {
                 cx.spawn_in(window, async move |weak, cx| {
                     if matches!(choice.await, Ok(1)) {
                         let _ = weak.update_in(cx, |this, window, cx| {
-                            match this.model.stop_workflow(target) {
+                            let result = if this.model.stop_target().as_ref() != Some(&target) {
+                                Err(anyhow::anyhow!("运行已变更，请重新确认。"))
+                            } else if parked {
+                                this.model.stop_background(target)
+                            } else if this.model.background.iter().any(|b| b.target == target && b.active()) {
+                                Err(anyhow::anyhow!("运行已转入后台，请重新确认。"))
+                            } else {
+                                this.model.stop_workflow(target)
+                            };
+                            match result {
                                 Ok(()) => this.after_update(window, cx),
                                 Err(error) => this.error(error, window, cx),
                             }

@@ -37,6 +37,8 @@ pub(super) struct Turn<'a> {
     expected_model: Option<&'a str>,
     pub(super) expected_thinking: Option<&'a str>,
     route: String,
+    context_route: String,
+    pub(super) trace: Option<&'a dyn Fn(Value) -> Result<()>>,
     schemas: &'a [Value],
     on_call: &'a mut dyn FnMut(&Value) -> Result<Value>,
     checkpoint: &'a mut dyn FnMut(bool) -> Result<()>,
@@ -77,6 +79,8 @@ impl<'a> Turn<'a> {
             expected_model,
             expected_thinking: None,
             route: format!("orbita:workflow:{token}"),
+            context_route: format!("orbita:context_usage:{token}"),
+            trace: None,
             schemas,
             on_call,
             checkpoint,
@@ -301,6 +305,31 @@ impl<'a> Turn<'a> {
         match kind {
             "response" => self.response(frame)?,
             "extension_ui_request"
+                if self.trace.is_some()
+                    && frame["method"] == "input"
+                    && frame["title"] == self.context_route =>
+            {
+                ensure!(
+                    self.accepted && !self.settled && self.active.is_empty(),
+                    "Context snapshot outside a completed workflow turn."
+                );
+                let id = nonempty_text(&frame["id"]).context("Missing Pi request ID.")?;
+                ensure!(
+                    self.requests.insert(id.to_owned()),
+                    "Duplicate Pi request ID."
+                );
+                let context_usage =
+                    crate::pi::context_usage_snapshot(string(frame, "placeholder")?)?;
+                self.trace(json!({
+                    "type":"context_usage",
+                    "contextUsage":context_usage
+                }))?;
+                super::transport::enqueue(
+                    output,
+                    &json!({"type":"extension_ui_response","id":id,"value":"recorded"}),
+                )?;
+            }
+            "extension_ui_request"
                 if frame["method"] == "input"
                     && frame["title"].as_str().is_some_and(|title| {
                         title.starts_with("orbita:workflow:")
@@ -345,6 +374,7 @@ impl<'a> Turn<'a> {
             "message_end" => {
                 let msg = &frame["message"];
                 if msg["role"] == "assistant" {
+                    self.trace_usage_message(msg)?;
                     self.usage.merge(&receipt(&msg["usage"]));
                     self.assistant(msg);
                 } else if msg["role"] == "toolResult" {
@@ -378,11 +408,22 @@ impl<'a> Turn<'a> {
                     }
                     self.text = self.dispatch_reply(msg);
                     if msg["usage"].as_object().is_some_and(|u| !u.is_empty()) {
+                        self.trace_usage_message(msg)?;
                         self.usage.merge(&receipt(&msg["usage"]));
                     }
                 }
             }
-            "compaction_end" => self.usage.merge(&receipt(&frame["result"]["usage"])),
+            "compaction_end" => {
+                if self.trace.is_some() {
+                    self.trace(json!({
+                        "type":"compaction_end",
+                        "reason":frame["reason"],
+                        "aborted":frame["aborted"],
+                        "result":{"usage":frame["result"]["usage"]}
+                    }))?;
+                }
+                self.usage.merge(&receipt(&frame["result"]["usage"]));
+            }
             "tool_execution_start" => {
                 self.dispatch = None;
                 self.text = None;
@@ -416,7 +457,7 @@ impl<'a> Turn<'a> {
                 };
                 ensure!(
                     !self.active.contains_key(id)
-                        && (self.gate.is_none()
+                        && ((self.gate.is_none() && self.trace.is_none())
                             || !self.completed.iter().any(|entry| entry["id"] == id)),
                     "Duplicate Pi tool call ID."
                 );
@@ -451,6 +492,19 @@ impl<'a> Turn<'a> {
                             .any(|t| t.parent.as_deref() == Some(id)),
                         "Pi script ended with active nested calls."
                     );
+                }
+                // Keep only the paired native end identity, before after_tool hooks can emit context.
+                if self.trace.is_some() && crate::pi::NATIVE_TOOLS.contains(&tool.name.as_str()) {
+                    let is_error = frame["isError"]
+                        .as_bool()
+                        .context("Missing native tool outcome")?;
+                    self.trace(json!({
+                        "type":"tool_execution_end",
+                        "toolName":tool.name,
+                        "toolCallId":id,
+                        "parentToolCallId":tool.parent,
+                        "isError":is_error
+                    }))?;
                 }
                 if let Some(hooks) = self.gate.as_ref().and_then(|gate| gate.hooks)
                     && crate::pi::NATIVE_TOOLS.contains(&tool.name.as_str())
@@ -512,6 +566,25 @@ impl<'a> Turn<'a> {
             return Ok(Some(self.report(json!({"text":text}))));
         }
         Ok(None)
+    }
+
+    fn trace(&self, mut event: Value) -> Result<()> {
+        if let Some(on_trace) = self.trace {
+            event["loop_model"] = json!(self.model);
+            event["loop_thinking"] = json!(self.thinking);
+            on_trace(event)?;
+        }
+        Ok(())
+    }
+
+    fn trace_usage_message(&self, message: &Value) -> Result<()> {
+        if self.trace.is_some() {
+            self.trace(json!({
+                "type":"message_end",
+                "message":{"role":message["role"],"usage":message["usage"]}
+            }))?;
+        }
+        Ok(())
     }
 
     fn dispatch_reply(&self, frame: &Value) -> Option<String> {

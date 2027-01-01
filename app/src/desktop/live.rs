@@ -9,6 +9,7 @@ mod layout;
 mod transport;
 use super::{Desktop, ui::*};
 use crate::{
+    library::LiveView as View,
     model::{
         Action, Page,
         studio::rules,
@@ -25,22 +26,15 @@ use prism_ui::{
 };
 use std::{cell::Cell, rc::Rc};
 
-#[derive(Default, PartialEq, Eq, Clone, Copy)]
-enum View {
-    #[default]
-    Graph,
-    Time,
-    Sessions,
-    Journal,
-    Hooks,
-}
 #[derive(Default)]
 pub(super) struct Live {
     run: String,
+    project: Option<std::path::PathBuf>,
+    revision: i64,
     pub(super) requested_action: Option<(std::path::PathBuf, String, String)>,
     view: View,
     hover: Option<String>,
-    selected: Option<String>,
+    center_inspected: bool,
     inspect: Option<String>,
     expanded_receipt: Option<String>,
     more: Option<FocusHandle>,
@@ -49,6 +43,7 @@ pub(super) struct Live {
     port: Rc<Cell<Bounds<Pixels>>>,
     geometry: timeline::Geometry,
     timeline_scroll: ScrollHandle,
+    history_scroll: ScrollHandle,
     time_zoom: usize,
     time_offset: f64,
     hook_menu: Option<String>,
@@ -79,6 +74,16 @@ fn tab(
 }
 
 impl Live {
+    fn matches_run(
+        &self,
+        run: &orbita_app::engine::Run,
+        project: Option<&std::path::Path>,
+    ) -> bool {
+        self.run == run.id
+            && self.revision == run.context.revision
+            && self.project.as_deref() == project
+    }
+
     fn switch_view(&mut self, view: View) {
         self.more = None;
         self.hook_menu = None;
@@ -128,7 +133,8 @@ impl Live {
                     .top(px(header - 3.))
                     .opacity(0.2 + 0.8 * opacity)
                     .on_children_prepainted(move |children, _, _| size.set(children[0].size))
-                    .child(menu)
+                    .overflow_hidden()
+                    .child(named_sheet(p, "live-menu-frame").child(menu))
                     .into_any_element(),
             );
         }
@@ -157,7 +163,8 @@ impl Live {
     }
 
     fn select_evidence(&mut self, id: String) {
-        self.selected = (self.zoom > 0.).then(|| id.clone());
+        self.center_inspected = self.zoom > 0.;
+        self.history_scroll = ScrollHandle::default();
         self.inspect = Some(id);
         self.hover = None;
     }
@@ -166,6 +173,8 @@ fn status(status: &str, p: Palette) -> (&'static str, &'static str, Hsla) {
     match status {
         "done" => ("已完成", "circle-check", p.ok),
         "failed" => ("失败", "circle-alert", p.danger),
+        "timeout" => ("已超时", "clock-3", p.warn),
+        "cancelled" => ("已取消", "circle-dashed", p.muted),
         "error" => ("工具异常", "circle-alert", p.warn),
         "interrupted" => ("已中断", "circle-alert", p.warn),
         "stopped" => ("调度结束", "circle-dashed", p.muted),
@@ -251,6 +260,24 @@ pub(in crate::desktop) fn hook_numbers(
     Records::new(run, &nodes, None).hook_numbers()
 }
 
+pub(in crate::desktop) fn action_heading(run: &orbita_app::engine::Run) -> &'static str {
+    if run.terminal && run.phase == "done" && run.context.review_waiting && run.pending.is_null() {
+        "可选操作"
+    } else {
+        "待办操作"
+    }
+}
+
+pub(in crate::desktop) fn progress_detail(run: &orbita_app::engine::Run) -> &str {
+    match run.detail.as_str() {
+        "Delivery complete. Finalization is optional." => "成果已交付，可按需定稿或退回修订。",
+        "Workflow complete." => "工作流已完成",
+        "Workflow cancelled." => "工作流已停止",
+        "Ready for a local round." => "可推进一轮",
+        detail => detail,
+    }
+}
+
 fn journal_detail(kind: &str, detail: &str) -> String {
     // event_detail can prepend the phase to the failure message.
     if matches!(kind, "action_failed" | "action_exhausted")
@@ -323,9 +350,11 @@ fn hook_result<'a>(n: &'a Node, identity: &records::Identity) -> &'a str {
         return feedback;
     }
     match (identity.handler.as_str(), n.status.as_str()) {
-        (rules::LOCAL, "done") => "本地通知已送达",
-        (rules::LOCAL, "queued") => "通知已登记，等待送达回执",
-        (rules::LOCAL, "failed") => "本地通知发送失败",
+        (rules::LOCAL, "done") => "已写入本地通知记录",
+        (rules::LOCAL, "queued") => "已登记，等待写入本地通知记录",
+        (rules::LOCAL, "failed") => "写入本地通知记录失败",
+        (rules::LOCAL, "timeout") => "写入本地通知记录超时",
+        (rules::LOCAL, "cancelled") => "已取消写入本地通知记录",
         (rules::SEND, "done") => "接收会话已收到消息",
         (rules::SEND, "queued") => "消息已登记，等待接收回执",
         (rules::SEND, "failed") => "会话消息发送失败",
@@ -407,6 +436,55 @@ fn hook_times(n: &Node, start: i64) -> String {
 }
 
 impl Desktop {
+    fn remember_live_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self
+            .live
+            .inspect
+            .clone()
+            .filter(|id| !id.contains(":local:"));
+        if let Err(error) = self.model.save_live_location(self.live.view, selected) {
+            self.error(error, window, cx);
+        }
+    }
+
+    fn close_evidence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.live.inspect = None;
+        self.live.hover = None;
+        self.remember_live_location(window, cx);
+        cx.notify();
+    }
+
+    fn open_recorded_session(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Reading history uses the foreground job slot. Keep the scheduler and
+        // its scoped stop handle alive while the user inspects this launch.
+        if let Some(job) = self.model.busy() {
+            if !self.model.can_background() {
+                return self.error(anyhow::anyhow!("正在{job}，完成后可打开会话。"), window, cx);
+            }
+            if !self.model.run.as_ref().is_some_and(|run| {
+                self.live.matches_run(run, self.model.library.project())
+                    && !run.context.damaged
+                    && run.context.links.iter().any(|link| {
+                        link.record.as_ref().is_some_and(|event| {
+                            matches!(event.kind.as_str(), "pi_session" | "workflow_hook")
+                                && !event.session.is_empty()
+                                && format!("{}:{}", link.task, event.id) == id
+                        })
+                    })
+            }) {
+                return self.error(
+                    anyhow::anyhow!("当前运行或来源会话已变更，请刷新。"),
+                    window,
+                    cx,
+                );
+            }
+            if let Err(error) = self.model.park_round() {
+                return self.error(error, window, cx);
+            }
+        }
+        self.dispatch(Action::Tracking(Command::Session(id)), window, cx);
+    }
+
     fn open_execution(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(focused) = window.focused(cx)
             && self
@@ -418,18 +496,17 @@ impl Desktop {
             self.live.restore_focus = Some(focused);
         }
         self.live.select_evidence(id.clone());
-        if self.model.busy().is_none()
-            && self.model.run.as_ref().is_some_and(|run| {
-                run.context.links.iter().any(|l| {
-                    l.record.as_ref().is_some_and(|e| {
-                        e.kind == "pi_session"
-                            && !e.session.is_empty()
-                            && format!("{}:{}", l.task, e.id) == id
-                    })
+        self.remember_live_location(window, cx);
+        if self.model.run.as_ref().is_some_and(|run| {
+            run.context.links.iter().any(|l| {
+                l.record.as_ref().is_some_and(|e| {
+                    e.kind == "pi_session"
+                        && !e.session.is_empty()
+                        && format!("{}:{}", l.task, e.id) == id
                 })
             })
-        {
-            self.dispatch(Action::Tracking(Command::Session(id)), window, cx);
+        }) {
+            self.open_recorded_session(id, window, cx);
         } else {
             cx.notify();
         }
@@ -505,8 +582,9 @@ impl Desktop {
                             ),
                         )
                     })
-                    .on_click(cx.listener(move |d, _, _, cx| {
+                    .on_click(cx.listener(move |d, _, w, cx| {
                         d.live.switch_view(view);
+                        d.remember_live_location(w, cx);
                         cx.notify();
                     })),
             );
@@ -539,13 +617,17 @@ impl Desktop {
         let mounted = window.with_global_id("live-run".into(), |id, window| {
             window.with_element_state(id, |previous, _| (previous.is_some(), ()))
         });
-        let continuing = mounted && self.live.run == run.id;
+        let project = self.model.library.project();
+        let same_run = self.live.matches_run(run, project);
+        let continuing = mounted && same_run;
         if !mounted {
             self.live.more = None;
         }
-        if self.live.run != run.id {
+        if !same_run {
             self.live = Live {
                 run: run.id.clone(),
+                project: project.map(std::path::Path::to_owned),
+                revision: run.context.revision,
                 ..Default::default()
             }
         }
@@ -556,23 +638,50 @@ impl Desktop {
             .as_ref()
             .and_then(|workflow| workflow.final_reviewer());
         let facts = Records::new(run, &nodes, reviewer);
-        for (i, n) in nodes.iter_mut().enumerate() {
-            let data = facts.ids[i].execution();
-            // Keep the launch-specific title (including the invocation number)
-            // when the session metadata repeats the same assignment.
-            if n.kind == "agent" && (n.title.is_empty() || n.title == n.role) {
-                if let Some(title) = data["title"].as_str().filter(|s| !s.is_empty()) {
-                    n.title = title.to_owned();
-                } else if let Some(role) = self
-                    .model
-                    .snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.roles.iter().find(|role| role.id == n.role))
-                {
-                    n.title = role.name.clone();
+        let mut sessions = std::collections::HashSet::new();
+        let mut role_names = std::collections::HashMap::new();
+        for i in 0..nodes.len() {
+            let n = &nodes[i];
+            if n.kind != "agent" {
+                continue;
+            }
+            let identity = &facts.ids[i];
+            if !identity.session.is_empty() {
+                sessions.insert(identity.session.as_str());
+            }
+            let data = identity.execution();
+            // Preserve invocation-specific titles. A fork's public receipt
+            // can arrive after launch, so resolve its name in this snapshot.
+            if n.title.is_empty() || n.title == n.role {
+                let title = data["title"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        let j = facts.parent[i]?;
+                        let parent = &nodes[j];
+                        (parent.kind == "hook"
+                            && !parent.title.is_empty()
+                            && parent.title != facts.ids[j].handler)
+                            .then_some(parent.title.as_str())
+                    })
+                    .or_else(|| {
+                        let snapshot = self.model.snapshot.as_ref()?;
+                        if role_names.is_empty() {
+                            role_names.extend(
+                                snapshot
+                                    .roles
+                                    .iter()
+                                    .map(|role| (role.id.as_str(), role.name.as_str())),
+                            );
+                        }
+                        role_names.get(n.role.as_str()).copied()
+                    });
+                if let Some(title) = title {
+                    nodes[i].title = title.to_owned();
                 }
             }
-            if n.kind == "agent" && n.status == "running" {
+            let n = &mut nodes[i];
+            if n.status == "running" {
                 match data["state"].as_str() {
                     Some("done") => {
                         n.status = "done".into();
@@ -584,14 +693,25 @@ impl Desktop {
                 }
             }
         }
-        let sessions = nodes
-            .iter()
-            .zip(&facts.ids)
-            .filter(|(n, identity)| n.kind == "agent" && !identity.session.is_empty())
-            .map(|(_, identity)| &identity.session)
-            .collect::<std::collections::HashSet<_>>()
-            .len();
+        let sessions = sessions.len();
         let lanes = timeline::Lanes::cached(&nodes, &facts, &mut self.live.geometry);
+        if !same_run && let Some((view, selected)) = self.model.live_location() {
+            self.live.switch_view(view);
+            if matches!(view, View::Graph | View::Time)
+                && let Some(id) = selected
+                && let Some(i) = nodes.iter().position(|node| node.id == id)
+            {
+                self.live.select_evidence(id.to_owned());
+                self.live.center_inspected = true;
+                if view == View::Time {
+                    let mut rows = lanes.rows.clone();
+                    rows.sort_by_key(|&j| nodes[j].at);
+                    if let Some(index) = rows.iter().position(|&j| j == i) {
+                        self.live.timeline_scroll.scroll_to_item(index + 1);
+                    }
+                }
+            }
+        }
         if self.live.inspect.is_none()
             && let Some(previous) = self.live.restore_focus.take()
         {
@@ -638,7 +758,9 @@ impl Desktop {
         let writable = !run.context.read_only;
         self.live.requested_action = None;
         let has_actions = writable && !run.actions.is_empty();
-        let round = if busy || !writable || !pending.is_empty() || self.model.project_running() {
+        let action_heading = action_heading(run);
+        let project_running = self.model.project_running();
+        let round = if busy || !writable || !pending.is_empty() || project_running {
             None
         } else if let Some(event) = run.retry_event() {
             Some((
@@ -669,6 +791,48 @@ impl Desktop {
             (84. - sidebar_width).max(12.)
         };
         let compact = width - inset < 720. * scale;
+        let primary = if writable && !pending.is_empty() {
+            let hint = pending
+                .first()
+                .and_then(|request| request.questions.first())
+                .map(|question| question.text.clone());
+            Some((
+                "live-answer",
+                "待决策".to_owned(),
+                Some(Action::Go(Page::Decision)),
+                false,
+                hint,
+            ))
+        } else if let Some((id, title, action, hint)) = round.as_ref() {
+            Some((
+                *id,
+                (*title).to_owned(),
+                Some(action.clone()),
+                false,
+                Some((*hint).to_owned()),
+            ))
+        } else if has_actions {
+            let labels = run
+                .actions
+                .iter()
+                .filter_map(|action| action["label"].as_str())
+                .collect::<Vec<_>>();
+            let hint = labels.join("\n");
+            let title = match labels.as_slice() {
+                [one] => caption(one, if compact { 8 } else { 20 }),
+                _ => format!("{action_heading} · {}", run.actions.len()),
+            };
+            Some((
+                "live-actions",
+                title,
+                None,
+                true,
+                (!hint.is_empty()).then_some(hint),
+            ))
+        } else {
+            None
+        };
+        let primary_id = primary.as_ref().map(|(id, _, _, _, _)| *id);
         let subtitle = match self.live.view {
             View::Journal => " · 事件记录",
             View::Sessions => " · 全部会话",
@@ -694,10 +858,10 @@ impl Desktop {
         } else {
             run.title.trim()
         };
-        let info = format!(
-            "{phase} · 运行 #{} · {sessions} 会话{subtitle}",
-            compact_id(&run.id)
-        );
+        let mut info = format!("运行 #{} · {sessions} 会话{subtitle}", compact_id(&run.id));
+        if unconfirmed || run.action_failed() || run.phase == "blocked" || run.terminal {
+            info.push_str(&format!(" · {}", run.status_label()));
+        }
         let hint = format!(
             "{subject}\n运行 #{} · 修订 {} · {phase}\n{}",
             run.id,
@@ -718,7 +882,13 @@ impl Desktop {
                 let (title, action) = if self.model.snapshot.is_none() {
                     ("运行历史", Action::Go(Page::History))
                 } else if !run.context.read_only
-                    && let Some(key) = self.sidebar.workflow_key(&run.context.digest)
+                    && let Some(key) = run.context.workflow_key.as_deref()
+                    && self
+                        .model
+                        .library
+                        .choices()
+                        .iter()
+                        .any(|&(id, _)| id == key)
                     && self.model.studio.can_reopen_recording(key, &run.definition)
                 {
                     (
@@ -769,41 +939,6 @@ impl Desktop {
                             .truncate(),
                     ),
             );
-        top = top.child(modes);
-        if !busy {
-            top = top.child(
-                live_icon("workspace-menu", "search", "搜索与导航  ⌘K", p)
-                    .on_click(cx.listener(|d, _, w, c| d.toggle_menu(w, c))),
-            );
-        }
-        if !run.terminal
-            && !run.context.read_only
-            && !self.model.background.iter().any(|b| {
-                b.active()
-                    && b.target.id == run.id
-                    && self.model.library.project() == Some(b.target.repo.as_path())
-            })
-        {
-            top = top.child(self.stop_workflow_button(cx));
-        }
-        let more_button = self
-            .live
-            .more_button
-            .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true));
-        top = top.child(
-            live_icon("live-more", "ellipsis", "更多运行操作", p)
-                .track_focus(more_button)
-                .aria_expanded(self.live.more.is_some())
-                .bg(row_selection(p, self.live.more.is_some()))
-                .on_click(cx.listener(|d, _, w, c| {
-                    d.live.hook_menu = None;
-                    d.live.hover = None;
-                    let first = c.focus_handle().tab_index(0).tab_stop(true);
-                    w.focus(&first, c);
-                    d.live.more = Some(first);
-                    c.notify();
-                })),
-        );
         let open_actions = |from_menu: bool| {
             let target =
                 match run.actions.as_slice() {
@@ -822,15 +957,68 @@ impl Desktop {
                 }
             })
         };
+        if !compact && let Some((id, title, action, is_actions, hint)) = &primary {
+            let mut operation = button_enabled(*id, title.to_owned(), p, true, !busy);
+            if let Some(hint) = hint {
+                operation = operation.tooltip(timeline::tooltip(hint.to_owned()));
+                if *is_actions {
+                    operation =
+                        operation.aria_label(format!("{title} · {}", hint.replace('\n', " · ")));
+                }
+            }
+            if !busy {
+                operation = if *is_actions {
+                    operation.on_click(open_actions(false))
+                } else if let Some(action) = action {
+                    operation.on_click(Desktop::on_click(cx, action.clone()))
+                } else {
+                    operation
+                };
+            }
+            top = top.child(operation);
+        }
+        top = top.child(modes);
+        if !run.terminal && !run.context.read_only {
+            top = top.child(self.stop_workflow_button(cx));
+        }
+        if !busy {
+            top = top.child(
+                live_icon("workspace-menu", "search", "搜索与导航  ⌘K", p)
+                    .on_click(cx.listener(|d, _, w, c| d.toggle_menu(w, c))),
+            );
+        }
+        let more_button = self
+            .live
+            .more_button
+            .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true));
+        let more_title = primary.as_ref().filter(|_| compact).map_or_else(
+            || "更多运行操作".to_owned(),
+            |(_, title, _, _, _)| format!("{title} · 更多运行操作"),
+        );
+        top = top.child(
+            icon_button("live-more", "ellipsis", p)
+                .aria_label(more_title.clone())
+                .tooltip(timeline::tooltip(more_title))
+                .track_focus(more_button)
+                .aria_expanded(self.live.more.is_some())
+                .bg(row_selection(p, self.live.more.is_some()))
+                .on_click(cx.listener(|d, _, w, c| {
+                    d.live.hook_menu = None;
+                    d.live.hover = None;
+                    let first = c.focus_handle().tab_index(0).tab_stop(true);
+                    w.focus(&first, c);
+                    d.live.more = Some(first);
+                    c.notify();
+                })),
+        );
         let mut menu = self.live.more.as_ref().map(|first| {
-            let mut menu = sheet(p)
+            let mut menu = col()
                 .id("live-menu")
                 .tab_group()
                 .aria_label("运行操作")
-                .border_1()
-                .border_color(p.line)
-                .w(px((288. * scale).min(width - 24.)))
-                .max_h(px(height - header - 12.))
+                .min_h_0()
+                .w(px((288. * scale).min(width - 24.) - 2.))
+                .max_h(px(height - header - 14.))
                 .overflow_y_scroll()
                 .p_2()
                 .gap_1()
@@ -869,6 +1057,7 @@ impl Desktop {
                         .on_click(cx.listener(move |d, _, w, c| {
                             d.close_live_menu(w, c);
                             d.live.switch_view(view);
+                            d.remember_live_location(w, c);
                         })),
                 );
             }
@@ -892,11 +1081,39 @@ impl Desktop {
                         })),
                 );
             }
+            if compact && let Some((id, title, action, is_actions, hint)) = &primary {
+                let mut operation = button_enabled(*id, title.to_owned(), p, true, !busy);
+                if let Some(hint) = hint {
+                    operation = operation.tooltip(timeline::tooltip(hint.to_owned()));
+                    if *is_actions {
+                        operation = operation
+                            .aria_label(format!("{title} · {}", hint.replace('\n', " · ")));
+                    }
+                }
+                if !busy {
+                    operation = if *is_actions {
+                        operation.on_click(open_actions(true))
+                    } else if let Some(action) = action {
+                        operation.on_click(Desktop::on_click(cx, action.clone()))
+                    } else {
+                        operation
+                    };
+                }
+                menu = menu.child(operation).child(divider(p));
+            }
             if busy {
                 menu = menu.child(self.busy_controls(cx).flex_wrap().flex_none());
                 for (id, title, visible) in [
-                    ("live-answer", "待决策", writable && !pending.is_empty()),
-                    ("live-actions", "待办操作", has_actions),
+                    (
+                        "live-answer",
+                        "待决策",
+                        writable && !pending.is_empty() && primary_id != Some("live-answer"),
+                    ),
+                    (
+                        "live-actions",
+                        action_heading,
+                        has_actions && primary_id != Some("live-actions"),
+                    ),
                     ("live-details", "任务详情", true),
                 ] {
                     if visible {
@@ -906,19 +1123,42 @@ impl Desktop {
             } else {
                 let mut options = vec![];
                 if !run.context.read_only {
-                    if !pending.is_empty() {
+                    if !pending.is_empty() && primary_id != Some("live-answer") {
                         options.push(("live-answer", "待决策", Action::Go(Page::Decision)));
                     }
-                    if has_actions {
+                    if has_actions && primary_id != Some("live-actions") {
                         menu = menu.child(
                             menu_option(action_row("live-actions"), p)
-                                .aria_label("待办操作")
-                                .child(label("待办操作", BODY, p.ink))
+                                .aria_label(action_heading)
+                                .child(label(action_heading, BODY, p.ink))
                                 .on_click(open_actions(true)),
                         );
                     }
                     if run.can_advance && !run.action_failed() && pending.is_empty() {
-                        options.push(("live-continuous", "连续推进项目队列", Action::Continuous));
+                        if project_running {
+                            let waiting = "等待本项目后台轮次结束";
+                            menu = menu.child(
+                                col()
+                                    .flex_none()
+                                    .child(
+                                        button_enabled(
+                                            "live-continuous",
+                                            "连续推进项目队列",
+                                            p,
+                                            false,
+                                            false,
+                                        )
+                                        .tooltip(timeline::tooltip(waiting.to_owned())),
+                                    )
+                                    .child(label(waiting, CAPTION, p.muted).px_2()),
+                            );
+                        } else {
+                            options.push((
+                                "live-continuous",
+                                "连续推进项目队列",
+                                Action::Continuous,
+                            ));
+                        }
                     }
                 }
                 if !run.context.damaged && !brief.is_empty() {
@@ -963,8 +1203,8 @@ impl Desktop {
         let drawer_width = (width * 0.4).clamp(350., 440.).min(width);
         let drawer = self.evidence(&nodes, &facts, drawer_width, cx);
         let workspace = width - if drawer.is_some() { drawer_width } else { 0. };
-        let mut view = col().relative().size_full().child(top);
-        let mut body_height = height - header;
+        let view = col().relative().size_full().child(top);
+        let body_height = height - header;
         let failed_event = run
             .events
             .iter()
@@ -1024,54 +1264,16 @@ impl Desktop {
                 "A run is already using this task or its files." => {
                     "已有执行正在使用此任务或其文件".into()
                 }
-                _ => run.detail.clone(),
+                _ => progress_detail(run).to_owned(),
             }
         };
-        if round.is_some() || has_actions || question.is_some() || !run.terminal || !writable {
-            let stacked = compact
-                && (round.is_some()
-                    || has_actions
-                    || writable && question.is_some()
-                    || failed_event.is_some());
-            let line = 44. * scale.max(1.);
-            let bar_height = if stacked { line * 2. } else { line };
-            body_height -= bar_height;
-            let mut bar = row().flex_none().h(px(line)).gap_2();
-            if let Some((id, title, action, hint)) = round {
-                bar = bar.child(
-                    control(id, title, action, true, p, cx)
-                        .tooltip(timeline::tooltip(hint.to_owned())),
-                );
-            }
-            if writable && question.is_some() {
-                bar = bar.child(
-                    button_enabled("answer-now", "回答问题", p, true, !busy).when(!busy, |el| {
-                        el.on_click(Desktop::on_click(cx, Action::Go(Page::Decision)))
-                    }),
-                );
-            }
-            if has_actions {
-                let labels = run
-                    .actions
-                    .iter()
-                    .filter_map(|a| a["label"].as_str())
-                    .collect::<Vec<_>>();
-                let title = match labels.as_slice() {
-                    [one] => caption(one, if compact { 8 } else { 20 }),
-                    _ => format!("待办操作 · {}", run.actions.len()),
-                };
-                bar = bar.child(
-                    button_enabled("available-actions", title, p, false, !busy)
-                        .when(!busy, |el| el.on_click(open_actions(false)))
-                        .tooltip(timeline::tooltip(labels.join("\n"))),
-                );
-            }
-            let reason = if let Some(job) = self.model.busy() {
-                format!("{job} · {reason}")
-            } else {
-                reason
-            };
-            let explanation = label(
+        let reason = if let Some(job) = self.model.busy() {
+            format!("{job} · {reason}")
+        } else {
+            reason
+        };
+        if let Some(menu) = menu.as_mut() {
+            menu.extend([label(
                 caption(&reason, 160),
                 CAPTION,
                 if run.action_failed() || run.phase == "blocked" {
@@ -1081,31 +1283,20 @@ impl Desktop {
                 },
             )
             .id("live-reason")
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .tooltip(timeline::tooltip(reason));
+            .px_2()
+            .flex_none()
+            .tooltip(timeline::tooltip(reason))
+            .into_any_element()]);
             if let Some((index, _)) = failed_event {
-                bar = bar.child(
-                    button_enabled("failure-event", "失败记录", p, false, !busy)
-                        .when(!busy, |el| {
-                            el.on_click(Desktop::on_click(cx, view_doc(Document::Event(index))))
-                        }),
-                );
+                let mut entry = button_enabled("failure-event", "失败记录", p, false, !busy);
+                if !busy {
+                    entry = entry.on_click(cx.listener(move |d, _, w, c| {
+                        d.close_live_menu(w, c);
+                        d.dispatch(view_doc(Document::Event(index)), w, c);
+                    }));
+                }
+                menu.extend([entry.into_any_element()]);
             }
-            let strip = col()
-                .flex_none()
-                .h(px(bar_height))
-                .px_3()
-                .border_b_1()
-                .border_color(p.line);
-            view = view.child(if stacked {
-                strip
-                    .child(row().h(px(line)).child(explanation))
-                    .child(bar.id("live-actions-scroll").overflow_x_scroll())
-            } else {
-                strip.child(bar.child(explanation))
-            });
         }
         let empty = if !busy && writable && !pending.is_empty() {
             "等待答复"
@@ -1127,7 +1318,7 @@ impl Desktop {
         } else if self.live.view == View::Graph {
             let (tools, canvas, trail) =
                 self.trace_graph(&lanes, &nodes, &facts, (workspace, body_height), window, cx);
-            let graph = col().relative().flex_1().min_h_0().bg(p.bg).child(canvas);
+            let graph = col().relative().flex_1().min_h_0().child(canvas);
             if workspace < 250. * scale {
                 menu = menu.map(|m| m.child(row().flex_none().child(tools)));
                 graph.into_any_element()
@@ -1250,20 +1441,35 @@ impl Desktop {
             }),
             |view, i| {
                 view.child(
-                    sheet(p)
-                        .id("execution-summary")
+                    div()
                         .absolute()
                         .right_3()
                         .bottom(px(42.))
-                        .w(px(312.))
-                        .max_h(px(248.))
-                        .overflow_y_scroll()
-                        .p_3()
-                        .child(label(
-                            self.session_summary(&nodes[i], &facts, i),
-                            12.,
-                            p.ink,
-                        )),
+                        .overflow_hidden()
+                        .child(
+                            named_sheet(p, "execution-summary-frame")
+                                .w(px(312.))
+                                .max_h(px(248.))
+                                .child(
+                                    col()
+                                        .id(SharedString::from(format!(
+                                            "execution-summary-{}",
+                                            nodes[i].id
+                                        )))
+                                        .min_h_0()
+                                        .w_full()
+                                        .overflow_y_scroll()
+                                        .p_3()
+                                        .child(
+                                            label(
+                                                self.session_summary(&nodes[i], &facts, i),
+                                                12.,
+                                                p.ink,
+                                            )
+                                            .flex_none(),
+                                        ),
+                                ),
+                        ),
                 )
             },
         )
@@ -1280,7 +1486,11 @@ impl Desktop {
         .into_any_element()
     }
 
-    fn close_live_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::desktop) fn close_live_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.live.more = None;
         if let Some(handle) = &self.live.more_button {
             window.focus(handle, cx);
@@ -1363,12 +1573,7 @@ impl Desktop {
                                 .find(|n| n.id == projected || n.event == Some(index))
                         }) {
                             d.live.switch_view(View::Graph);
-                            if node.kind == "agent" {
-                                d.open_execution(node.id, w, c);
-                            } else {
-                                d.live.select_evidence(node.id);
-                                c.notify();
-                            }
+                            d.open_execution(node.id, w, c);
                         } else {
                             d.dispatch(view_doc(Document::Event(index)), w, c)
                         }
@@ -1546,18 +1751,12 @@ impl Desktop {
                     .on_click(Desktop::on_click(cx, view_doc(Document::Event(index))));
             } else {
                 let id = n.id.clone();
-                let session = n.kind == "agent";
                 line = line
                     .cursor_pointer()
                     .child(glyph("chevron-right", 16., p.muted))
                     .on_click(cx.listener(move |d, _, w, cx| {
                         d.live.switch_view(View::Graph);
-                        if session {
-                            d.open_execution(id.clone(), w, cx);
-                        } else {
-                            d.live.select_evidence(id.clone());
-                            cx.notify();
-                        }
+                        d.open_execution(id.clone(), w, cx);
                     }));
             }
             list = list.child(line);

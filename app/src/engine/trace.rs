@@ -410,7 +410,7 @@ fn tool_receipts(db: &Db<'_>, task: &Task) -> Result<HashMap<(i64, String), (Val
          WHERE e.task_id=?1 AND e.kind='workflow_hook_tool_reserved'
            AND e.data->>'handler'='tool:notify_local' AND m.value->>'target'='local'
            AND m.value->>'id'=e.data->>'notification' AND m.value->>'event'=e.data->>'event'
-           AND m.value->>'state' IN ('delivered','failed','cancelled')
+           AND m.value->>'state' IN ('delivered','failed','cancelled','timeout')
          UNION ALL
          SELECT e.revision,e.data->>'hook_key',e.data->'response'->'message_id',m.delivery_state
          FROM events e JOIN work_messages m ON m.id=e.data->'response'->>'message_id'
@@ -459,6 +459,11 @@ fn append(db: &Db<'_>, task: &Task, child: bool, out: &mut Vec<TraceLink>) -> Re
     .unwrap_or_default();
     let mut reviews = HashMap::<i64, Reviews>::new();
     let mut titles = HashMap::new();
+    let stored_title = task.spec["title"].as_str().unwrap_or_default();
+    let summary = super::task_title(
+        stored_title,
+        task.spec["objective"].as_str().unwrap_or_default(),
+    );
     let mut titled_launches = HashMap::new();
     let mut untitled_launches = HashMap::<(i64, String), usize>::new();
     while let Some(row) = rows.next()? {
@@ -586,24 +591,30 @@ fn append(db: &Db<'_>, task: &Task, child: bool, out: &mut Vec<TraceLink>) -> Re
         if kind == "orch_node_created"
             && let Some(node) = field(&d, "node_id")
         {
-            titles.insert((revision, node.to_owned()), text(&d["title"]));
+            let root = d["depth"] == 0 && d["parent_id"].is_null();
+            titles.insert((revision, node.to_owned()), (text(&d["title"]), root));
         }
         let title = match kind.as_str() {
-            "pi_session" => field(&d, "assignment_title")
-                .map(excerpt)
-                .or_else(|| {
-                    titles
-                        .get(&(revision, field(&d, "orch_node_id")?.to_owned()))
-                        .cloned()
-                })
-                .filter(|title| !title.trim().is_empty())
-                .unwrap_or_else(|| {
-                    if revision == task.revision && d["orch_node_id"].is_null() && role.is_empty() {
-                        text(&task.spec["title"])
-                    } else {
-                        String::new()
-                    }
-                }),
+            "pi_session" => {
+                let node = field(&d, "orch_node_id");
+                let assignment = node.and_then(|id| titles.get(&(revision, id.to_owned())));
+                let root = revision == task.revision
+                    && d["hook_key"].is_null()
+                    && (role.is_empty() || definition["entry"] == role)
+                    && (node.is_none()
+                        || node == Some(task.id.as_str())
+                        || assignment.is_some_and(|(_, root)| *root));
+                let title = field(&d, "assignment_title")
+                    .or_else(|| assignment.map(|(title, _)| title.as_str()))
+                    .filter(|title| !title.trim().is_empty());
+                // Only the root's inherited task title can represent the quote
+                // envelope. A delegation or review keeps its own exact title.
+                if root && title.is_none_or(|title| title == stored_title) {
+                    excerpt(summary)
+                } else {
+                    title.map(excerpt).unwrap_or_default()
+                }
+            }
             "workflow_hook" => declared
                 .and_then(|(list, i)| field(&list[i], "name"))
                 .map(excerpt)
@@ -729,9 +740,15 @@ fn append(db: &Db<'_>, task: &Task, child: bool, out: &mut Vec<TraceLink>) -> Re
                                 && id == &response["id"] =>
                         {
                             if state == "delivered" {
+                                let notification = exact(id);
+                                if !notification.is_empty() {
+                                    event.detail.push_str(&format!(
+                                        "\n已写入本地通知记录 · notification-{notification}.txt"
+                                    ));
+                                }
                                 "done"
                             } else {
-                                "failed"
+                                state.as_str()
                             }
                         }
                         Some((id, state))

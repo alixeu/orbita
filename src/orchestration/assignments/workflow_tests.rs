@@ -4,6 +4,7 @@ use crate::store::TaskMode;
 use crate::workflow::{builtin, config, roles};
 
 mod checked_implementation;
+mod nexus;
 
 pub(crate) fn dispatch(phase: &str, context: &Value, args: &[Value]) -> Result<Value> {
     let mut reservations = crate::orchestration::delegation::Reservations::default();

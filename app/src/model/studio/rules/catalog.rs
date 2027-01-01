@@ -18,7 +18,7 @@ pub fn target<'a>(d: &'a Design, h: &Hook) -> Option<&'a str> {
 
 pub fn action(d: &Design, handler: &str) -> String {
     match handler {
-        super::LOCAL => "Bash · 本地通知",
+        super::LOCAL => "写入本地通知记录",
         super::SEND => "发送会话消息",
         "sample" => "采样检查",
         "github_sync" => "同步到 GitHub",

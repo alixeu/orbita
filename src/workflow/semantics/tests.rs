@@ -36,6 +36,7 @@ fn notification_is_action_only_with_one_fixed_recipient() -> Result<()> {
     let tools = catalog()?;
     let notify = &tools["notify_local"];
     assert_eq!(notify.action, Some(Action::NotifyLocal));
+    assert_eq!(notify.label, local_notification().label);
     assert!(notify.triggers.is_empty());
     assert!(notify.fields(Stage::After, Source::Receipt).is_none());
     assert_eq!(notify.inputs.len(), 1);
@@ -142,6 +143,69 @@ fn matcher_keys_round_trip_without_exposing_private_inputs() -> Result<()> {
     assert!(
         tools["thread_send"].receipts["message_id"]
             .reference(&json!(0))
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn task_and_thread_receipts_are_typed_and_available_only_after_execution() -> Result<()> {
+    let tools = catalog()?;
+    let status = &tools["task_status"];
+    let running = json!("running");
+    let working = json!("working");
+    let summary = &status.receipts["status"];
+    let detail = &status.receipts["work_state"];
+    assert!(summary.reference(&running).is_some());
+    assert!(summary.reference(&working).is_none());
+    assert!(detail.reference(&working).is_some());
+    assert!(detail.reference(&running).is_none());
+    for tool in tools.values().filter(|tool| !tool.triggers.is_empty()) {
+        for source in [Source::Outcome, Source::Receipt] {
+            assert!(tool.fields(Stage::Before, source).is_none());
+            assert!(tool.fields(Stage::After, source).is_some());
+        }
+    }
+    for key in ["run_id", "call_id", "parent_call_id"] {
+        let id = status.field(Stage::Before, Source::Context, key).unwrap();
+        assert!(id.reference(&json!(1)).is_none());
+    }
+    let read = &tools["thread_read"];
+    assert_eq!(read.receipts["view"].schema, read.inputs["view"].schema);
+    assert!(read.receipts["total"].reference(&json!(0)).is_some());
+    assert!(read.receipts["offset"].reference(&json!(-1)).is_none());
+    assert!(read.receipts["version"].reference(&json!(1)).is_some());
+    assert!(
+        tools["request_decision"].receipts["request_id"]
+            .reference(&json!(1))
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn mixed_identifiers_compare_without_coercing_numeric_text() -> Result<()> {
+    let read = &catalog()?["thread_read"];
+    for field in [
+        &read.inputs["message_id"],
+        &read.inputs["version"],
+        &read.receipts["version"],
+    ] {
+        let text = json!("123");
+        let integer = field.integer_alternative("123").unwrap();
+        assert_eq!(integer, json!(123));
+        assert!(field.matches(&text, Operator::Equals, &text)?);
+        assert!(field.matches(&integer, Operator::Equals, &integer)?);
+        assert!(!field.matches(&text, Operator::Equals, &integer)?);
+        assert!(!field.matches(&integer, Operator::Equals, &text)?);
+        for id in ["00123", "1.2", "1e3", "brief:123", "18446744073709551616"] {
+            assert!(field.integer_alternative(id).is_none());
+            assert!(field.reference(&json!(id)).is_some());
+        }
+    }
+    assert!(
+        read.inputs["thread_id"]
+            .integer_alternative("123")
             .is_none()
     );
     Ok(())

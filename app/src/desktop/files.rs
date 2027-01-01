@@ -1,4 +1,4 @@
-use super::Desktop;
+use super::{Desktop, sidebar::Template};
 use crate::model::{Action, Model};
 use anyhow::{Context as _, Result, ensure};
 use gpui::{AsyncWindowContext, Context, PathPromptOptions, Window};
@@ -8,17 +8,17 @@ use std::path::{Path, PathBuf};
 // Native panels complete asynchronously. Bind the choice to the original project
 // and export selection, even if the window changes before macOS replies.
 enum Request {
-    Project,
+    Project { template: Option<Template> },
     Import,
     Workflow { name: String, copy: Box<Workflow> },
     Task { id: String, summary: bool },
 }
 
 impl Request {
-    fn begin(model: &mut Model, action: &Action) -> Result<Self> {
+    fn begin(model: &mut Model, action: &Action, template: Option<Template>) -> Result<Self> {
         model.perform(action.clone())?;
         Ok(match action {
-            Action::ChooseFolder => Self::Project,
+            Action::ChooseFolder => Self::Project { template },
             Action::Import => Self::Import,
             Action::Export => Self::Workflow {
                 name: format!("{}.json", model.library.title().replace(['/', ':'], "-")),
@@ -44,8 +44,8 @@ impl Request {
             Self::Workflow { name, .. } => name.clone(),
             Self::Task { summary: true, .. } => "orbita-summary.md".into(),
             Self::Task { id, .. } => format!("{id}.md"),
-            Self::Project | Self::Import => {
-                let folder = matches!(self, Self::Project);
+            Self::Project { .. } | Self::Import => {
+                let folder = matches!(self, Self::Project { .. });
                 let options = PathPromptOptions {
                     files: !folder,
                     directories: folder,
@@ -82,7 +82,7 @@ impl Request {
         ensure!(model.busy().is_none(), "请等待当前操作完成。");
         ensure!(model.library.project() == project, "项目已切换，请重试。");
         match self {
-            Self::Project => model.select_folder(path),
+            Self::Project { .. } => model.select_folder(path),
             Self::Import => model.import(&path),
             Self::Workflow { copy, .. } => {
                 copy.save(&path)
@@ -118,16 +118,26 @@ impl Desktop {
         ) {
             return false;
         }
-        match Request::begin(&mut self.model, action) {
+        let template = if matches!(action, Action::ChooseFolder) {
+            self.take_folder_template()
+        } else {
+            None
+        };
+        match Request::begin(&mut self.model, action, template) {
             Err(error) => self.error(error, window, cx),
             Ok(request) => {
+                let topic_template = match &request {
+                    Request::Project { template } => template.clone(),
+                    _ => None,
+                };
                 let project = self.model.library.project().map(ToOwned::to_owned);
                 cx.spawn_in(window, async move |desktop, cx| {
                     let selection = request.choose(cx).await;
+                    let selected_folder = selection.as_ref().is_ok_and(Option::is_some);
                     let _ = desktop.update_in(cx, |desktop, window, cx| {
                         let importing =
                             matches!(request, Request::Import) && matches!(selection, Ok(Some(_)));
-                        let choosing_project = matches!(request, Request::Project)
+                        let choosing_project = matches!(request, Request::Project { .. })
                             && desktop.model.library.project() == project.as_deref();
                         desktop.flush_inputs(cx);
                         let result = selection.and_then(|path| {
@@ -150,7 +160,15 @@ impl Desktop {
                         }
                         match result {
                             Err(error) => desktop.error(error, window, cx),
-                            Ok(()) => desktop.after_update(window, cx),
+                            Ok(()) => {
+                                if selected_folder
+                                    && switched
+                                    && let Some(template) = topic_template
+                                {
+                                    desktop.continue_folder_template(template, window, cx);
+                                }
+                                desktop.after_update(window, cx);
+                            }
                         }
                     });
                 })

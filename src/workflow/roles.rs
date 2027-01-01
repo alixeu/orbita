@@ -27,7 +27,7 @@ pub(super) fn self_call_limit(id: &str, role: &Value) -> Result<u64> {
 /// Caller authorization is required first. Pass None only for a task
 /// planner. Nested Pi calls use the same caller as direct calls. No mutable
 /// counter is consumed by reservations, siblings or retries. An unbound helper
-/// cannot reset the chain. Only a different bound role starts a new chain.
+/// cannot reset the chain, even through intervening bound roles.
 pub(crate) fn check_self_call(
     db: &crate::store::Db<'_>,
     task: &Task,
@@ -59,21 +59,21 @@ pub(crate) fn check_self_call(
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut count = 0;
-    let mut continues = |id: Option<&str>| -> Result<bool> {
-        let Some(id) = id else { return Ok(true) };
+    let mut count_role = |id: Option<&str>| -> Result<()> {
+        let Some(id) = id else { return Ok(()) };
         ensure!(
             definition["roles"][id].is_object(),
             "Unknown role in delegation chain."
         );
         if id != target {
-            return Ok(false);
+            return Ok(());
         }
         count += 1;
         ensure!(
             count <= limit,
             "Role {target:?} reached self_call_limit={limit}. Choose a different role."
         );
-        Ok(true)
+        Ok(())
     };
     for (index, owner) in std::iter::once(&live).chain(&parents).enumerate() {
         while let Some(current) = node.take() {
@@ -94,9 +94,7 @@ pub(crate) fn check_self_call(
             let Some(parent) = current.parent_id.as_deref() else {
                 break;
             };
-            if !continues(super::threads::workflow_role(db, owner, &current)?.as_deref())? {
-                return Ok(limit - count);
-            }
+            count_role(super::threads::workflow_role(db, owner, &current)?.as_deref())?;
             node = Some(dag::get_node(db, parent)?);
         }
         let binding = if owner.parent_id.is_none() {
@@ -104,9 +102,7 @@ pub(crate) fn check_self_call(
         } else {
             owner.data["workflow_role"].as_str()
         };
-        if !continues(binding)? {
-            return Ok(limit - count);
-        }
+        count_role(binding)?;
         if let Some(parent) = parents.get(index) {
             node = implementation::requester(db, parent, owner)?;
         }

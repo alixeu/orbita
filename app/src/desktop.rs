@@ -22,10 +22,36 @@ use crate::model::{
 use gpui::{prelude::*, *};
 use gpui_component::Root;
 use prism_ui::{ActivePrism, ColorMode, PerformancePolicy, Prism, PrismSettings, VisualLanguage};
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
+
+#[derive(Default)]
+enum ComposerBranchCache {
+    #[default]
+    Empty,
+    Loading {
+        project: PathBuf,
+        request: u64,
+    },
+    Ready {
+        project: PathBuf,
+        branch: Option<String>,
+    },
+}
+
+impl ComposerBranchCache {
+    fn project(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Empty => None,
+            Self::Loading { project, .. } | Self::Ready { project, .. } => Some(project),
+        }
+    }
+}
 
 struct Desktop {
     model: Model,
+    composer_branch_cache: ComposerBranchCache,
+    composer_branch_request: u64,
+    last_page: Page,
     collection: collection::Collection,
     quick: quick::Quick,
     palette: ui::Palette,
@@ -61,6 +87,7 @@ impl Desktop {
         .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                this.invalidate_composer_branch();
                 this.collection.reload(this.model.library.root());
                 cx.notify();
             }
@@ -71,10 +98,14 @@ impl Desktop {
             weak.update(cx, |this, cx| this.can_close(window, cx))
                 .unwrap_or(true)
         });
+        let last_page = model.page;
         let mut this = Self {
             collection: collection::Collection::load(model.library.root()),
-            quick: Default::default(),
             model,
+            composer_branch_cache: ComposerBranchCache::default(),
+            composer_branch_request: 0,
+            last_page,
+            quick: Default::default(),
             focus,
             popup: cx.focus_handle(),
             chat_info_previous: None,
@@ -102,7 +133,75 @@ impl Desktop {
             },
         };
         this.apply_theme(window, cx);
+        this.schedule_tick(window, cx);
         this
+    }
+
+    fn invalidate_composer_branch(&mut self) {
+        self.composer_branch_cache = ComposerBranchCache::Empty;
+    }
+
+    fn sync_composer_branch_context(&mut self) {
+        let entered_chat = self.model.page == Page::Chat && self.last_page != Page::Chat;
+        self.last_page = self.model.page;
+        let selected_project = self.model.library.project();
+        let project_changed = self
+            .composer_branch_cache
+            .project()
+            .is_some_and(|cached| Some(cached) != selected_project);
+        if entered_chat || project_changed {
+            self.invalidate_composer_branch();
+        }
+    }
+
+    pub(in crate::desktop) fn composer_branch(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let Some(project) = self.model.library.project().map(PathBuf::from) else {
+            if !matches!(&self.composer_branch_cache, ComposerBranchCache::Empty) {
+                self.invalidate_composer_branch();
+            }
+            return None;
+        };
+        match &self.composer_branch_cache {
+            ComposerBranchCache::Ready {
+                project: cached,
+                branch,
+            } if cached == &project => return branch.clone(),
+            ComposerBranchCache::Loading {
+                project: cached, ..
+            } if cached == &project => return None,
+            _ => {}
+        }
+
+        self.composer_branch_request = self.composer_branch_request.wrapping_add(1);
+        let request = self.composer_branch_request;
+        self.composer_branch_cache = ComposerBranchCache::Loading {
+            project: project.clone(),
+            request,
+        };
+        let query_project = project.clone();
+        cx.spawn(async move |weak, cx| {
+            let branch = cx
+                .background_executor()
+                .spawn(async move { orbita_app::engine::composer_branch(&query_project) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let current_project = this.model.library.project();
+                let current_request = matches!(
+                    &this.composer_branch_cache,
+                    ComposerBranchCache::Loading {
+                        project: cached,
+                        request: active,
+                    } if cached == &project && *active == request
+                );
+                if current_project != Some(project.as_path()) || !current_request {
+                    return;
+                }
+                this.composer_branch_cache = ComposerBranchCache::Ready { project, branch };
+                cx.notify();
+            });
+        })
+        .detach();
+        None
     }
 
     fn apply_theme(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -186,6 +285,9 @@ impl Desktop {
     }
 
     fn dispatch(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if self.demo.is_some() {
+            return;
+        }
         if matches!(action, Action::Send) && self.quick_pending() {
             self.model.notice = "请先采用或关闭输入建议，再发送消息。".into();
             cx.notify();
@@ -275,6 +377,7 @@ impl Desktop {
     }
 
     fn after_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_composer_branch_context();
         self.apply_theme(window, cx);
         self.sync_inputs(window, cx);
         // A retained editor handle can outlive its rendered element when a sheet changes.
@@ -291,6 +394,9 @@ impl Desktop {
     fn schedule_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Replacing this handle cancels a stale idle wake when the user starts
         // work or leaves the task. Idle retries need no frame-by-frame polling.
+        if self.demo.is_some() {
+            return;
+        }
         let delay = if self.model.active_work().is_some() {
             Duration::from_millis(100)
         } else if let Some(at) = self.model.run_refresh_at() {
@@ -421,7 +527,7 @@ fn startup_options(background: Option<&str>) -> WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("orbita".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(20.), px(16.))),
+            traffic_light_position: Some(point(px(20.), px(19.))),
         }),
         ..Default::default()
     }

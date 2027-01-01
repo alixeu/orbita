@@ -20,6 +20,7 @@ mod sidebar;
 
 #[derive(Default)]
 pub(super) struct Inspector {
+    pub(super) show_other_duties: bool,
     side_role: String,
     side_scroll: ScrollHandle,
     scroll: ScrollHandle,
@@ -86,6 +87,15 @@ fn choice(
         ))
         .child(label(text, BODY, p.ink).min_w_0())
 }
+fn role_model(model: &str, thinking: Option<&str>) -> String {
+    let model = if model.is_empty() {
+        "项目模型"
+    } else {
+        model
+    };
+    format!("{model} · {}", thinking.unwrap_or("继承思考强度"))
+}
+
 fn self_calls(role: &Value, p: Palette, cx: &mut Context<Desktop>) -> Div {
     let limit = role["self_call_limit"].as_u64().unwrap_or_default();
     let mut controls = row().gap_1().flex_wrap().child(choice(
@@ -112,7 +122,7 @@ fn self_calls(role: &Value, p: Palette, cx: &mut Context<Desktop>) -> Div {
         if limit == 0 {
             "已关闭。引用自身不会开启自调用。".to_owned()
         } else {
-            format!("同一条链最多连续调用自身 {limit} 次。并行任务分别计数。")
+            format!("同一条委派链最多再次调用本角色 {limit} 次。经其他角色转交也计入，平行分支分别计数。")
         },
         p,
     ))
@@ -196,7 +206,7 @@ impl Desktop {
             }
             Screen::Role => (
                 if s.new {
-                    "加入角色池"
+                    "添加角色"
                 } else {
                     "编辑角色"
                 },
@@ -204,7 +214,7 @@ impl Desktop {
                     if s.new && !s.source.is_empty() {
                         "下一步 · 委派条件"
                     } else if s.new {
-                        "加入角色池"
+                        "添加角色"
                     } else {
                         "完成"
                     },

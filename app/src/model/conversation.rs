@@ -46,6 +46,7 @@ pub enum Command {
     Status,
     Open(String),
     Info(String),
+    ReturnToSource(String),
     Source(String),
     Team,
     RefreshTeam,
@@ -83,7 +84,7 @@ pub enum View {
     Messages,
     Status,
     Team {
-        snapshot: Option<Value>,
+        snapshot: Option<(String, Value)>,
         selected: BTreeSet<String>,
         roster: Option<(String, Vec<String>)>,
     },
@@ -137,6 +138,7 @@ pub struct State {
     pub suggest: bool,
     pub expanded: std::collections::HashSet<(String, Disclosure)>,
     pub source: Option<Box<Chat>>,
+    pub returning_task: Option<String>,
     pub focus_composer: bool,
     pub attachment: Option<Attachment>,
     pub recipients: Recipients,
@@ -145,7 +147,7 @@ pub struct State {
     pending_save: Option<(String, drafts::Saved)>,
     pub model_picker: Option<ModelPicker>,
     suggestion_turn: Option<(String, usize, String)>,
-    edited_during_turn: bool,
+    pub(super) edited_during_turn: bool,
     pub model: Option<String>,
     pub thinking: Option<String>,
     awaiting_template: Option<Destination>,
@@ -225,6 +227,10 @@ pub(super) enum Reply {
         chat: Box<Chat>,
         info: bool,
     },
+    ReturnToSource {
+        chat: Box<Chat>,
+        task: String,
+    },
     Source(Box<Chat>),
     Team(Box<Chat>, LibraryWrite, Vec<String>),
     Profiles(Result<Catalog>),
@@ -257,9 +263,44 @@ impl Model {
     pub(super) fn conversation_command(&mut self, command: Command) -> Result<()> {
         match command {
             Command::StopReply(token) => return self.stop_chat(&token),
-            Command::Status => self.show_chat(true),
+            Command::Status => {
+                if let Some(chat) = &self.talk {
+                    return self.open_chat(chat.id.clone(), true);
+                }
+                self.show_chat(true);
+            }
             Command::Open(id) => return self.open_chat(id, false),
             Command::Info(id) => return self.open_chat(id, true),
+            Command::ReturnToSource(task) => {
+                let run = self
+                    .run
+                    .as_ref()
+                    .filter(|run| {
+                        self.page == Page::Run
+                            && run.id == task
+                            && !run.context.read_only
+                            && !run.context.damaged
+                    })
+                    .context("来源任务已切换或不可用。")?;
+                let thread = run
+                    .context
+                    .source_thread
+                    .clone()
+                    .context("此任务没有来源会话。")?;
+                self.sync_chat_draft()?;
+                return self.spawn("读取来源会话", move |dir| {
+                    let chat = Box::new(sessions::source_history(dir, &thread, &thread)?);
+                    ensure!(
+                        chat.id == thread
+                            && chat
+                                .related_workflows
+                                .iter()
+                                .any(|link| link["task_id"] == task),
+                        "此项目中没有与该任务匹配的会话回执。"
+                    );
+                    Ok(Update::Chat(Box::new(Reply::ReturnToSource { chat, task })))
+                });
+            }
             Command::Source(id) => {
                 let root = self.talk.as_ref().context("请先打开会话。")?.id.clone();
                 return self.spawn("读取来源会话", move |dir| {
@@ -364,7 +405,7 @@ impl Model {
                     .cloned()
                     .collect();
                 self.conversation.view = View::Team {
-                    snapshot: Some(snapshot),
+                    snapshot: Some((key, snapshot)),
                     selected,
                     roster: None,
                 };
@@ -378,7 +419,7 @@ impl Model {
                 else {
                     anyhow::bail!("请先打开会话团队。");
                 };
-                if let Some(snapshot) = snapshot {
+                if let Some((_, snapshot)) = snapshot {
                     ensure!(
                         snapshot["definition"]["roles"].get(&id).is_some(),
                         "模板中没有此角色。"
@@ -392,7 +433,7 @@ impl Model {
             Command::LibraryTeam(snapshot, ids) => {
                 self.sync_chat_draft()?;
                 let thread = self.talk.as_ref().map(|chat| chat.id.clone());
-                let guard = self.library.begin_team_save()?;
+                let guard = self.library.begin_team_save(None)?;
                 return self.spawn("应用协作库成员", move |dir| {
                     let chat = sessions::set_library_team(dir, thread.as_deref(), &snapshot, &ids)?;
                     let recipients = if ids.len() == 1 { ids } else { Vec::new() };
@@ -424,11 +465,13 @@ impl Model {
                     ensure!(thread.is_some(), "当前会话还没有团队。");
                     None
                 };
-                let guard = self.library.begin_team_save()?;
+                let guard = self
+                    .library
+                    .begin_team_save(selection.as_ref().map(|((key, _), _)| key.clone()))?;
                 return self.spawn("更新会话团队", move |dir| {
                     let selection = selection
                         .as_ref()
-                        .map(|(snapshot, ids)| (snapshot, ids.as_slice()));
+                        .map(|((_, snapshot), ids)| (snapshot, ids.as_slice()));
                     let chat = sessions::set_team(dir, thread.as_deref(), selection)?;
                     Ok(Update::Chat(Box::new(Reply::Team(
                         Box::new(chat),
@@ -678,7 +721,12 @@ impl Model {
     // Opening a sidebar row must not recover pending inputs or wake Pi.
     // Use the same snapshot for messages, decisions and the information panel.
     fn open_chat(&mut self, id: String, info: bool) -> Result<()> {
-        if self.talk.as_ref().is_some_and(|thread| thread.id == id) {
+        // A linked task can finish while this same chat remains mounted.
+        if self
+            .talk
+            .as_ref()
+            .is_some_and(|thread| thread.id == id && thread.related_workflows.is_empty())
+        {
             self.show_chat(info);
             return Ok(());
         }
@@ -693,6 +741,7 @@ impl Model {
     }
 
     fn show_chat(&mut self, info: bool) {
+        self.conversation.returning_task = None;
         self.conversation.source = None;
         self.conversation.view = if info { View::Status } else { View::Messages };
         self.page = Page::Chat;
@@ -781,6 +830,7 @@ impl Model {
             message_id: None,
             run_id: None,
             request_id: None,
+            workflow: None,
             recipients: recipients.clone(),
             shared_workspace_writers: None,
             invitation_capacity: None,
@@ -803,7 +853,9 @@ impl Model {
             from: None,
             task: None,
         });
-        self.spawn_chat(label, target.as_deref(), preview, move |dir, stream| {
+        let structured_reply = matches!(turn, Turn::Generate(..))
+            || (!matches!(turn, Turn::Send(_)) && self.conversation.awaiting_template.is_some());
+        let work = move |dir: &std::path::Path, stream: orbita::workflow::chat::ChatStream| {
             if let Some(id) = &model {
                 check_choice(&chat_catalog(dir)?, id, thinking.as_deref())?;
             }
@@ -842,7 +894,8 @@ impl Model {
                 error,
             };
             Ok(Update::Chat(Box::new(reply)))
-        })
+        };
+        self.spawn_chat(label, target.as_deref(), structured_reply, preview, work)
     }
 
     fn remember_chat(
@@ -866,15 +919,39 @@ impl Model {
         Ok(())
     }
 
+    fn adopt_chat(&mut self, chat: Chat, info: bool) -> Result<()> {
+        self.sync_chat_draft()?;
+        self.discard_suggestion();
+        self.switch_chat(Some(&chat.id));
+        self.reconcile_chat_answers(&chat);
+        self.talk = Some(chat);
+        self.show_chat(info);
+        Ok(())
+    }
+
     pub(super) fn chat_received(&mut self, reply: Reply) -> Result<()> {
         let (mut chat, turn, error) = match reply {
-            Reply::Open { chat, info } => {
-                self.sync_chat_draft()?;
-                self.discard_suggestion();
-                self.switch_chat(Some(&chat.id));
-                self.reconcile_chat_answers(&chat);
-                self.talk = Some(*chat);
-                self.show_chat(info);
+            Reply::Open { chat, info } => return self.adopt_chat(*chat, info),
+            Reply::ReturnToSource { chat, task } => {
+                ensure!(
+                    self.page == Page::Run
+                        && self.run.as_ref().is_some_and(|run| run.id == task
+                            && !run.context.read_only
+                            && !run.context.damaged
+                            && run.context.source_thread.as_deref() == Some(chat.id.as_str())),
+                    "任务已切换，无法返回原会话。"
+                );
+                let id = chat.id.clone();
+                let current_item = chat.workflow_item(&task).is_some();
+                self.adopt_chat(*chat, true)?;
+                let expanded = &mut self.conversation.expanded;
+                if current_item {
+                    expanded.remove(&(id.clone(), Disclosure::Relations));
+                    expanded.insert((id, Disclosure::Tasks));
+                } else {
+                    expanded.insert((id, Disclosure::Relations));
+                }
+                self.conversation.returning_task = Some(task);
                 return Ok(());
             }
             Reply::Source(chat) => {
@@ -885,14 +962,16 @@ impl Model {
                 return Ok(());
             }
             Reply::Stopped(chat) => {
-                if self.talk.is_some() {
+                let adopted = self.talk.is_none();
+                if !adopted {
                     self.switch_chat(Some(&chat.id));
                 }
                 self.reconcile_chat_answers(&chat);
-                self.library.remember(&chat, None)?;
                 self.conversation.edited_during_turn = false;
                 self.conversation.awaiting_template = None;
-                self.talk = Some(*chat);
+                // The first stopped reply also owns a reserved Pi session. Persist
+                // its draft and attachment before removing the unchanged unbound copy.
+                self.remember_chat(*chat, adopted, None)?;
                 self.notice = "已停止回复".into();
                 return Ok(());
             }

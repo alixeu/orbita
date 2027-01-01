@@ -54,12 +54,11 @@ impl Desktop {
             .bg(p.well)
             .rounded(px(FIELD_RADIUS))
             .p(px(2.));
-        for (id, icon, title, text, selected, command) in [
+        for (id, icon, title, selected, command) in [
             (
                 "board-roles",
                 "network",
                 "关系画布",
-                "角色",
                 graph,
                 Studio::View(View::Graph),
             ),
@@ -67,23 +66,14 @@ impl Desktop {
                 "board-paper",
                 "file-pen-line",
                 "规则手稿",
-                "手稿",
                 !graph,
                 Studio::View(View::Manuscript),
             ),
-            (
-                "board-catalog",
-                "zap",
-                "Hooks · 查看与新建规则",
-                "Hooks",
-                false,
-                Studio::Hooks(None),
-            ),
         ] {
-            let tab = if width < 820. && id != "board-catalog" {
+            let tab = if width < 900. {
                 control(id, icon, title, p)
             } else {
-                button(id, text, p, false)
+                button(id, title, p, false)
                     .aria_label(title)
                     .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(title).build(w, cx))
             };
@@ -97,6 +87,15 @@ impl Desktop {
             .gap_1()
             .flex_none()
             .child(views)
+            .child(action(
+                if width < 900. {
+                    control("board-catalog", "zap", "查看与新建 Hook", p)
+                } else {
+                    tool("board-catalog", "zap", "Hooks", p)
+                },
+                Studio::Hooks(None),
+                cx,
+            ))
             .when_some(
                 selected.filter(|n| !show || n.key.role().is_some()),
                 |bar, n| bar.child(selection(n, show, p, cx)),

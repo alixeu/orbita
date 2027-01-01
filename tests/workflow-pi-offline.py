@@ -533,6 +533,49 @@ def workflow(home, server, mode):
                                    "AND json_extract(data,'$.node_id')=?", (task_id, staged['thread_id']))
             assert returned == (message_id, submission)
             cm.receipts(db, task_id, sessions, inventory_id, mode)
+            snapshots = db.execute(
+                "SELECT id,data FROM events WHERE task_id=? AND kind='pi_trace' "
+                "AND json_extract(data,'$.type')='context_usage' ORDER BY id",
+                (task_id,),
+            ).fetchall()
+            assert snapshots, 'fixed Pi turn_end listener did not report context usage'
+            tool_ends = db.execute(
+                "SELECT id,json_extract(data,'$.loop_session_id') FROM events "
+                "WHERE task_id=? AND kind='pi_trace' "
+                "AND json_extract(data,'$.type')='tool_execution_end' "
+                "AND json_extract(data,'$.isError')=0",
+                (task_id,),
+            ).fetchall()
+            tools_by_session = {}
+            for event_id, session_id in tool_ends:
+                tools_by_session.setdefault(session_id, []).append(event_id)
+            previous_snapshot_by_session = {}
+            context_after_tool = None
+            for event_id, body in snapshots:
+                event = json.loads(body)
+                session_id = event['loop_session_id']
+                usage = event['contextUsage']
+                assert session_id in {item['session_id'] for item in sessions}, event
+                assert isinstance(usage['contextWindow'], int) and usage['contextWindow'] > 0, event
+                assert isinstance(usage['tokens'], int) and usage['tokens'] > 0, event
+                previous_snapshot = previous_snapshot_by_session.get(session_id, 0)
+                if context_after_tool is None and any(
+                    previous_snapshot < tool_id < event_id
+                    for tool_id in tools_by_session.get(session_id, [])
+                ):
+                    context_after_tool = event
+                previous_snapshot_by_session[session_id] = event_id
+            assert context_after_tool, (
+                'no native context snapshot followed a completed tool receipt in its turn',
+                snapshots, tool_ends
+            )
+            context = context_after_tool['contextUsage']
+            print(
+                f'PASS fixed Pi turn_end context after tool receipt '
+                f'session={context_after_tool["loop_session_id"]} '
+                f'tokens={context["tokens"]}/{context["contextWindow"]}',
+                flush=True,
+            )
         print(f'PASS {mode} delegation, staged IDs, result lookup, independent review and delivery', flush=True)
         return staged['thread_id']
     return check

@@ -417,17 +417,30 @@ impl Desktop {
                     Action::Conversation(conversation::Command::StopReply(token.to_owned())),
                 ));
             }
-            body = body
-                .child(controls)
-                .child(label(self.chat_model(), CAPTION, p.muted))
-                .child(label(
-                    self.model.value(prose::INPUT).to_owned(),
-                    BODY,
-                    p.ink,
-                ));
+            body = body.child(controls).child(label(
+                orbita::pi::sessions::display_text(self.model.value(prose::INPUT)),
+                BODY,
+                p.ink,
+            ));
+            if let Some(activity) = self.chat_activity_view() {
+                body = body.child(activity);
+            }
             if !output.is_empty() {
-                let start = output.char_indices().rev().nth(799).map_or(0, |(i, _)| i);
-                body = body.child(label(output[start..].to_owned(), BODY, p.ink));
+                // The revision contract returns a workflow definition. Show its public
+                // milestones while streaming, then let the validated diff drive acceptance.
+                let mut progress =
+                    vec![format!("正在接收修改建议 · {} 字", output.chars().count())];
+                for (field, label) in [
+                    ("\"roles\"", "角色配置"),
+                    ("\"delegates\"", "委派关系"),
+                    ("\"hooks\"", "触发规则"),
+                    ("\"prompt\"", "角色指令"),
+                ] {
+                    if output.contains(field) {
+                        progress.push(label.to_owned());
+                    }
+                }
+                body = body.child(label(progress.join(" · "), BODY, p.ink));
             }
             return body;
         }

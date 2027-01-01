@@ -163,6 +163,7 @@ pub(crate) struct Hook<'a> {
     pub task: &'a crate::store::Task,
     pub role_tools: Option<&'a Value>,
     pub tools: Option<HookTools<'a>>,
+    pub on_trace: &'a dyn Fn(Value) -> Result<()>,
 }
 
 pub(super) enum Policy<'a> {
@@ -410,6 +411,9 @@ pub(super) fn run(
         checkpoint,
     );
     turn.stream = stream;
+    if let Policy::Hook(hook) = &policy {
+        turn.trace = Some(hook.on_trace);
+    }
     if gated {
         turn.gate = Some(turn::Gate {
             route: format!("orbita:hook_budget:{token}"),

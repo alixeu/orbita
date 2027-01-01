@@ -156,6 +156,7 @@ pub(crate) enum GithubWork<'a> {
 
 // Root inputs are frozen at admission and never inherited by implementation children.
 const ROOT_WORKFLOW_FIELDS: &[&str] = &[
+    "workflow_template_id",
     "workflow_source_thread",
     "workflow_source",
     "review_input",
@@ -660,7 +661,13 @@ impl Store {
             TransactionBehavior::Immediate,
             |db| {
                 db.initialize_schema(project)?;
-                if !project {
+                if project {
+                    // Reverse traversal also orders same-second tasks by descending rowid.
+                    db.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS tasks_history
+                         ON tasks(created_at) WHERE source <> 'chat'",
+                    )?;
+                } else {
                     // Upgrade existing inboxes in the same transaction as schema validation.
                     db.execute_batch(
                         "CREATE INDEX IF NOT EXISTS chat_interruptions
@@ -833,14 +840,28 @@ impl Store {
                     StaleTask(task.id.clone())
                 );
             }
+            // A resumed Pi role session can keep the same session ID across
+            // launches. Scope duplicate plans to the latest launch event for
+            // this node, not to the whole run or the session ID.
+            let launch: Option<i64> = db
+                .query_row(
+                    "SELECT id FROM events
+                     WHERE task_id=?1 AND revision=?2 AND run_id=?3 AND kind='pi_session'
+                       AND coalesce(json_extract(data,'$.orch_node_id'),task_id)=?4
+                     ORDER BY id DESC LIMIT 1",
+                    params![task.id, task.revision, run, role],
+                    |row| row.get(0),
+                )
+                .optional()?;
             let latest: Option<(Option<String>, Value)> = db
                 .query_row(
                     "SELECT run_id, data FROM events
                      WHERE task_id=?1 AND revision=?2 AND kind='todo_list_updated'
                        AND json_extract(data,'$.work_version') IS ?3
                        AND json_extract(data,'$.role') IS ?4
+                       AND (?5 IS NULL OR (run_id=?6 AND id>?5))
                      ORDER BY id DESC LIMIT 1",
-                    params![task.id, task.revision, work_version, role],
+                    params![task.id, task.revision, work_version, role, launch, run],
                     |row| row.try_into(),
                 )
                 .optional()?;
@@ -1147,6 +1168,7 @@ impl Db<'_> {
         mode: TaskMode,
         workflow: &Value,
         source_thread: Option<&str>,
+        template_id: Option<&Value>,
         require_publication: bool,
     ) -> Result<Option<Task>> {
         let digest = string(workflow, "digest")?;
@@ -1175,6 +1197,7 @@ impl Db<'_> {
             // A marker without its snapshot is a damaged workflow, never a legacy task.
             if *publication != require_publication
                 || task.data.get("workflow_source_thread") != source_thread.as_ref()
+                || task.data.get("workflow_template_id") != template_id
                 || task.data.get("agent_workflow") != Some(workflow)
                 || task.data["agent_workflow_digest"] != digest
             {
@@ -2418,6 +2441,7 @@ mod tests {
                     mode,
                     &root.data["agent_workflow"],
                     None,
+                    None,
                     false,
                 )
             };
@@ -2541,7 +2565,7 @@ mod tests {
             assert!(created);
             assert_eq!(first.fingerprint.as_deref(), Some("repair:1"));
             assert!(
-                db.matching_local_root_with_options(&request, mode, &snapshot, None, false)?
+                db.matching_local_root_with_options(&request, mode, &snapshot, None, None, false)?
                     .is_none()
             );
             let updated = db.patch_task(
@@ -2745,7 +2769,7 @@ mod tests {
             for mode in [TaskMode::Brainstorming, TaskMode::Development] {
                 let snapshot = workflow_snapshot(mode, "Original");
                 let lookup = |workflow: &Value| {
-                    db.matching_local_root_with_options(&spec, mode, workflow, None, false)
+                    db.matching_local_root_with_options(&spec, mode, workflow, None, None, false)
                 };
                 assert!(db.add_local_mode(&spec, json!({}), mode).is_err());
                 let legacy = unbind(db, &db.add_fixture(&spec, json!({}), mode)?)?;
@@ -2764,8 +2788,15 @@ mod tests {
                 assert_eq!(lookup(&snapshot)?.unwrap().id, first.id);
                 assert_eq!(lookup(&changed)?.unwrap().id, second.id);
                 assert!(
-                    db.matching_local_root_with_options(&spec, mode, &Value::Null, None, false)
-                        .is_err()
+                    db.matching_local_root_with_options(
+                        &spec,
+                        mode,
+                        &Value::Null,
+                        None,
+                        None,
+                        false
+                    )
+                    .is_err()
                 );
                 assert_eq!(db.get(&legacy.id)?, legacy);
             }
@@ -2815,11 +2846,11 @@ mod tests {
                     .is_err()
             );
             assert!(
-                db.matching_local_root_with_options(&spec, mode, &Value::Null, None, false)
+                db.matching_local_root_with_options(&spec, mode, &Value::Null, None, None, false)
                     .is_err()
             );
             assert!(
-                db.matching_local_root_with_options(&spec, mode, &snapshot, None, false)?
+                db.matching_local_root_with_options(&spec, mode, &snapshot, None, None, false)?
                     .is_none()
             );
             Ok(())
@@ -2860,11 +2891,20 @@ mod tests {
         store.write(|db| {
             for mode in [TaskMode::Development, TaskMode::Brainstorming] {
                 let snapshot = workflow_snapshot(mode, "Original");
-                let input = json!({"agent_workflow":snapshot, "workflow_source_thread":"source"});
+                let copy = json!(uuid::Uuid::new_v4().to_string());
+                let input = json!({"agent_workflow":snapshot, "workflow_source_thread":"source",
+                    "workflow_template_id":copy});
                 let request = spec("Original");
                 let root = db.add_local_mode(&request, input, mode)?;
                 let from = |thread| {
-                    db.matching_local_root_with_options(&request, mode, &snapshot, thread, false)
+                    db.matching_local_root_with_options(
+                        &request,
+                        mode,
+                        &snapshot,
+                        thread,
+                        Some(&copy),
+                        false,
+                    )
                 };
                 assert!(from(None)?.is_none());
                 assert_eq!(from(Some("source"))?.unwrap().id, root.id);
@@ -2880,7 +2920,9 @@ mod tests {
                 assert_eq!(saved.data["agent_workflow"], snapshot);
                 assert_eq!(saved.data["agent_workflow_digest"], snapshot["digest"]);
                 assert_eq!(saved.data["workflow_source_thread"], "source");
+                assert_eq!(saved.data["workflow_template_id"], copy);
                 for update in [
+                    json!({"workflow_template_id":uuid::Uuid::new_v4().to_string()}),
                     json!({"workflow_source_thread":"another"}),
                     json!({"agent_workflow":null}),
                     json!({"agent_workflow_digest":"different"}),
@@ -4022,6 +4064,104 @@ mod tests {
         assert!(normalize_todo_list(&json!([{"text": "x", "status": "done"}])).is_none());
         assert!(normalize_todo_list(&json!([{"text": "x"}])).is_none());
         assert!(normalize_todo_list(&json!("not-array")).is_none());
+    }
+
+    #[test]
+    fn todo_list_dedup_is_scoped_to_each_pi_session_launch() -> Result<()> {
+        let (_dir, store) = crate::test_support::store()?;
+        let (task, run, node, other_node) = store.write(|db| {
+            let task = task_at(db, "implement", json!({}))?;
+            let run = db.start(&task)?;
+            let node = "n_todo_restart";
+            let other_node = "n_other_role";
+            db.event(
+                "pi_session",
+                json!({"session_id":"reused-session","orch_node_id":node,"workflow_role":"worker"}),
+                Some(&task),
+                Some(&run),
+            )?;
+            Ok((task, run, node.to_owned(), other_node.to_owned()))
+        })?;
+        let snapshot = json!([
+            {"text":"Inspect the implementation", "status":"completed"},
+            {"text":"Update the store", "status":"in_progress"}
+        ]);
+
+        assert!(store.record_todo_list(&task, &run, "implement", &node, None, &snapshot)?);
+        assert!(!store.record_todo_list(&task, &run, "implement", &node, None, &snapshot)?);
+
+        // An interleaved role launch and plan update must not make a repeated
+        // update in the first node's execution look like a new execution.
+        let other_snapshot = json!([
+            {"text":"Review the result", "status":"in_progress"}
+        ]);
+        store.write(|db| {
+            db.event(
+                "pi_session",
+                json!({"session_id":"other-session","orch_node_id":other_node,"workflow_role":"reviewer"}),
+                Some(&task),
+                Some(&run),
+            )?;
+            Ok(())
+        })?;
+        assert!(store.record_todo_list(
+            &task,
+            &run,
+            "implement",
+            &other_node,
+            None,
+            &other_snapshot,
+        )?);
+        assert!(!store.record_todo_list(&task, &run, "implement", &node, None, &snapshot,)?);
+
+        // A resumed role session can keep its Pi session ID while starting a
+        // second execution. The second launch must get its own first snapshot.
+        store.write(|db| {
+            db.event(
+                "pi_session",
+                json!({"session_id":"reused-session","orch_node_id":node,"workflow_role":"worker"}),
+                Some(&task),
+                Some(&run),
+            )?;
+            Ok(())
+        })?;
+        assert!(store.record_todo_list(&task, &run, "implement", &node, None, &snapshot)?);
+        assert!(!store.record_todo_list(&task, &run, "implement", &node, None, &snapshot)?);
+
+        store.read(|db| {
+            let launches = db.events(Some(&task.id), 10, None, Some("pi_session"))?;
+            assert_eq!(launches.len(), 3);
+            let todos = db.events(Some(&task.id), 10, None, Some("todo_list_updated"))?;
+            assert_eq!(todos.len(), 3);
+            assert_eq!(
+                todos
+                    .iter()
+                    .filter(|event| event["data"]["role"] == node)
+                    .count(),
+                2
+            );
+            assert_eq!(
+                todos
+                    .iter()
+                    .filter(|event| event["data"]["role"] == other_node)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                todos
+                    .iter()
+                    .find(|event| event["data"]["role"] == other_node)
+                    .unwrap()["data"]["todos"],
+                other_snapshot
+            );
+            assert!(
+                todos
+                    .iter()
+                    .filter(|event| event["data"]["role"] == node)
+                    .all(|event| event["data"]["todos"] == snapshot)
+            );
+            Ok(())
+        })
     }
 
     #[test]

@@ -61,6 +61,23 @@ export default function (pi) { gate(pi); tools(pi); }
 }
 
 const OUTPUT_LIMIT: usize = 24_000_000;
+
+pub(crate) fn context_usage_snapshot(encoded: &str) -> Result<Value> {
+    let usage: Value = serde_json::from_str(encoded).context("Invalid Pi context snapshot.")?;
+    ensure!(
+        usage.is_object()
+            && usage
+                .get("tokens")
+                .is_some_and(|tokens| { tokens.is_null() || tokens.as_u64().is_some() }),
+        "Pi supplied an invalid context token count."
+    );
+    let context_window = usage["contextWindow"]
+        .as_u64()
+        .filter(|window| *window > 0)
+        .context("Pi supplied an invalid context window.")?;
+    Ok(json!({"tokens":usage["tokens"],"contextWindow":context_window}))
+}
+
 pub(crate) const RPC_ARGS: &[&str] = &[
     "--mode",
     "rpc",
@@ -515,6 +532,10 @@ impl Runtime {
                         event = receipt;
                     }
                     Some("compaction_end") => (),
+                    Some("context_usage") => {
+                        event =
+                            json!({"type":"context_usage","contextUsage":event["contextUsage"]});
+                    }
                     _ => return Ok(()),
                 }
             }
@@ -528,6 +549,7 @@ impl Runtime {
                     "loop_prompt_sent"
                         | "agent_start"
                         | "message_end"
+                        | "context_usage"
                         | "tool_execution_start"
                         | "tool_execution_end"
                 )
@@ -3084,6 +3106,7 @@ fn pump(
     let routes = [
         "hook_budget",
         "workflow",
+        "context_usage",
         "orch",
         "editor",
         "probe_check",
@@ -3284,9 +3307,23 @@ fn pump(
                     record["prior_actions"] =
                         Value::Array(staged.into_iter().map(|(_, op)| op.clone()).collect());
                 }
-                // The parent cannot emit progress while the synchronous tool
-                // waits. Nested Pi sessions own their own idle watchdog.
-                let answer = trace(identity, record)?;
+                let answer = if *route == "context_usage" {
+                    ensure!(
+                        active && contract.workflow_tools.is_some() && pending_call_args.is_empty(),
+                        "Context snapshot outside a completed workflow turn."
+                    );
+                    let context_usage =
+                        context_usage_snapshot(crate::string(&record, "placeholder")?)?;
+                    trace(
+                        identity,
+                        json!({"type":"context_usage","contextUsage":context_usage}),
+                    )?;
+                    Some("recorded".into())
+                } else {
+                    // The parent cannot emit progress while the synchronous tool
+                    // waits. Nested Pi sessions own their own idle watchdog.
+                    trace(identity, record)?
+                };
                 watchdog.deadline.remaining()?;
                 watchdog.progress();
                 let response = match answer {
@@ -3654,6 +3691,33 @@ for request in get_state get_commands; do
     test "$line" = "{\"id\":\"$request\",\"type\":\"$request\"}"
 done
 printf '%s\n' '{"type":"response","id":"get_commands","success":true,"data":{"commands":[{"name":"orbita-protocol","source":"extension"}]}}'"#;
+    #[test]
+    fn context_usage_snapshot_validates_numeric_fields_and_allows_compaction_clear() -> Result<()> {
+        assert_eq!(
+            context_usage_snapshot(r#"{"tokens":null,"contextWindow":4096}"#)?,
+            json!({"tokens":null,"contextWindow":4096})
+        );
+        assert_eq!(
+            context_usage_snapshot(r#"{"tokens":0,"contextWindow":4096}"#)?,
+            json!({"tokens":0,"contextWindow":4096})
+        );
+        for encoded in [
+            "not JSON",
+            r#"{"contextWindow":4096}"#,
+            r#"{"tokens":"123","contextWindow":4096}"#,
+            r#"{"tokens":-1,"contextWindow":4096}"#,
+            r#"{"tokens":1.5,"contextWindow":4096}"#,
+            r#"{"tokens":1,"contextWindow":0}"#,
+            r#"{"tokens":1}"#,
+        ] {
+            assert!(
+                context_usage_snapshot(encoded).is_err(),
+                "accepted {encoded}"
+            );
+        }
+        Ok(())
+    }
+
     const COMPLETE: &str = r#"disposition=started
 case "${line:-}" in
     *orbita-protocol\ *)
@@ -4551,6 +4615,148 @@ done
         )?;
         assert_eq!(report.tools, 2);
         assert_eq!(seen, [json!("child"), json!("script")]);
+        Ok(())
+    }
+
+    #[test]
+    fn turn_end_context_usage_follows_completed_tool_receipts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let tool_call = json!({
+            "type":"message_end",
+            "message":{"role":"assistant","stopReason":"toolUse","content":[
+                {"type":"toolCall","id":"tool-1","name":"read","arguments":{"path":"a.txt"}}
+            ]}
+        });
+        let tool_start = json!({
+            "type":"tool_execution_start","toolName":"read","toolCallId":"tool-1"
+        });
+        let tool_end = json!({
+            "type":"tool_execution_end","toolName":"read","toolCallId":"tool-1","isError":false
+        });
+        let tool_result = json!({
+            "type":"message_end",
+            "message":{"role":"toolResult","toolCallId":"tool-1","toolName":"read","content":[
+                {"type":"text","text":"file contents"}
+            ]}
+        });
+        let request = |id: &str, tokens| {
+            json!({
+                "type":"extension_ui_request",
+                "id":id,
+                "method":"input",
+                "title":"orbita:context_usage:RPC_TOKEN",
+                "placeholder":json!({"tokens":tokens,"contextWindow":4096}).to_string()
+            })
+        };
+        let response = |id: &str| {
+            json!({
+                "type":"extension_ui_response","id":id,"value":"recorded"
+            })
+        };
+        let first_turn_end = json!({
+            "type":"turn_end",
+            "turnIndex":0,
+            "timestamp":1,
+            "message":{"role":"assistant","stopReason":"toolUse","content":[
+                {"type":"toolCall","id":"tool-1","name":"read","arguments":{"path":"a.txt"}}
+            ]},
+            "toolResults":[{"role":"toolResult","toolCallId":"tool-1","toolName":"read","content":[
+                {"type":"text","text":"file contents"}
+            ]}],
+            "messageEntryId":"assistant-1",
+            "toolResultEntryIds":["tool-result-1"]
+        });
+        let second_turn_start = json!({"type":"turn_start","turnIndex":1,"timestamp":2});
+        let final_message = json!({
+            "type":"message_end",
+            "message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}]}
+        });
+        let second_turn_end = json!({
+            "type":"turn_end",
+            "turnIndex":1,
+            "timestamp":3,
+            "message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}]},
+            "toolResults":[],
+            "messageEntryId":"assistant-2",
+            "toolResultEntryIds":[]
+        });
+        let settled = json!({"type":"agent_settled","aborted":false});
+        let body = format!(
+            r#"IFS= read -r _
+printf '%s\n' '{STARTED}' '{tool_call}' '{tool_start}' '{tool_end}' '{tool_result}' '{first_request}'
+IFS= read -r response
+test "$response" = '{first_response}'
+printf '%s\n' '{first_turn_end}' '{second_turn_start}' '{final_message}' '{second_request}'
+IFS= read -r response
+test "$response" = '{second_response}'
+printf '%s\n' '{second_turn_end}' '{settled}'"#,
+            first_request = request("context-1", 123),
+            first_response = response("context-1"),
+            second_request = request("context-2", 456),
+            second_response = response("context-2"),
+        );
+        let tools = crate::workflow::tools::chat_schemas();
+        let mut contract = RpcContract::new("RPC_TOKEN", 90_000);
+        contract.workflow_tools = Some(&tools);
+        let mut traced = Vec::new();
+        let report = exchange_with_limits(
+            peer(root.path(), &body),
+            contract,
+            "go",
+            &Deadline::new(Duration::from_secs(2), None, "test"),
+            Duration::from_secs(2),
+            |identity, event| {
+                if matches!(
+                    event["type"].as_str(),
+                    Some("message_end" | "tool_execution_end" | "context_usage")
+                ) {
+                    traced.push((identity.session.clone(), event));
+                }
+                Ok(None)
+            },
+        )?;
+        assert_eq!(report.text, "ok");
+        let receipt = traced
+            .iter()
+            .position(|(_, event)| event["type"] == "tool_execution_end")
+            .context("missing completed tool receipt")?;
+        let snapshots = traced
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, event))| (event["type"] == "context_usage").then_some(index))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            snapshots.len(),
+            2,
+            "expected one snapshot per turn: {traced:?}"
+        );
+        let final_message = traced
+            .iter()
+            .position(|(_, event)| {
+                event["type"] == "message_end" && event["message"]["content"][0]["text"] == "ok"
+            })
+            .context("missing second-turn assistant message")?;
+        assert!(
+            receipt < snapshots[0],
+            "first snapshot preceded tool receipt: {traced:?}"
+        );
+        assert!(
+            snapshots[0] < final_message && final_message < snapshots[1],
+            "turn snapshots do not match their message boundaries: {traced:?}"
+        );
+        assert_eq!(traced[receipt].0, "one-action");
+        assert_eq!(traced[snapshots[0]].0, "one-action");
+        assert_eq!(traced[snapshots[1]].0, "one-action");
+        assert_eq!(traced[snapshots[0]].1["contextUsage"]["tokens"], 123);
+        assert_eq!(traced[snapshots[1]].1["contextUsage"]["tokens"], 456);
+        assert_eq!(
+            traced[snapshots[0]].1["contextUsage"]["contextWindow"],
+            4096
+        );
+        assert_eq!(
+            traced[snapshots[1]].1["contextUsage"]["contextWindow"],
+            4096
+        );
         Ok(())
     }
 

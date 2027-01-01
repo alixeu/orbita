@@ -121,7 +121,11 @@ impl Edit {
             .unwrap_or(&Value::Null);
         Ok(Self {
             message: item["message"].as_str().unwrap_or_default().into(),
-            recipient: item["recipient"].as_str().unwrap_or_default().into(),
+            recipient: original
+                .as_ref()
+                .and_then(|hook| d.hook_recipient(hook))
+                .unwrap_or_default()
+                .into(),
             forward: item["forward_result"] == true,
             attachments: item
                 .get("fields")
@@ -340,13 +344,17 @@ impl Edit {
             {
                 self.op = op
             }
-            Command::AddCondition => {
+            Command::AddCondition { as_integer } => {
                 let field = self
                     .fields()
                     .into_iter()
                     .find(|f| f.key == self.field && f.ops.contains(&self.op))
                     .context("请选择可比较的条件。")?;
-                let value = field.parse(&self.value)?;
+                let value = if as_integer {
+                    field.parse_integer_id(&self.value)?
+                } else {
+                    field.parse(&self.value)?
+                };
                 let condition = json!({"field":self.field,"op":self.op,"value":value});
                 ensure!(!self.conditions.contains(&condition), "已有相同条件。");
                 ensure!(
@@ -612,7 +620,7 @@ impl Probe {
             Command::TrialField(name) if self.fields().iter().any(|f| f.key == name) => {
                 self.field = name
             }
-            Command::TrialSet(value) => self.sample(&value)?,
+            Command::TrialSet(value) => self.sample(&value, false)?,
             Command::Scope(id) if id == self.id => (),
             Command::Event(event) if event == self.event => (),
             Command::Tool(tool) if tool == self.tool => (),
@@ -678,7 +686,7 @@ impl Probe {
             })
             .collect()
     }
-    pub fn sample(&mut self, text: &str) -> Result<()> {
+    pub fn sample(&mut self, text: &str, as_integer: bool) -> Result<()> {
         let field = self
             .fields()
             .into_iter()
@@ -687,7 +695,12 @@ impl Probe {
         if text.is_empty() {
             self.samples.remove(&self.field);
         } else {
-            self.samples.insert(self.field.clone(), field.parse(text)?);
+            let value = if as_integer {
+                field.parse_integer_id(text)?
+            } else {
+                field.parse(text)?
+            };
+            self.samples.insert(self.field.clone(), value);
         }
         self.field.clear();
         Ok(())

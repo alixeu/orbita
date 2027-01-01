@@ -135,20 +135,20 @@ pub(crate) enum Entrance {
 }
 
 #[derive(gpui::IntoElement)]
-struct Enter {
-    element: Div,
+struct Enter<E: Styled + IntoElement + 'static> {
+    element: E,
     id: ElementId,
     kind: Entrance,
     reduce: bool,
 }
 
-impl RenderOnce for Enter {
+impl<E: Styled + IntoElement + 'static> RenderOnce for Enter<E> {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (duration_ms, travel, fade) = match self.kind {
             Entrance::Panel => (240, 0.8, 0.65),
             Entrance::Popover => (180, -0.5, 0.8),
             Entrance::Row => (FEEDBACK_MS, 0.3, 0.45),
-            Entrance::Content => (320, 0.4, 0.42),
+            Entrance::Content => (240, 0.45, 0.36),
         };
         let scheme = cx.prism().motion();
         let remaining = 1.
@@ -179,7 +179,11 @@ impl RenderOnce for Enter {
 }
 
 /// Key by the inserted surface or record, never its changing text.
-pub(crate) fn enter(element: Div, id: impl Into<ElementId>, kind: Entrance) -> AnyElement {
+pub(crate) fn enter(
+    element: impl Styled + IntoElement + 'static,
+    id: impl Into<ElementId>,
+    kind: Entrance,
+) -> AnyElement {
     Enter {
         element,
         id: id.into(),

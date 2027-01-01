@@ -69,7 +69,7 @@ pub(super) fn event_label(e: Event) -> &'static str {
     }
 }
 pub(super) fn mode(h: &Hook) -> &'static str {
-    if h.asynchronous { "异步" } else { "同步" }
+    crate::desktop::rules::execution_mode(h.asynchronous)
 }
 pub(super) fn stamp(h: &Hook) -> (&'static str, Kind) {
     if h.handler.starts_with("agent:") {
@@ -115,7 +115,10 @@ fn connections(d: &Design, ids: &[String], groups: &[Group]) -> Vec<Edge> {
                 continue;
             }
             let (from, to) = (Key::Role(id.clone()), Key::Role(target));
-            if let Some(other) = edges.iter_mut().find(|e| e.from == to && e.to == from) {
+            if let Some(other) = edges
+                .iter_mut()
+                .find(|e| e.from == to && e.to == from && e.kind == kind)
+            {
                 other.both = true;
             } else {
                 edges.push(Edge {
@@ -372,6 +375,10 @@ impl Scene {
                             ""
                         };
                         n.detail = format!("{} · @{id}", n.title);
+                        if n.limit > 0 {
+                            n.detail
+                                .push_str(&format!("\n链内自调用上限 · {} 次", n.limit));
+                        }
                         for (label, value) in [
                             ("职责", caption.to_string()),
                             ("上游", upstream.join("、")),
@@ -465,7 +472,7 @@ impl Scene {
                                 stamp(h)
                             });
                             let trigger = if g.hooks.len() > 1 {
-                                format!("{} 个条件", g.hooks.len())
+                                format!("{} 个来源", g.hooks.len())
                             } else if target(d, h).is_some() && h.event == Event::BeforeTool {
                                 "委派前".into()
                             } else if h.event == Event::AfterTool && h.tool == "edit" {
@@ -505,12 +512,7 @@ impl Scene {
             nodes,
             edges,
             size,
-            summary: format!(
-                "关系画布 · {} 个角色 · {} 个全局 Hook",
-                ids.len(),
-                groups.len()
-            )
-            .into(),
+            summary: format!("关系画布 · {} 个角色 · {} 个 Hook", ids.len(), groups.len()).into(),
         }
     }
 }

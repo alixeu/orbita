@@ -117,6 +117,21 @@ fn detail_projection_survives_interleaved_revision() -> Result<()> {
 }
 
 #[test]
+fn file_access_does_not_count_as_command_verification() {
+    let checks = [
+        json!({"tool":"read", "success":true, "output_excerpt":"private"}),
+        json!({"tool":"list_files", "success":true}),
+        json!({"tool":"bash", "success":false, "diagnostic":"private"}),
+    ];
+    let review = documents::project_review("revise", &checks);
+    assert_eq!(review["verified"], false);
+    assert_eq!(review["reads"]["succeeded"], 1);
+    assert_eq!(review["listings"]["succeeded"], 1);
+    assert_eq!(review["commands"], json!({"total":1,"succeeded":0}));
+    assert!(!review.to_string().contains("private"));
+}
+
+#[test]
 fn versions_show_only_sealed_files_and_skip_incomplete_history() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let rt = local_runtime(dir.path(), CONFIG)?;
@@ -137,6 +152,20 @@ fn versions_show_only_sealed_files_and_skip_incomplete_history() -> Result<()> {
     assert_eq!(versions.len(), 2, "{result}");
     assert_eq!(versions[0]["version"], 2);
     assert_eq!(versions[0]["summary"], "摘要 2");
+    let delivery = &versions[0]["delivery"];
+    assert_eq!(delivery["delivered"], true);
+    assert_eq!(delivery["evaluation"]["verified"], true);
+    assert_eq!(delivery["evaluation"]["commands"]["total"], 0);
+    assert_eq!(delivery["files"][0]["path"], "guide.md");
+    assert_eq!(
+        delivery["files"][0]["content"],
+        "revised contents token=[redacted]"
+    );
+    assert_eq!(
+        versions[1]["delivery"]["files"][0]["content"],
+        "first contents"
+    );
+    assert_ne!(delivery["candidate"], versions[1]["delivery"]["candidate"]);
     let body = versions[0]["body"].as_str().unwrap();
     assert!(body.contains("revised contents token=[redacted]"));
     assert!(body.contains("Test delivery review."));
@@ -191,6 +220,13 @@ fn live_candidate_is_bounded_and_cannot_be_replaced_with_unsealed_text() -> Resu
     assert_eq!(row["title"], "v1 · 候选稿");
     assert_eq!(row["summary"], "New candidate");
     let body = row["body"].as_str().unwrap();
+    assert_eq!(row["delivery"]["delivered"], false);
+    assert_eq!(row["delivery"]["truncated"], true);
+    assert!(row["delivery"]["evaluation"].is_null());
+    let file = &row["delivery"]["files"][0];
+    let content = file["content"].as_str().unwrap();
+    assert!(content.ends_with('…'));
+    assert!(content.chars().count() + "notes.md".len() <= BODY_LIMIT + 1);
     assert!(body.contains("clarify scope") && body.ends_with('…'));
     assert!(body.chars().count() <= BODY_LIMIT + 1);
     assert!(!result.to_string().contains("private-dialogue"));

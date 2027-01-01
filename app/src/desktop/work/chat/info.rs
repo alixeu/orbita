@@ -24,10 +24,7 @@ fn assistant_task(task: &serde_json::Value, p: Palette) -> Div {
         (Some("cancelled"), _) => "已取消",
         _ => "状态未知",
     };
-    let title = task["title"]
-        .as_str()
-        .or_else(|| task["task"].as_str())
-        .unwrap_or("助手任务");
+    let title = task["title"].as_str().unwrap_or("助手任务");
     let mut item = col().w_full().flex_none().gap_1().py_1().child(
         row()
             .gap_2()
@@ -75,9 +72,16 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let pos = event.position();
-        self.work.info_anchor = if matches!(command, ChatAction::Info(_)) {
-            // An inactive chat opens asynchronously, after dispatch returns.
+        // Reopening a linked chat refreshes the project task receipts asynchronously.
+        if !matches!(command, ChatAction::ReturnToSource(_)) {
             self.chat_info_previous = window.focused(cx).map(|handle| handle.downgrade());
+        }
+        self.work.info_anchor = if matches!(command, ChatAction::ReturnToSource(_)) {
+            point(
+                window.viewport_size().width - px(self.content_width(window)) + px(8.),
+                px(52.),
+            )
+        } else if matches!(command, ChatAction::Info(_)) {
             point(
                 window.viewport_size().width - px(self.content_width(window)) + px(8.),
                 pos.y - px(12.),
@@ -129,14 +133,6 @@ impl Desktop {
             }
             let id = id.to_owned();
             item.on_click(cx.listener(move |this, _, window, cx| {
-                if let Some(index) = this.model.talk.as_ref().and_then(|thread| {
-                    thread
-                        .messages
-                        .iter()
-                        .rposition(|msg| msg.from.as_ref() == Some(&id))
-                }) {
-                    this.work.messages.scroll_to_item(index);
-                }
                 this.dispatch(chat(ChatAction::Source(id.clone())), window, cx);
             }))
         };
@@ -177,13 +173,19 @@ impl Desktop {
         if !thread.related_workflows.is_empty() {
             details = details.child(section("关联工作流", p));
         }
-        for update in &thread.related_workflows {
+        let returning = self.model.conversation.returning_task.as_deref();
+        let mut workflows = thread.related_workflows.iter().collect::<Vec<_>>();
+        if let Some(task) = returning {
+            workflows.sort_by_key(|update| update["task_id"] != task);
+        }
+        for update in workflows {
             if let Some(id) = update["task_id"].as_str() {
                 let name = update["workflow"].as_str().unwrap_or("工作流");
                 let phase = update["phase"].as_str().unwrap_or("未知");
                 let state = orbita_app::engine::details::phase_name(phase);
                 let short = compact_id(id);
                 let item = menu_option(action_row(format!("chat-task-{id}")), p)
+                    .when(returning == Some(id), |item| item.bg(p.selected))
                     .gap_2()
                     .child(
                         label(caption(name, 30), BODY, p.ink)
@@ -294,7 +296,17 @@ impl Desktop {
                             .px_5()
                             .pt_4()
                             .gap_2()
-                            .child(section("来源会话 · 只读", p))
+                            .child(
+                                section(
+                                    source.title.as_deref().map_or_else(
+                                        || "来源会话 · 只读".to_owned(),
+                                        |title| format!("{} · 只读", caption(title, 44)),
+                                    ),
+                                    p,
+                                )
+                                .min_w_0()
+                                .truncate(),
+                            )
                             .child(
                                 label(source.id.clone(), CAPTION, p.muted)
                                     .flex_1()
@@ -328,7 +340,7 @@ impl Desktop {
         let mut info = scroll("chat-status")
             .flex_auto()
             .gap_2()
-            .p_4()
+            .p_3()
             .child(
                 row()
                     .gap_2()
@@ -369,12 +381,51 @@ impl Desktop {
                 .child(label(self.chat_model(), BODY, p.ink))
                 .child(label("尚无运行记录", CAPTION, p.muted));
         }
+        let team = self.saved_team().map_or_else(
+            || "会话团队".to_owned(),
+            |(_, roles)| format!("团队 · {} 人", roles.len()),
+        );
+        info = info.child(separator(p)).child(
+            row()
+                .flex_none()
+                .flex_wrap()
+                .gap_1()
+                .child(self.chat_shortcut("chat-team", team, chat(ChatAction::Team), cx))
+                .child(
+                    self.chat_shortcut(
+                        "suggestions",
+                        if self.model.conversation.suggest {
+                            "追问 · 开"
+                        } else {
+                            "追问 · 关"
+                        },
+                        chat(ChatAction::Suggestions),
+                        cx,
+                    )
+                    .aria_selected(self.model.conversation.suggest),
+                )
+                .child(self.chat_shortcut("chat-template", "创建模板", chat(ChatAction::Build), cx))
+                .child(self.chat_shortcut(
+                    "chat-draft",
+                    "起草工作流",
+                    chat(ChatAction::BuildStudio),
+                    cx,
+                ))
+                .when(self.model.talk.is_some(), |r| {
+                    r.child(self.chat_shortcut(
+                        "chat-handoff",
+                        "交给工作流",
+                        Action::Prepare(true),
+                        cx,
+                    ))
+                }),
+        );
         layer.child(
             anchored()
                 .position(self.work.info_anchor)
                 .snap_to_window_with_margin(px(10.))
                 .child(enter(
-                    sheet(p).w(px(410.)).max_h(px(490.)).child(info),
+                    sheet(p).w(px(396.)).max_h(px(490.)).child(info),
                     "chat-info-sheet",
                     Entrance::Popover,
                 )),

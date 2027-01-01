@@ -14,6 +14,7 @@ use crate::store::{Db, Task};
 use crate::{Runtime, array_items, pi::sessions::display_text, string};
 
 mod executions;
+use executions::current_executions;
 pub use executions::executions;
 mod messages;
 #[cfg(test)]
@@ -121,7 +122,7 @@ impl Activity {
 
     fn append(&mut self, db: &Db<'_>, task: &Task, owner: Option<&Task>) -> Result<()> {
         let version = dag::plan_version(task);
-        let mut launches = executions(db, task)?;
+        let mut launches = current_executions(db, task)?;
         let mut by_session = std::collections::HashMap::new();
         for (&event, info) in &launches {
             let key = string(info, "session_id")?.to_owned();

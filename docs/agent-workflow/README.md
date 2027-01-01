@@ -109,7 +109,7 @@ hooks:
 | `name`、`description`、`web_search`（角色内） | 可选的显示名、选人说明和提供商原生搜索开关 |
 | `roles.<id>.tools` | 可选工具名到使用指引字符串的映射。例 `tools: {read: "Check the original source.", grep: ""}`。省略沿用当前阶段默认工具，`{}` 关闭全部可选工具 |
 | `roles.<id>.model`、`thinking` | 选择项目已配置的模型或别名。省略思考强度沿用相应配置，显式关闭用 `"off"` |
-| `roles.<id>.self_call_limit` | 连续自调用上限为 0–3，省略或 0 表示关闭。分支分别计算，经通用助手中转不会重置次数 |
+| `roles.<id>.self_call_limit` | [同一委派链中该角色可再次出现的次数](../../src/workflow/roles.rs)为 0–3，省略或 0 表示禁止再次出现。首次执行不计入上限。经其他角色或通用助手中转仍累计，平行分支分别计算，重试不重复计数 |
 | `roles.<id>.wait_for` | 向列出的角色委派时，宿主自动等待。目标可独立于 `delegates` 设置。角色 ID 必须已声明且不可重复。省略或 `[]` 均不强制等待 |
 | `roles.<id>.delegates` | 委派偏好，用于推荐角色和展示工作流连线。元素为已声明的角色 ID，可含自身，不可重复。省略或 `[]` 均表示没有偏好 |
 | `hooks`、`roles.<id>.hooks` | 可选的全局和角色事件声明。正式交付须满足下文的同步检查要求 |

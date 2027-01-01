@@ -71,7 +71,7 @@ pub fn schemas(task: &Task) -> Vec<Value> {
     extra_schemas()
 }
 
-fn extra_schemas() -> Vec<Value> {
+pub(super) fn extra_schemas() -> Vec<Value> {
     let text = json!({"type":"string","minLength":1});
     let offset = json!({"type":"integer","minimum":0});
     let limit = json!({"type":"integer","minimum":1,"maximum":100});
@@ -182,7 +182,7 @@ pub(super) fn names() -> Vec<String> {
         .collect()
 }
 
-fn plan_schema() -> Value {
+pub(super) fn plan_schema() -> Value {
     tool(
         "update_plan",
         "Replace this thread's todo list, with at most one in-progress step.",

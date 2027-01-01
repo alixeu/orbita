@@ -43,12 +43,38 @@ pub(super) fn context(
     ensure!(pinned.is_string(), "Missing recorded tool evidence");
     let context = recorded_call(rt, source, role, event, tool)?;
     let status = string(data, "status")?;
-    let evidence = hooks::matcher::evidence(tool, event, status, &context)?;
+    let mut evidence = hooks::matcher::evidence(tool, event, status, &context)?;
     let trigger = semantics::catalog()?
         .get(tool)
         .context("Unknown recorded tool")?;
     let mut projected = hooks::matcher::fork_fields(trigger, event, &context);
     let cwd = context["cwd"].as_str();
+    // Before the read catalog expanded, these calls pinned a narrower receipt.
+    // Reconstruct that exact projection only for historical previews. Never
+    // evaluate a new condition against a value the original host did not bind.
+    let original: &[&str] = match tool {
+        "thread_read" => &["version", "next_offset"],
+        "thread_list" => &["total", "next_offset"],
+        "task_status" => &["task_id", "work_state"],
+        _ => &[],
+    };
+    if event == "after_tool"
+        && !original.is_empty()
+        && pinned != hooks::matcher::evidence_with_cwd(&evidence, cwd)
+        && pinned != evidence
+        && let Some(receipt) = projected["receipt"].as_object_mut()
+    {
+        receipt.retain(|key, _| original.contains(&key.as_str()));
+        evidence =
+            hooks::matcher::evidence_from_receipt(tool, status, &context, &projected["receipt"]);
+        ensure!(
+            !fields
+                .clone()
+                .filter_map(|field| field.strip_prefix("receipt."))
+                .any(|key| !original.contains(&key)),
+            "Original read evidence did not verify the requested receipt field"
+        );
+    }
     if pinned == hooks::matcher::evidence_with_cwd(&evidence, cwd) {
         if needs_cwd {
             sample["cwd"] = json!(cwd.context("Missing recorded working directory")?);

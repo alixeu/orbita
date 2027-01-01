@@ -10,7 +10,7 @@ use changes::{local, projected};
 
 pub const INPUT: Key = Key::Studio(70);
 mod inline;
-pub use inline::{CallField, CallLine, FileKind, Inline};
+pub use inline::{CallField, CallLine, Constraints, FileKind, Inline};
 
 #[derive(Clone, Debug)]
 pub struct RuleMove {
@@ -27,12 +27,12 @@ pub enum Command {
     Assign(String),
     CancelEdit,
     MoveCall(CallLine, usize),
+    MoveConstraint(std::sync::Arc<Constraints>, usize, usize),
     MoveRule(Box<RuleMove>, usize),
     Revise,
     ReviseRole(String),
     ReviseCall(String, String),
     Cancel,
-    Filter(Filter),
     Pick,
     Scope(Target),
     Idea(&'static str),
@@ -66,19 +66,9 @@ impl Target {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Filter {
-    #[default]
-    All,
-    Sync,
-    Async,
-    Web,
-}
-
 #[derive(Default)]
 pub struct State {
     pub inline: Option<Inline>,
-    pub filter: Filter,
     pub target: Target,
     pub picking: bool,
     pub proposal: Option<Proposal>,
@@ -153,7 +143,6 @@ impl Model {
                     Command::Apply
                         | Command::Assign(_)
                         | Command::CancelEdit
-                        | Command::Filter(_)
                         | Command::MoveRule(..)
                 ),
                 "请先在规则手稿中应用或取消当前编辑。"
@@ -190,6 +179,12 @@ impl Model {
                 self.studio.prose.inline = None;
                 self.inputs.remove(&INPUT);
             }
+            Command::MoveConstraint(list, from, to) => {
+                let mut next = design.clone();
+                list.move_to(&mut next, from, to)?;
+                next.validate()?;
+                self.studio.commit(next);
+            }
             Command::MoveCall(source, at) => {
                 let mut next = design.clone();
                 source.move_to(&mut next, at)?;
@@ -218,7 +213,6 @@ impl Model {
                 next.validate()?;
                 self.studio.commit(next);
             }
-            Command::Filter(filter) => self.studio.prose.filter = filter,
             Command::Revise if self.studio.prose.target == Target::Missing => {
                 self.studio.prose.sheet = true;
                 self.studio.prose.picking = true;

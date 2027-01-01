@@ -52,6 +52,140 @@ fn launch_metrics_survive_reopen_and_exclude_parallel_sessions() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn context_usage_keeps_missing_distinct_from_compaction_clear() -> Result<()> {
+    let (_dir, rt) = fixture()?;
+    rt.store.write(|db| {
+        let task = db.add_description("Context snapshot")?;
+        let run = db.start(&task)?;
+        let launch = db.event(
+            "pi_session",
+            json!({"session_id":"context","workflow_role":"planner"}),
+            Some(&task),
+            Some(&run),
+        )?;
+        let message = |context: Option<Value>| {
+            let mut frame = json!({"type":"message_end","loop_session_id":"context","message":{"role":"assistant",
+                "usage":{"input":4,"output":2,"cacheRead":3,"cacheWrite":1,"totalTokens":10}}});
+            if let Some(context) = context {
+                frame["contextUsage"] = context;
+            }
+            frame
+        };
+        db.event(
+            "pi_trace",
+            json!({"type":"context_usage","loop_session_id":"context",
+                "contextUsage":{"tokens":128,"contextWindow":4096}}),
+            Some(&task),
+            Some(&run),
+        )?;
+        db.event("pi_trace", message(None), Some(&task), Some(&run))?;
+        let rows = executions(db, &task)?;
+        assert_eq!(rows[&launch]["context_tokens"], 128);
+
+        db.event(
+            "pi_trace",
+            json!({"type":"context_usage","loop_session_id":"context",
+                "contextUsage":{"tokens":null,"contextWindow":4096}}),
+            Some(&task),
+            Some(&run),
+        )?;
+        let rows = executions(db, &task)?;
+        assert!(rows[&launch].get("context_tokens").is_some());
+        assert!(rows[&launch]["context_tokens"].is_null());
+        assert_eq!(rows[&launch]["context_window"], 4096);
+
+        db.event(
+            "pi_trace",
+            json!({"type":"compaction_end","loop_session_id":"context",
+                "result":{"usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2}}}),
+            Some(&task),
+            Some(&run),
+        )?;
+        let rows = executions(db, &task)?;
+        assert!(rows[&launch]["context_tokens"].is_null());
+        Ok(())
+    })
+}
+
+#[test]
+fn partial_usage_does_not_publish_missing_components_as_zero() -> Result<()> {
+    let (_dir, rt) = fixture()?;
+    rt.store.write(|db| {
+        let task = db.add_description("Partial usage")?;
+        let run = db.start(&task)?;
+        let launch = db.event(
+            "pi_session",
+            json!({"session_id":"partial","workflow_role":"planner"}),
+            Some(&task),
+            Some(&run),
+        )?;
+        db.event(
+            "pi_trace",
+            json!({"type":"message_end","loop_session_id":"partial","message":{"role":"assistant",
+                "usage":{"input":4,"output":2,"totalTokens":6}}}),
+            Some(&task),
+            Some(&run),
+        )?;
+        let rows = executions(db, &task)?;
+        let info = &rows[&launch];
+        assert_eq!(info["tokens"], 6);
+        assert_eq!(info["partial"], true);
+        for field in [
+            "cache_hit_rate",
+            "cache_read",
+            "cache_write",
+            "input",
+            "output",
+        ] {
+            assert!(info.get(field).is_none(), "unexpected {field}: {info}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn execution_metrics_keep_their_original_task_revision() -> Result<()> {
+    let (_dir, rt) = fixture()?;
+    rt.store.write(|db| {
+        let original = db.add_description("Historical execution metrics")?;
+        let old_launch = db.event(
+            "pi_session",
+            json!({"session_id":"reused","workflow_role":"planner"}),
+            Some(&original),
+            None,
+        )?;
+        db.event(
+            "pi_trace",
+            json!({"type":"message_end","loop_session_id":"reused","message":{"role":"assistant",
+                "usage":{"input":4,"output":2,"cacheRead":3,"cacheWrite":1,"totalTokens":10}}}),
+            Some(&original),
+            None,
+        )?;
+        let current = db.revise(&original, &spec("Second revision")?, None)?;
+        let new_launch = db.event(
+            "pi_session",
+            json!({"session_id":"reused","workflow_role":"planner"}),
+            Some(&current),
+            None,
+        )?;
+        db.event(
+            "pi_trace",
+            json!({"type":"message_end","loop_session_id":"reused","message":{"role":"assistant",
+                "usage":{"input":8,"output":4,"cacheRead":1,"cacheWrite":3,"totalTokens":16}}}),
+            Some(&current),
+            None,
+        )?;
+
+        let rows = executions(db, &current)?;
+        assert_eq!(rows[&old_launch]["tokens"], 10);
+        assert_eq!(rows[&new_launch]["tokens"], 16);
+        assert_eq!(rows[&old_launch]["cache_hit_rate"], 3.0 / 8.0);
+        assert_eq!(rows[&new_launch]["cache_hit_rate"], 1.0 / 12.0);
+        Ok(())
+    })
+}
+
 fn send(rt: &Runtime, task: &Task, run: &str, to: &str, message: &str) -> Result<Value> {
     tools::call(
         rt,

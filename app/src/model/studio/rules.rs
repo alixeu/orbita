@@ -68,7 +68,7 @@ pub enum Command {
     Try(Hook),
     TrialField(String),
     TrialSet(String),
-    TrialApply,
+    TrialApply { as_integer: bool },
     RecordTrial(String),
     Filter(Filter),
     Reorder(Hook, bool),
@@ -87,7 +87,7 @@ pub enum Command {
     AgentModel(String),
     AgentThinking(Option<String>),
     SaveAgent,
-    AddCondition,
+    AddCondition { as_integer: bool },
     RemoveCondition(usize),
     Tool(String),
     Status(&'static str),
@@ -436,8 +436,11 @@ impl Model {
                     }
                 }
                 Some(Sheet::Preview(p)) => {
-                    if matches!(cmd, TrialApply) {
-                        p.sample(self.inputs.get(&TRIAL).map_or("", String::as_str))?;
+                    if let TrialApply { as_integer } = cmd {
+                        p.sample(
+                            self.inputs.get(&TRIAL).map_or("", String::as_str),
+                            as_integer,
+                        )?;
                     } else {
                         p.change(draft, cmd)?;
                     }

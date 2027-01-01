@@ -39,6 +39,23 @@ impl Member {
         crate::workflow::capabilities::allowed(self.tools.as_ref(), name)
     }
 
+    // Direct invitations disable delegation. Use the same frozen native tool
+    // permissions as the scheduler, including defaults for older members.
+    fn invitation_access(&self) -> &'static str {
+        if self.allows("bash") {
+            "shell"
+        } else if self.allows("write") || self.allows("edit") {
+            "write"
+        } else if ["read", "grep", "find", "ls"]
+            .iter()
+            .any(|tool| self.allows(tool))
+        {
+            "read_only"
+        } else {
+            "reply"
+        }
+    }
+
     pub(super) fn digest(&self) -> String {
         crate::settings::digest(&json!(self))
     }
@@ -173,6 +190,7 @@ impl Team {
     pub(super) fn summary(&self) -> Value {
         let mut roles = self.roster();
         for (item, role) in roles.iter_mut().zip(&self.roles) {
+            item["access"] = json!(role.invitation_access());
             if let Some(model) = &role.model {
                 item["model"] = json!(model);
             }
@@ -255,7 +273,7 @@ impl Chat {
     pub(super) fn save_team(&self, thread: Option<&str>, team: Option<Team>) -> Result<Value> {
         let owner = thread.map(str::to_owned).unwrap_or_else(id);
         let _guard = self.store.lock(&owner)?;
-        self.store.write(|db| {
+        let snapshot = self.store.write(|db| {
             let mut root = if thread.is_some() {
                 let root = Thread::root(db, &owner)?;
                 root.require_idle(db)?;
@@ -265,8 +283,9 @@ impl Chat {
             };
             root.team = team;
             root.save(db)?;
-            history(db, &owner)
-        })
+            root_snapshot(db, &owner)
+        })?;
+        Ok(project_history(&self.repo, &self.home, &owner, snapshot))
     }
 }
 

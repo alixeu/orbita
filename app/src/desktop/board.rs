@@ -350,11 +350,18 @@ impl Desktop {
                 b.offsets.clear();
                 b.overview_offsets.clear();
             }
+            let mut scene = Scene::new(d, &groups, &key, b.all);
+            if !b.all
+                && key.role().is_some()
+                && let Some(node) = scene.nodes.iter_mut().find(|node| node.key == key)
+            {
+                node.detail.push_str("\n再次点击编辑角色");
+            }
             b.projection = Some(Projection {
                 draft: d.clone(),
                 selected: key.clone(),
                 all: b.all,
-                scene: Scene::new(d, &groups, &key, b.all),
+                scene,
                 issue: d.issue(),
             });
         }
@@ -390,7 +397,6 @@ impl Desktop {
                 row()
                     .min_h_0()
                     .flex_1()
-                    .bg(p.well)
                     .child(
                         col()
                             .h_full()
@@ -420,7 +426,6 @@ impl Desktop {
     }
     fn board_edit(&mut self, key: Key, w: &mut Window, cx: &mut Context<Self>) {
         if self.demo.is_some() {
-            self.board.pick(key);
             return;
         }
         match key {
@@ -431,9 +436,7 @@ impl Desktop {
     }
     fn board_activate(&mut self, key: Key, w: &mut Window, cx: &mut Context<Self>) {
         let b = &mut self.board;
-        if key == Key::Workflow
-            || (key.role().is_none() && !b.all && b.selected.as_ref() == Some(&key))
-        {
+        if key == Key::Workflow || (!b.all && b.selected.as_ref() == Some(&key)) {
             self.board_edit(key, w, cx);
         } else {
             b.pick(key);
@@ -450,7 +453,7 @@ impl Desktop {
         match d.grab {
             Grab::Move(key) if click => return self.board_activate(key, w, cx),
             Grab::Pan if click && !b.all => b.toggle(),
-            Grab::Connect(from) if self.demo.is_none() => {
+            Grab::Connect(from) => {
                 if self
                     .model
                     .studio
@@ -479,7 +482,6 @@ impl Desktop {
             "+" | "=" => b.zoom(1.2),
             "-" => b.zoom(1. / 1.2),
             "0" => b.travel(Camera::default()),
-            "escape" if self.demo.is_some() => self.exit_demo(w, cx),
             "escape" => {
                 if b.drag.take().is_none() {
                     if b.all {
@@ -583,12 +585,24 @@ impl Board {
                 .filter(|(k, _)| !e.touches(k))
                 .map(|(_, r)| *r)
                 .collect();
-            drawing.paths.push((
-                route(a, b, &others, 7. * z),
-                e.kind,
-                e.both,
-                !all || e.touches(&key),
-            ));
+            // Different actions can travel in opposite directions between the
+            // same cards. Leave both arrowheads and stroke styles visible.
+            let mut path = route(a, b, &others, 7. * z);
+            if !e.both
+                && scene
+                    .edges
+                    .iter()
+                    .any(|other| other.from == e.to && other.to == e.from)
+            {
+                let delta = b.center - a.center;
+                let offset = V(-delta.1, delta.0) * (4. * z / delta.length().max(1.));
+                for point in &mut path {
+                    *point = *point + offset;
+                }
+            }
+            drawing
+                .paths
+                .push((path, e.kind, e.both, !all || e.touches(&key)));
         }
         let mut target = None;
         if let Some(Drag {
@@ -620,7 +634,6 @@ impl Board {
         let mut viewport = div()
             .id("board-viewport")
             .relative()
-            .bg(p.well)
             .min_h_0()
             .flex_1()
             .overflow_hidden()
@@ -705,7 +718,7 @@ impl Board {
                 |el| {
                     el.child(
                         label(
-                            "拖到角色设置委派，拖回自身设置连续自调用上限",
+                            "拖到角色设置委派，拖回自身设置链内自调用上限",
                             CAPTION,
                             p.accent,
                         )

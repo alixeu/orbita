@@ -227,6 +227,7 @@ impl Desktop {
                     .group("saved-workflow")
                     .flex_none()
                     .w_full()
+                    .min_w_0()
                     .pr_2()
                     .gap_1()
                     .rounded(px(CONTROL_RADIUS))
@@ -272,15 +273,6 @@ impl Desktop {
             })
             .gap(px(if compact { 10. } else { SECTION_GAP }))
             .child(top)
-            .child(label(
-                if pick {
-                    "选择模板，填写本次简报并核对目标项目。"
-                } else {
-                    "复用时保留角色、分工和规则。请为新草稿填写简报并确认外发范围。"
-                },
-                13.,
-                p.muted,
-            ))
             .child(list);
         col().size_full().items_center().child(content)
     }

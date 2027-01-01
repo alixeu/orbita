@@ -34,13 +34,15 @@ struct Request {
     context: Conversation,
     expires: Instant,
     _activation: Subscription,
-    stop: Arc<AtomicBool>,
+    _stop: CancelOnDrop,
     _task: Task<()>,
     suffix: Option<String>,
 }
-impl Drop for Request {
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -48,6 +50,8 @@ impl Drop for Request {
 struct Conversation {
     project: Option<PathBuf>,
     thread: Option<String>,
+    model: Option<String>,
+    thinking: Option<String>,
     count: usize,
     last: String,
 }
@@ -69,11 +73,22 @@ impl Desktop {
         Conversation {
             project: self.model.library.project().map(ToOwned::to_owned),
             thread: chat.map(|t| t.id.clone()),
+            model: self
+                .model
+                .conversation
+                .model
+                .clone()
+                .or_else(|| chat?.model.clone()),
+            thinking: self.model.conversation.thinking.clone(),
             count: chat.map_or(0, |t| t.messages.len()),
             last: chat
-                .and_then(|t| t.messages.last())
-                .filter(|m| matches!(m.author.as_str(), "user" | "assistant"))
-                .map(|m| tail(&m.text, 1500).to_owned())
+                .and_then(|t| {
+                    t.messages.iter().rev().find(|m| {
+                        matches!(m.author.as_str(), "user" | "assistant")
+                            && !m.text.trim().is_empty()
+                    })
+                })
+                .map(|m| format!("{}: {}", m.author, tail(&m.text, 1500)))
                 .unwrap_or_default(),
         }
     }
@@ -82,13 +97,12 @@ impl Desktop {
         !self.quick_pending()
             && !self.quick.menu_open()
             && self.prediction.config.enabled
-            && self.prediction.form.is_none()
+            && !self.modal()
             && self.model.page == Page::Chat
             && matches!(
                 self.model.conversation.view,
                 crate::model::conversation::View::Messages
             )
-            && !self.model.settings_open
             && self.search.is_none()
             && self.model.busy().is_none()
             && self.model.pending(Page::Chat).is_empty()
@@ -215,7 +229,7 @@ impl Desktop {
                     this.cancel_prediction(cx);
                 }
             }),
-            stop,
+            _stop: CancelOnDrop(stop),
             _task: task,
             suffix: None,
         });

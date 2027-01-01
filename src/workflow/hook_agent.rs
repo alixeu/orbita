@@ -309,6 +309,18 @@ impl Request<'_> {
             self.check_child(db, child)
         };
         let check = || rt.store.read(current);
+        let record_trace = |mut event: Value| {
+            rt.store.write(|db| {
+                current(db)?;
+                event["loop_role"] = json!(self.role);
+                event["loop_session_role"] = json!(self.role);
+                event["loop_phase"] = json!(PHASE);
+                event["loop_session_id"] = json!(session);
+                event["workflow_hook_key"] = json!(self.key);
+                db.event("pi_trace", event, Some(task), owner)?;
+                Ok(())
+            })
+        };
         let native = |event: &str, fields: Value| {
             check()?;
             boundary(&crate::patch(child, fields), event)
@@ -339,6 +351,7 @@ impl Request<'_> {
                 permit: &permit,
                 attempts: &attempts,
             }),
+            on_trace: &record_trace,
         };
         let mut calls = std::collections::HashMap::<String, (String, Value)>::new();
         let mut on_call = |request: &Value| {
@@ -392,13 +405,6 @@ impl Request<'_> {
             settled["session_id"] == session,
             "Wrong agent hook session at settlement"
         );
-        rt.store.write(|db| {
-            current(db)?;
-            db.event("pi_trace",json!({"type":"message_end","loop_role":self.role,"loop_session_role":self.role,
-            "loop_phase":PHASE,"loop_session_id":session,"loop_model":settled["model"],"workflow_hook_key":self.key,
-            "message":{"role":"assistant","usage":usage_receipt(&settled["usage"])}}),Some(task),owner)?;
-            Ok(())
-        })?;
         if let Some(expected) = model.filter(|m| m.contains('/')) {
             ensure!(
                 settled["model"] == expected,
@@ -428,19 +434,6 @@ impl Request<'_> {
         boundary(&candidate, "after_agent")?;
         Ok(result)
     }
-}
-
-// Chat returns UsageTotals. The existing Pi accounting stream expects provider field names.
-fn usage_receipt(usage: &Value) -> Value {
-    if usage["reported_messages"] == 0 {
-        return Value::Null;
-    }
-    let mut receipt = json!({"input":usage["input"],"output":usage["output"],"cacheRead":usage["cache_read"],
-        "cacheWrite":usage["cache_write"],"totalTokens":usage["total"],"reasoning":usage["reasoning"]});
-    if let Some([cost]) = usage["cost"]["known"].as_array().map(Vec::as_slice) {
-        receipt["cost"] = json!({"total":cost["amount"],"currency":cost["currency"],"rateVersion":cost["rate_version"]});
-    }
-    receipt
 }
 
 fn verdict(text: &str) -> Result<Value> {

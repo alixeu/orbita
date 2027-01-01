@@ -67,7 +67,7 @@ fn inventory(bundle: &Bundle, local: &Shelf, importing: bool) -> (Tab, Vec<Strin
                 let effect = match handler {
                     "tool:thread_send" if rule["forward_result"] == true => "向角色转发工具结果",
                     "tool:thread_send" => "向角色发送消息",
-                    "tool:notify_local" => "写入本地通知",
+                    "tool:notify_local" => "写入本地通知记录",
                     "github_sync" => "同步 GitHub",
                     "run_checks" => "执行项目检查",
                     "sample" => "请求模型",

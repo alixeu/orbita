@@ -38,7 +38,8 @@ fn self_call_limit_follows_only_the_persisted_caller_branch() -> Result<()> {
         let (task, nodes) = rt.store.write(|db| {
             let initial = db.add_local_mode(&crate::brainstorming::spec_from_text(&format!("Research branch {limit}"))?,json!({"agent_workflow":frozen,"agent_workflow_digest":frozen["digest"]}),TaskMode::Brainstorming)?;
             let job = json!({"title":"Research","workflow_role":entry,"assignment_generation":0});
-            let frame = json!({"analysts":[job,job]});
+            let other = crate::patch(&job, json!({"workflow_role":"tech"}));
+            let frame = json!({"analysts":[job,job,other]});
             let task = db.test_transition(&initial,"brainstorm_plan","framed",crate::patch(&initial.data,json!({"research_base":"base","work_state":{"step":"analyze","epoch":1,"stalled":0},"research_outline":{"scale":{"mode":"standard"}},"research_frame":frame})),json!({}))?;
             let run = db.start(&task)?;
             dag::sync_research_plan(db,&task,Some(&run),frame["analysts"].as_array().unwrap(),&[],false)?;
@@ -69,7 +70,33 @@ fn self_call_limit_follows_only_the_persisted_caller_branch() -> Result<()> {
                     check_self_call(db, &task, Some(&sibling), &entry).is_ok(),
                     limit >= 2
                 );
+                let other = dag::find_research_node(db, &task, "analyst-2")?.unwrap();
+                let indirect = check_self_call(db, &task, Some(&other), &entry);
+                if limit == 0 {
+                    assert!(
+                        indirect
+                            .unwrap_err()
+                            .to_string()
+                            .contains("self_call_limit")
+                    );
+                } else {
+                    assert_eq!(indirect?, limit as u64 - 1);
+                }
                 check_self_call(db, &task, nodes.last(), "tech")?;
+            }
+            Ok(())
+        })?;
+        // A different role between two occurrences must not reset the budget.
+        rt.store.write(|db| {
+            db.execute(
+                "UPDATE work_nodes SET context_spec_json=json_set(context_spec_json,'$.assignment.workflow_role','tech') WHERE node_id=?1",
+                [&nodes[1].node_id],
+            )?;
+            let result = check_self_call(db, &task, nodes.last(), &entry);
+            if limit == 3 {
+                assert_eq!(result?, 0);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("self_call_limit"));
             }
             Ok(())
         })?;

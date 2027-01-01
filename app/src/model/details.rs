@@ -221,11 +221,20 @@ impl Model {
         self.recording_faces = self
             .snapshot
             .as_ref()
-            .map(|flow| self.library.recording_faces(flow))
+            .map(|flow| {
+                self.library
+                    .recording_faces(flow, run.context.workflow_key.as_deref())
+            })
             .unwrap_or_default();
         self.run = Some(run);
         self.restore_run_answers();
         self.review = None;
+    }
+
+    pub(super) fn replace_returned_run(&mut self, run: engine::Run) {
+        let sources = std::mem::take(&mut self.details.sources);
+        self.replace_details_run(run);
+        self.details.sources = sources;
     }
 
     fn select_details(&mut self, selection: Selection) {

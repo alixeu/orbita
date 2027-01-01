@@ -13,6 +13,18 @@ use super::{ContextInfo, Run, snapshot_with};
 mod history;
 pub use history::{Incoming, SessionHistory, session_history};
 
+pub(super) fn source_thread(
+    rt: &Runtime,
+    db: &orbita::store::Db<'_>,
+    task: &orbita::store::Task,
+    status: &Value,
+) -> Result<Option<String>> {
+    if status["read_only"] == true {
+        return Ok(None);
+    }
+    rt.workflow_source_thread_in(db, task)
+}
+
 pub(super) fn status_label(
     phase: &str,
     context: &ContextInfo,
@@ -123,6 +135,9 @@ pub(super) fn damaged_run(id: &str, status: &Value) -> Result<Run> {
         "任务数据损坏，只能查看历史摘要。工作流、事件与交付记录暂不可用。"
     };
     Ok(Run {
+        needs_attention: status["needs_attention"]
+            .as_bool()
+            .context("Invalid workflow attention flag")?,
         id: id.into(),
         title: orbita::pi::sessions::display_text(status["title"].as_str().unwrap_or(id)),
         phase: orbita::string(status, "phase")?.to_owned(),
@@ -157,6 +172,36 @@ pub struct Version {
     pub title: String,
     pub summary: String,
     pub body: String,
+    pub delivery: Option<DocumentDelivery>,
+}
+
+#[derive(Deserialize)]
+pub struct DocumentDelivery {
+    pub files: Vec<DeliveryFile>,
+    pub truncated: bool,
+    pub candidate: String,
+    pub delivered: bool,
+    pub evaluation: Option<Evaluation>,
+}
+
+#[derive(Deserialize)]
+pub struct DeliveryFile {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Deserialize)]
+pub struct Evaluation {
+    pub verified: bool,
+    pub reads: ToolCount,
+    pub listings: ToolCount,
+    pub commands: ToolCount,
+}
+
+#[derive(Deserialize)]
+pub struct ToolCount {
+    pub succeeded: usize,
+    pub total: usize,
 }
 
 #[derive(Deserialize)]

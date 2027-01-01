@@ -93,6 +93,11 @@ impl Runtime {
         Ok(json!({
             "unconfirmed_worker_count":unconfirmed_worker_count, "needs_attention":needs_attention,
             "read_only":read_only, "damaged":false,
+            "template_id": if task.parent_id.is_none() && task.source == "local" {
+                task.data.get("workflow_template_id").and_then(Value::as_str).filter(|key| {
+                    uuid::Uuid::parse_str(key).is_ok_and(|id| id.to_string() == *key)
+                })
+            } else { None },
             "review_waiting":review_waiting,
             "can_advance":ready_at.is_some_and(|time| time <= at),
             "latest_failure_event_id": latest_failure_event_id,

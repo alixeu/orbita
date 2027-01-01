@@ -163,13 +163,30 @@ impl Desktop {
             if let Some(f) = fields.iter().find(|f| f.key == probe.field) {
                 let options = f.options(d);
                 if options.is_empty() {
+                    let mixed = f.field.has_integer_alternative();
                     input = input
                         .child(self.field(rules::TRIAL, "输入预览值", false, window, cx))
                         .child(act(
                             cx,
-                            button("trial-apply", "应用预览值", p, false),
-                            Cmd::TrialApply,
+                            button(
+                                "trial-apply",
+                                if mixed {
+                                    "按文字预览"
+                                } else {
+                                    "应用预览值"
+                                },
+                                p,
+                                false,
+                            ),
+                            Cmd::TrialApply { as_integer: false },
                         ));
+                    if mixed {
+                        input = input.child(act(
+                            cx,
+                            button("trial-apply-integer", "按数字预览", p, false),
+                            Cmd::TrialApply { as_integer: true },
+                        ));
+                    }
                 } else {
                     let selected = probe.samples.get(&f.key).map(|value| {
                         value
@@ -253,13 +270,9 @@ impl Desktop {
                     let handler = step["handler"].as_str().unwrap_or_default();
                     let reason = if matched {
                         format!(
-                            "命中 · 第 {} 个执行 · {}",
+                            "命中 · 顺序 {} · {}",
                             step["order"],
-                            if step["wait"] == true {
-                                "同步等待"
-                            } else {
-                                "异步"
-                            }
+                            execution_mode(step["wait"] == false)
                         )
                     } else if let Some((_, h)) = found
                         && h.event.tool()
@@ -370,7 +383,7 @@ impl Desktop {
                 }
                 if hits > 0 {
                     result = result.child(label(
-                        "按声明顺序匹配。实际执行时，同步检查可能阻止后续动作或要求修改。",
+                        "按声明顺序匹配。实际执行时，需要等待结果的检查可能阻止后续动作或要求修改。",
                         12.,
                         p.muted,
                     ));

@@ -154,6 +154,11 @@ if mode in ('first','waiting','token','wrong-call','plan-only','wrong-args','mis
     send(type='extension_ui_request',id='permission',method='confirm')
     assert read('extension_ui_response')['cancelled'] is True
 reply('' if mode=='empty' else 'done','length' if mode=='length' else 'stop')
+if mode=='context-route':
+    send(type='extension_ui_request',id='context',method='input',
+         title='orbita:context_usage:'+context['token'],
+         placeholder=json.dumps(dict(tokens=123,contextWindow=4096)))
+    Path('context-answer').write_text(json.dumps(read('extension_ui_response')))
 if mode=='retry': send(type='agent_end',willRetry=True)
 if mode!='end': send(type='agent_settled', aborted=mode=='aborted')
 if mode=='crash': sys.exit(9)
@@ -225,6 +230,18 @@ fn checked(
         callback,
         checkpoint,
     )
+}
+
+#[test]
+fn context_usage_route_remains_unavailable_to_ordinary_chat() -> Result<()> {
+    let dir = project()?;
+    let repo = dir.path();
+    let result = invoke(repo, "context-route", &mut |_| Ok(json!({"version":2})))?;
+    assert_eq!(result["text"], "done");
+    let response: Value = serde_json::from_slice(&fs::read(repo.join("context-answer"))?)?;
+    assert_eq!(response["cancelled"], true);
+    assert!(response["value"].is_null());
+    Ok(())
 }
 
 #[test]

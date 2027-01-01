@@ -1,4 +1,4 @@
-//! One editable definition shared by the four Studio views.
+//! The canvas and manuscript edit the same workflow definition.
 mod graph;
 pub mod inspector;
 pub mod prose;
@@ -27,8 +27,6 @@ pub enum View {
     #[default]
     Graph,
     Manuscript,
-    Lanes,
-    Roundtable,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -448,14 +446,6 @@ pub fn review_template(code: bool) -> Value {
         json!({"name":"独立复核人","description":"Independently verify the document and its sources.",
             "prompt":"Independently compare the candidate document with the brief and source evidence. Check for omissions and counterexamples. Return passed and feedback, requesting revision if evidence is missing."})
     }
-}
-
-pub(crate) fn demo_designs() -> Result<[Design; 2]> {
-    let example = |text: &str| -> Result<Design> {
-        let (design, _) = compose(text.to_owned(), None)?.context("无法生成演示工作流。")?;
-        Ok(design)
-    };
-    Ok([example(PRESETS[0])?, example(PRESETS[1])?])
 }
 
 pub(crate) fn compose(
@@ -974,6 +964,7 @@ impl Model {
                     "运行记录已切换，请重新选择。"
                 );
                 if run.context.read_only
+                    || run.context.workflow_key.as_deref() != Some(key.as_str())
                     || !self.studio.can_reopen_recording(&key, &run.definition)
                     || !self.library.select_recording(&key, &run.context.digest)?
                 {

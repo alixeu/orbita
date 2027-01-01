@@ -369,7 +369,57 @@ impl Desktop {
             collection::save(root, c.original.as_ref().unwrap_or(&c.shelf), &c.working)
         {
             c.reload(root);
-            self.error(err, window, cx);
+            let reason = orbita::pi::sessions::display_text(&err.to_string());
+            let detail = format!("{err:#}");
+            let summary: &str = if reason.starts_with("请填写")
+                || reason.starts_with("快捷键")
+                || reason.starts_with("输入框动作「")
+                || reason.starts_with("其他窗口正在保存")
+            {
+                &reason
+            } else if c
+                .original
+                .as_ref()
+                .is_some_and(|original| original != &c.shelf)
+            {
+                "其他窗口已更新协作库。当前草稿仍在，请先保留修改，再打开最新内容。"
+            } else if err.downcast_ref::<std::io::Error>().is_some() {
+                "无法写入本机协作库，请检查目录权限和可用空间。草稿已保留。"
+            } else if detail.contains(".recipient") {
+                "请在动作中选择有效的收件角色。草稿已保留。"
+            } else if detail.contains(".message") {
+                "请填写要发送的消息，移除敏感信息并限制在 2000 字以内。草稿已保留。"
+            } else if detail.contains(".matcher") {
+                "请检查触发条件中的字段、比较方式和值是否适用于所选工具和时机。草稿已保留。"
+            } else if detail.contains(".prompt") {
+                "请检查工作指令是否为空，引用的角色和工具是否存在。草稿已保留。"
+            } else if detail.contains(".tool requires") {
+                "触发工具不在角色的可用工具中，请更换触发工具或取消该绑定。草稿已保留。"
+            } else if detail.contains(".handler") {
+                "请检查动作类型及目标角色是否适用于当前触发时机。草稿已保留。"
+            } else {
+                match c.tab {
+                    Tab::Hooks => "请检查名称、触发条件、动作及引用的角色。草稿已保留。",
+                    Tab::Roles => "请检查角色名称、指令、模型及所选能力。草稿已保留。",
+                    Tab::Teams => "请检查团队名称和成员，确保成员存在且没有重复。草稿已保留。",
+                    Tab::Tools => "请检查能力名称、对应工具和使用指引。草稿已保留。",
+                    Tab::Workflows => "请检查工作流名称、入口和引用的角色。草稿已保留。",
+                }
+            };
+            let choice = window.prompt(
+                PromptLevel::Warning,
+                "未能保存到协作库",
+                Some(summary),
+                &["继续编辑", "查看详细原因"],
+                cx,
+            );
+            cx.spawn_in(window, async move |weak, cx| {
+                if matches!(choice.await, Ok(1)) {
+                    let _ = weak.update_in(cx, |this, w, cx| this.error(err, w, cx));
+                }
+            })
+            .detach();
+            cx.notify();
             return;
         }
         c.shelf = std::mem::take(&mut c.working);
@@ -774,9 +824,12 @@ impl Desktop {
             body = body.child(
                 col()
                     .id("compose-area")
-                    .max_h(px((self.content_height(window) * 0.4).max(140.)))
+                    .when(tab == Tab::Workflows, |area| area.flex_1().min_h_0())
+                    .when(tab != Tab::Workflows, |area| {
+                        area.flex_none()
+                            .max_h(px((self.content_height(window) * 0.5).max(160.)))
+                    })
                     .overflow_y_scroll()
-                    .flex_none()
                     .child(self.compose_bar(window, cx)),
             );
         }

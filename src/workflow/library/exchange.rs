@@ -14,7 +14,7 @@ impl super::Hook {
     pub fn role_dependencies(&self) -> Vec<&str> {
         match &self.action {
             HookAction::Composer { role, .. } => vec![role],
-            HookAction::Workflow { rule, .. } => {
+            HookAction::Workflow { event, rule } => {
                 let mut roles = Vec::new();
                 roles.extend(rule["target"].as_str());
                 if rule["handler"] == "tool:thread_send" {
@@ -25,6 +25,19 @@ impl super::Hook {
                         .as_str()
                         .and_then(|h| h.strip_prefix("agent:")),
                 );
+                if let Some(conditions) = rule["matcher"]["conditions"].as_array()
+                    && let Ok((tool, stage)) = super::super::hooks::matcher::trigger(rule, event)
+                {
+                    roles.extend(conditions.iter().filter_map(|condition| {
+                        let (source, key) = condition["field"].as_str()?.split_once('.')?;
+                        let source = serde_json::from_value(source.into()).ok()?;
+                        let field = tool.field(stage, source, key)?;
+                        if field.editor != crate::workflow::semantics::Editor::Role {
+                            return None;
+                        }
+                        field.reference(&condition["value"])?.as_str()
+                    }));
+                }
                 roles
             }
         }
@@ -44,7 +57,13 @@ impl Bundle {
             } else if let Some(role) = shelf.roles.iter().find(|r| r.id == id) {
                 pending.extend(role.tools.iter().chain(&role.hooks).map(String::as_str));
             } else if let Some(hook) = shelf.hooks.iter().find(|h| h.id == id) {
-                pending.extend(hook.role_dependencies());
+                for role in hook.role_dependencies() {
+                    ensure!(
+                        shelf.roles.iter().any(|r| r.id == role),
+                        "副本缺少规则引用的角色。"
+                    );
+                    pending.push(role);
+                }
             } else {
                 ensure!(
                     shelf.tools.iter().any(|t| t.id == id),
@@ -267,6 +286,31 @@ mod tests {
         let text = serde_json::to_string(&bundle)?;
         let duplicate = text.replace("\"recipient\":", "\"recipient\":\"other\",\"recipient\":");
         assert!(Bundle::parse(&duplicate).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exports_only_role_typed_matcher_references() -> Result<()> {
+        let mut s = shelf();
+        s.hooks.push(Hook {
+            id: "filter".into(),
+            name: "Filter".into(),
+            action: HookAction::Workflow {
+                event: "after_tool".into(),
+                rule: json!({"handler":"sample","prompt":"Check the delegation.","tool":"delegate_task",
+                    "matcher":{"mode":"all","conditions":[
+                        {"field":"input.role","op":"equals","value":"peer"},
+                        {"field":"receipt.task_id","op":"equals","value":s.roles[1].id}
+                    ]}}),
+            },
+        });
+        let bundle = Bundle::export(&s, "filter")?;
+        assert_eq!(bundle.assets.roles, s.roles[..1]);
+        let HookAction::Workflow { rule, .. } = &mut s.hooks.last_mut().unwrap().action else {
+            unreachable!()
+        };
+        rule["matcher"]["conditions"][0]["value"] = json!("source");
+        assert!(Bundle::export(&s, "filter").is_err());
         Ok(())
     }
 

@@ -3,15 +3,74 @@
 use super::*;
 use rusqlite::{OptionalExtension, params};
 
+#[cfg(test)]
+#[test]
+fn workflow_reply_session_requires_the_unassigned_entry_of_a_reply_root() -> Result<()> {
+    let (_dir, store) = crate::test_support::store()?;
+    let mode = crate::store::TaskMode::Brainstorming;
+    let snapshot = crate::workflow::template::parse(
+        r#"{"name":"Answer","outcome":"reply","entry":"writer","roles":{"writer":{"prompt":"Reply"}}}"#,
+    )?;
+    store.write(|db| {
+        let spec = mode.spec_from_text("Question")?;
+        let task = db.add_local_mode(&spec, json!({"agent_workflow":snapshot}), mode)?;
+        let session = json!({"phase":"workflow_reply","role_id":"writer","session_id":"answer"});
+        db.event("pi_session", session.clone(), Some(&task), None)?;
+        for (id, extra) in [
+            (
+                "assigned",
+                json!({"orch_node_id":"child","assignment_generation":1}),
+            ),
+            ("review", json!({"phase":"review"})),
+            ("wrong-role", json!({"role_id":"reviewer"})),
+        ] {
+            let mut event = session.clone();
+            event["session_id"] = json!(id);
+            event
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            db.event("pi_session", event, Some(&task), None)?;
+            assert!(binding(db, &task, id).is_err());
+        }
+        assert_eq!(latest(db, &task, None)?.as_deref(), Some("answer"));
+        assert_eq!(binding(db, &task, "answer")?, Some(task.id.clone()));
+        let other = db.add_fixture(&spec, json!({}), mode)?;
+        db.event("pi_session", session, Some(&other), None)?;
+        assert_eq!(latest(db, &other, None)?, None);
+        assert!(binding(db, &other, "answer").is_err());
+        let mut child = task.clone();
+        child.parent_id = Some("parent".into());
+        assert_eq!(latest(db, &child, None)?, None);
+        assert!(binding(db, &child, "answer").is_err());
+        Ok(())
+    })
+}
+
+// A completed reply still owns its session. Check the frozen entry without
+// requiring the transient execution phase used when admitting a new launch.
+fn reply_entry(task: &Task) -> Result<Option<&str>> {
+    if task.parent_id.is_some() || task.source != "local" || !task.is_workflow_reply() {
+        return Ok(None);
+    }
+    let def = task.workflow_definition()?;
+    if def["outcome"] == "reply" {
+        return Ok(Some(string(def, "entry")?));
+    }
+    Ok(None)
+}
+
 // A task's planner may start before its mailbox root exists. Other processes
 // (e.g. native search) without an assignment are not planner sessions.
 fn binding(db: &Db<'_>, task: &Task, session: &str) -> Result<Option<String>> {
     let launches = db.rows(
         "SELECT DISTINCT data->>'orch_node_id',data->>'assignment_generation',
-            data->>'version',CASE WHEN data->>'orch_node_id' IS NULL THEN
+            data->>'version',CASE WHEN data->>'phase'='workflow_reply' THEN
+            coalesce(data->>'orch_node_id' IS NULL AND data->>'role_id'=?4,0)
+            WHEN data->>'orch_node_id' IS NULL THEN
             coalesce(data->>'phase' IN ('plan','implement','brainstorm_overall','brainstorm_synthesize'),0) ELSE 1 END
          FROM events WHERE task_id=?1 AND revision=?2 AND kind='pi_session' AND data->>'session_id'=?3",
-        params![task.id,task.revision,session],
+        params![task.id,task.revision,session,reply_entry(task)?],
         |r| Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<u64>>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,bool>(3)?)),
     )?;
     if launches.is_empty() {
@@ -54,11 +113,13 @@ pub(crate) fn latest(db: &Db<'_>, task: &Task, node: Option<&WorkNode>) -> Resul
         "SELECT data->>'session_id' FROM events WHERE task_id=?1 AND revision=?2 AND kind='pi_session'
          AND json_type(data,'$.session_id')='text' AND length(trim(data->>'session_id'))>0
          AND (data->>'version' IS NULL OR data->>'version'=?3)
-         AND ((data->>'orch_node_id'=?4 AND (data->>'assignment_generation'=?5 OR (?6 AND data->>'assignment_generation' IS NULL)))
+         AND ((data->>'phase' IS NOT 'workflow_reply' AND data->>'orch_node_id'=?4
+               AND (data->>'assignment_generation'=?5 OR (?6 AND data->>'assignment_generation' IS NULL)))
            OR (?6 AND data->>'orch_node_id' IS NULL AND data->>'assignment_generation' IS NULL
-               AND data->>'phase' IN ('plan','implement','brainstorm_overall','brainstorm_synthesize')))
+               AND (data->>'phase' IN ('plan','implement','brainstorm_overall','brainstorm_synthesize')
+                    OR (data->>'phase'='workflow_reply' AND data->>'role_id'=?7))))
          ORDER BY id DESC LIMIT 1",
-        params![task.id,task.revision,dag::plan_version(task),node.map(|n|&n.node_id),node.map(|n|n.generation),node.is_none_or(|n|n.parent_id.is_none())],
+        params![task.id,task.revision,dag::plan_version(task),node.map(|n|&n.node_id),node.map(|n|n.generation),node.is_none_or(|n|n.parent_id.is_none()),reply_entry(task)?],
     ).optional()?;
 
     Ok(session)

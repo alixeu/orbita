@@ -417,7 +417,7 @@ impl Desktop {
                             )
                             .truncate(),
                         )
-                        .child(note("独立复核 · 同步等待结果", p)),
+                        .child(note("独立复核通过后才可交付", p)),
                 )
                 .child(label("更换", CAPTION, p.muted))
                 .child(glyph("chevron-right", 14., p.muted)),

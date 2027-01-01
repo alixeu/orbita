@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use super::{Kind, Proposal, config, parse, workflow_prompt};
 use crate::workflow::{
     library::{Hook, HookAction, Role, Shelf, Team, new_id},
+    semantics::{self, Stage},
     validate_delivery_structure,
 };
 
@@ -41,11 +42,32 @@ pub fn design_prompt(kind: Kind, request: &str, shelf: &Shelf) -> Result<String>
         Kind::Team => format!(
             r#"Design one team. Return {{"name":"display name","description":"purpose and division of work","members":[...]}}. Order members with the lead first. Each member is either an exact existing role ID string or a new role object for a missing specialty. Reuse suitable existing roles without changing them. Never invent IDs. Include at least one member, with no duplicates. {ROLE} Membership does not start work or enforce review."#
         ),
-        Kind::Hook => format!(
-            r#"Design one hook. Return {{"name":"display name","action":...}}. For an editor action use {{"kind":"composer","role":"existing role ID","prompt":"instructions for the selected text","note":false}}. Use note=true for a separate comment. The user will configure activation and shortcut. If no role is available for a requested editor action, return {{"needs_role":true}}.
-For a workflow rule use {{"kind":"workflow","event":"event name","rule":{{"handler":"sample","prompt":"inline instructions"}}}}. Events are before_workflow, after_workflow, before_agent, after_agent, before_tool and after_tool. Only tool events require a tool key in rule, chosen from {}. Use sample for a tool-free question except before_workflow. Use agent:<existing role ID> for an independent check, run_checks for project checks after_agent, offer_handoff only after_workflow. Omit async for synchronous checks. Only when requested use an asynchronous local notification on tool events with handler tool:notify_local, async=true and recipient=local. Omit message for tool:notify_local. Never supply model, thinking or rule.name."#,
-            config::local_tool_names().join(", ")
-        ),
+        Kind::Hook => {
+            let catalog = semantics::catalog()?;
+            let triggers = |stage| {
+                config::local_tool_names()
+                    .iter()
+                    .filter(|name| {
+                        *name != "update_plan"
+                            && catalog
+                                .get(*name)
+                                .is_some_and(|tool| tool.triggers.contains(&stage))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            input["triggers"] = json!({
+                "before_tool":triggers(Stage::Before),
+                "after_tool":triggers(Stage::After),
+            });
+            r#"Design one hook. Return {"name":"display name","action":...}.
+For an input editor action use {"kind":"composer","role":"existing role ID","prompt":"instructions for the selected text","note":false}. Use note=true for a separate comment. The user configures activation and shortcuts.
+For ordinary workflow automation use {"kind":"workflow","event":"after_tool","rule":{"tool":"write","async":true,"handler":"agent:<existing role ID>","prompt":"Ask one specific question about the written file."}}. Adapt the trigger to the request. Choose before_tool or after_tool and a tool from that event's triggers list. Always include async=true. Choose exactly one action:
+- Ask a role once using agent:<existing role ID> with a nonempty inline prompt.
+- Only for a requested message use handler tool:thread_send with recipient set to an existing role ID and message set to the requested text. Omit prompt and do not forward results or fields.
+- Only for a requested local notification use handler tool:notify_local with recipient local. Omit prompt and message.
+Replace role placeholders with exact IDs from roles. If a required role is unavailable return {"needs_role":true}. Never invent a role or grant tools. For a requested exact file condition on write use matcher {"mode":"all","conditions":[{"field":"input.path","op":"equals","value":"requested path"}]}. Do not invent conditions or silently omit requested restrictions.
+Preserve explicit lifecycle events. For a mandatory independent review use after_agent and synchronous agent:<different existing role ID> without prompt or async. Use synchronous run_checks for required project checks after_agent. Only use synchronous sample with an inline prompt for an explicitly requested tool-free blocking check, never before_workflow. An asynchronous question or sample cannot satisfy independent review. Use synchronous offer_handoff only for an explicit after_workflow handoff choice. Never supply model, thinking or rule.name."#.to_owned()
+        }
         Kind::Workflow => {
             input["teams"] = Value::Array(
                 shelf
@@ -156,7 +178,7 @@ pub fn proposal(kind: Kind, reply: &str, shelf: &Shelf) -> Result<Proposal> {
         Kind::Hook => {
             ensure!(
                 value != json!({"needs_role":true}),
-                "请先创建处理文字的角色，再起草输入框 Hook。"
+                "请先创建所需的角色，再起草这条 Hook。"
             );
             let draft: NewHook = serde_json::from_value(value)?;
             let action = match draft.action {

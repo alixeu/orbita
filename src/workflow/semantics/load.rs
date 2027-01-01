@@ -33,6 +33,9 @@ enum Kind {
     MessageId,
     Delivery,
     State,
+    TaskStatus,
+    View,
+    Version,
     Outcome,
     Notification,
     Event,
@@ -58,11 +61,18 @@ fn permitted(tool: &str, key: &str, kind: Kind) -> bool {
                 "task_id",
                 Kind::Task
             )
+            | ("task_status", "status", Kind::TaskStatus)
+            | ("task_status", "role", Kind::Role)
             | ("task_status", "work_state", Kind::State)
             | ("task_cancel", "status", Kind::State)
-            | ("thread_read" | "thread_list", "next_offset", Kind::Count)
-            | ("thread_list", "total", Kind::Count)
-            | ("thread_read", "version", Kind::Identifier)
+            | (
+                "thread_read" | "thread_list",
+                "next_offset" | "offset" | "total",
+                Kind::Count
+            )
+            | ("thread_read", "thread_id", Kind::Session)
+            | ("thread_read", "view", Kind::View)
+            | ("thread_read", "version", Kind::Version)
             | ("thread_send", "to", Kind::Session)
             | ("thread_send", "message_id", Kind::MessageId)
             | ("thread_send", "delivery", Kind::Delivery)
@@ -87,7 +97,16 @@ fn output(label: String, source: Source, kind: Kind) -> Field {
         Kind::Task => (Editor::Task, json!({"type":"string"})),
         Kind::Session => (Editor::Session, json!({"type":"string"})),
         Kind::Role => (Editor::Role, json!({"type":"string"})),
-        Kind::Identifier => (Editor::Identifier, json!({"type":["integer","string"]})),
+        Kind::Identifier => (Editor::Identifier, json!({"type":"string"})),
+        Kind::Version => (Editor::Identifier, json!({"type":["integer","string"]})),
+        Kind::View => (
+            Editor::Choice,
+            json!({"type":"string","enum":["messages","todos","result"]}),
+        ),
+        Kind::TaskStatus => (
+            Editor::Choice,
+            json!({"type":"string","enum":["pending","running","waiting","completed","cancelled","failed"]}),
+        ),
         Kind::Count => (Editor::Number, json!({"type":"integer","minimum":0})),
         Kind::Flag => (Editor::Toggle, json!({"type":"boolean"})),
         Kind::Private => (Editor::ReadOnly, Value::Null),
@@ -157,28 +176,27 @@ fn schemas() -> Result<BTreeMap<String, (Provider, Value)>> {
             crate::pi::NATIVE_TOOLS.contains(&name) && name != "codemode",
             "Unknown native schema {name}"
         );
-        schemas.insert(name.into(), (Provider::Pi, t["parameters"].clone()));
+        ensure!(
+            schemas
+                .insert(name.into(), (Provider::Pi, t["parameters"].clone()))
+                .is_none(),
+            "Duplicate native schema {name}"
+        );
     }
-    for mut t in super::super::tools::chat_schemas() {
-        // Reverse the two chat-specific ID specializations. Tests compare all parameters
-        // with tools::schemas on an actual frozen workflow definition.
-        match t["name"].as_str() {
-            Some("thread_send") => {
-                t["parameters"]["properties"]["reply_to"] = json!({"type":"integer","minimum":1})
-            }
-            Some("thread_read") => {
-                t["parameters"]["properties"]["message_id"] = json!({"type":["integer","string"]})
-            }
-            Some("delegate_task") => {
-                t = crate::orchestration::delegation::tool(&json!({"agent_workflow":true,"delegation_role_schema":{"type":"string","enum":["placeholder"]}})).context("Missing delegation schema")?;
-                // Roles come from the selected frozen definition, never this catalog.
-                t["parameters"]["properties"]["role"]
-                    .as_object_mut()
-                    .context("Missing role schema")?
-                    .remove("enum");
-            }
-            _ => {}
-        }
+    // Only the frozen workflow can supply the role choices. Keep the editor
+    // typed without retaining any role IDs from a project or chat session.
+    let mut delegate = crate::orchestration::delegation::tool(&json!({
+        "agent_workflow":true,
+        "delegation_role_schema":{"type":"string","enum":["placeholder"]}
+    }))
+    .context("Missing delegation schema")?;
+    delegate["parameters"]["properties"]["role"]
+        .as_object_mut()
+        .context("Missing role schema")?
+        .remove("enum");
+    let mut workflow = super::super::tools::extra_schemas();
+    workflow.extend([super::super::tools::plan_schema(), delegate]);
+    for t in workflow {
         let name = crate::string(&t, "name")?;
         ensure!(
             schemas

@@ -3,7 +3,7 @@ use crate::model::{
     Action, Key, Page, conversation,
     studio::{
         self, Command as Edit, Design, Dialog, View, inspector,
-        prose::{self, Command as Write, Filter, Target},
+        prose::{self, Command as Write, Target},
     },
 };
 use gpui::{prelude::*, *};
@@ -28,14 +28,11 @@ impl Build {
             self.preview = None;
         }
         if visible {
-            let current = self.preview.as_ref().map(|example| example.index);
-            let index = studio::PRESETS
+            let selected = studio::PRESETS
                 .iter()
-                .position(|&goal| goal == model.value(studio::GOAL))
-                .or(current)
-                .unwrap_or(0);
-            if current != Some(index) {
-                self.preview = Some(preview::Example::new(index, current.is_some()));
+                .position(|&goal| goal == model.value(studio::GOAL));
+            if self.preview.as_ref().map(|example| example.index) != selected {
+                self.preview = selected.map(preview::Example::new);
             }
         }
     }
@@ -96,7 +93,14 @@ fn grow() -> Div {
 }
 
 fn scroll(id: &'static str) -> Stateful<Div> {
-    col().id(id).flex_1().min_h_0().overflow_y_scroll().gap_3()
+    col()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .gap_3()
 }
 
 impl Desktop {
@@ -122,8 +126,6 @@ impl Desktop {
                 };
                 let content = match self.model.studio.view {
                     View::Manuscript => self.manuscript(&d, window, cx),
-                    View::Roundtable => self.roundtable(&d, window, cx),
-                    View::Lanes => self.lanes(&d, cx),
                     View::Graph => unreachable!("Desktop::page routes graph drafts to the board"),
                 };
                 let p = self.palette;
@@ -150,12 +152,6 @@ impl Desktop {
     fn start_builder(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let compact = self.content_height(window) < 676.;
-        let name = match self.model.studio.view {
-            View::Graph => "关系画布",
-            View::Manuscript => "规则手稿",
-            View::Lanes => "并行轨道",
-            View::Roundtable => "会话圆桌",
-        };
         let goal = self.field(
             studio::GOAL,
             "用一句话描述目标，可补充分工和交付要求…",
@@ -163,8 +159,7 @@ impl Desktop {
             window,
             cx,
         );
-        let preview = self.build.preview.as_ref().expect("visible starter");
-        let selected = self.model.value(studio::GOAL) == studio::PRESETS[preview.index];
+        let preview = self.build.preview.as_ref();
         let mut examples = row()
             .flex_none()
             .rounded_full()
@@ -177,7 +172,7 @@ impl Desktop {
             .border_color(p.ink.opacity(0.16))
             .p(px(3.));
         for (i, title) in preview::TITLES.into_iter().enumerate() {
-            let active = selected && i == preview.index;
+            let active = preview.is_some_and(|example| example.index == i);
             let preset = row()
                 .id(("goal-preset", i))
                 .role(Role::Button)
@@ -199,67 +194,57 @@ impl Desktop {
                 );
             examples = examples.child(edit(cx, preset, Edit::Preset(i)));
         }
-        let intro = col()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .child(heading(
-                "想让团队完成什么？",
-                if compact { 25. } else { 30. },
-                p,
-            ))
-            .child(
-                label(
-                    if selected {
-                        format!("生成草稿后，在「{name}」中调整角色和分工。")
-                    } else {
-                        format!(
-                            "上图为「{}」示例，草稿将在「{name}」中打开。",
-                            preview::TITLES[preview.index]
-                        )
-                    },
-                    BODY,
-                    p.muted,
-                )
-                .text_center(),
-            );
+        let intro = heading("想让团队完成什么？", if compact { 23. } else { 27. }, p).text_center();
+        let model = self.chat_model();
+        let has_project = self.model.library.project().is_some();
         let actions = row()
             .w_full()
+            .min_w_0()
             .gap_2()
-            .flex_wrap()
-            .when(!self.collection.shelf.teams.is_empty(), |row| {
-                row.child(self.saved_team_menu(cx))
-            })
-            .child(
-                link("design-team", "users-round", "用模型设计团队…", p)
-                    .focusable()
-                    .tab_stop(true)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_team_designer(window, cx)),
-                    ),
-            )
             .child(action(
                 cx,
-                link("draft-chat", "messages-square", "在会话中起草…", p),
-                Action::Conversation(conversation::Command::BuildStudio),
-            ))
-            .child(grow())
-            .child(
-                row()
+                menu_option(action_row("draft-model"), p)
+                    .aria_label(if has_project {
+                        format!("模型与思考强度 · {model}")
+                    } else {
+                        "选择项目".into()
+                    })
+                    .w_auto()
+                    .flex_1()
+                    .min_w_0()
                     .gap_1()
-                    .child(glyph("lock-keyhole", 13., p.muted))
-                    .child(label("本地生成和保存不会派单或外发", CAPTION, p.muted)),
-            )
+                    .child(glyph("cpu", 15., p.ink))
+                    .child(
+                        label(
+                            if has_project {
+                                model
+                            } else {
+                                "选择项目".into()
+                            },
+                            CAPTION,
+                            p.ink,
+                        )
+                        .min_w_0()
+                        .truncate(),
+                    )
+                    .child(glyph("chevron-down", 13., p.muted)),
+                if has_project {
+                    Action::Conversation(conversation::Command::Models)
+                } else {
+                    Action::ChooseFolder
+                },
+            ))
             .child(edit(
                 cx,
-                button("generate", "本地生成草稿", p, true)
-                    .h(px(36.))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .px(px(16.))
-                    .gap_2()
-                    .child(glyph("arrow-right", 15., p.on_accent)),
+                button("generate", "本地生成草稿", p, false),
                 Edit::Generate,
+            ))
+            .child(action(
+                cx,
+                button("draft-chat", "在会话中起草", p, true)
+                    .rounded_full()
+                    .child(glyph("arrow-right", 15., p.on_accent)),
+                Action::Conversation(conversation::Command::BuildStudio),
             ));
         let focused = !self.modal() && self.input_focused(window, cx);
         let mut composer = col()
@@ -361,6 +346,15 @@ impl Desktop {
                 link("reuse", "copy", "复用工作流", p),
                 Action::Go(Page::Library),
             ));
+        if !self.collection.shelf.teams.is_empty() {
+            links = links.child(self.saved_team_menu(cx));
+        }
+        links = links.child(
+            link("design-team", "users-round", "设计团队", p)
+                .focusable()
+                .tab_stop(true)
+                .on_click(cx.listener(|this, _, window, cx| this.open_team_designer(window, cx))),
+        );
         if self.model.studio.can_resume() {
             links = links.child(edit(
                 cx,
@@ -373,12 +367,15 @@ impl Desktop {
             .w(px(720.))
             .max_w_full()
             .gap(px(if compact { 12. } else { 20. }))
-            .child(preview.view(p, compact, f32::from(window.rem_size()) / BODY))
+            .children(
+                preview
+                    .map(|example| example.view(p, compact, f32::from(window.rem_size()) / BODY)),
+            )
             .child(intro)
             .child(composer)
             .child(
                 row()
-                    .justify_between()
+                    .justify_center()
                     .gap_2()
                     .flex_wrap()
                     .child(
