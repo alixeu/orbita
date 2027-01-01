@@ -1023,15 +1023,23 @@ impl Desktop {
                             if !available {
                                 "请先完成当前操作，再进入演示。"
                             } else {
-                                "只读浏览 Nexus 组织关系和 Hook 规则，不启动模型或修改工作流。"
+                                "只读浏览内置或所选组织的协作关系和规则，不启动模型或修改项目。"
                             },
                             CAPTION,
                             p.muted,
                         )),
                 )
                 .child(
-                    button_enabled("enter-demo", "进入演示", p, false, available)
-                        .on_click(cx.listener(|s, _, w, c| s.enter_demo(w, c))),
+                    col()
+                        .gap_2()
+                        .child(
+                            button_enabled("enter-demo", "进入演示", p, true, available)
+                                .on_click(cx.listener(|s, _, w, c| s.enter_demo(w, c))),
+                        )
+                        .child(
+                            button_enabled("open-demo-yaml", "打开组织 YAML", p, false, available)
+                                .on_click(cx.listener(|s, _, w, c| s.open_demo_yaml(w, c))),
+                        ),
                 ),
         );
         body = body.child(divider(p)).child(self.provider_controls(cx));

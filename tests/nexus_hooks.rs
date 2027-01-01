@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, path::Path};
 
 use anyhow::Result;
 use orbita::{
@@ -7,10 +7,11 @@ use orbita::{
 };
 use serde_json::{Map, Value, json};
 
-const NEXUS: &str = include_str!("../app/assets/nexus.json");
-
-fn nexus() -> Value {
-    serde_json::from_str(NEXUS).expect("shared Nexus data must be valid JSON")
+fn nexus_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/app/assets/nexus/organization.yaml"
+    ))
 }
 
 fn expected_hooks() -> Value {
@@ -79,116 +80,6 @@ fn expected_hooks() -> Value {
     ])
 }
 
-fn role_id(nexus: &Value, name: &str) -> String {
-    let roles = nexus["roles"].as_array().expect("roles array");
-    let index = roles
-        .iter()
-        .position(|role| role["name"] == name)
-        .unwrap_or_else(|| panic!("missing Nexus role {name}"));
-    format!("nexus_role_{index}")
-}
-
-fn handler(nexus: &Value, hook: &Value) -> String {
-    match hook["name"].as_str().expect("Hook name") {
-        "资料溯源" => "collect_citations".into(),
-        "自动化检查" => "run_checks".into(),
-        "后续任务建议" => "offer_handoff".into(),
-        _ => format!(
-            "agent:{}",
-            role_id(nexus, hook["target"].as_str().expect("agent Hook target"))
-        ),
-    }
-}
-
-fn native_declaration(nexus: &Value, hook: &Value) -> Value {
-    let name = hook["name"].as_str().expect("Hook name");
-    let event = hook["event"].as_str().expect("Hook event");
-    let mut declaration = json!({
-        "name": name,
-        "handler": handler(nexus, hook)
-    });
-    if hook["mode"] == "async" {
-        declaration["async"] = json!(true);
-    }
-
-    match name {
-        "疑难任务预审" => {
-            declaration["tool"] = json!("delegate_task");
-            // Nexus.target names the Hook action role. The core target field
-            // instead filters the delegate_task call described by condition.
-            declaration["target"] = json!(role_id(nexus, "高级工程师"));
-        }
-        "工具异常调查" | "性能异常调查" => {
-            declaration["tool"] = json!("bash");
-            declaration["prompt"] =
-                json!("Investigate the failed bash invocation and report its cause.");
-            declaration["matcher"] = json!({
-                "mode":"all",
-                "conditions":[{"field":"outcome.status","op":"equals","value":"failed"}]
-            });
-        }
-        _ => assert!(!matches!(event, "before_tool" | "after_tool")),
-    }
-    declaration
-}
-
-fn native_definition(nexus: &Value, code_delivery: bool) -> Value {
-    // Test-only projection into the real workflow schema; this does not start a Runtime or model.
-    let mut roles = Map::new();
-    for role in nexus["roles"].as_array().expect("roles array") {
-        let name = role["name"].as_str().expect("role name");
-        let mut native = json!({
-            "name": name,
-            "description": role["description"],
-            "prompt":"Perform the assigned task and return evidence for the result.",
-            "hooks":{}
-        });
-        if name == "研究员" {
-            native["web_search"] = json!(true);
-        }
-        let mut tools = Map::new();
-        if name == "总经理" {
-            tools.insert("delegate_task".into(), json!(""));
-        }
-        if matches!(name, "运维工程师" | "测试工程师") {
-            tools.insert("bash".into(), json!(""));
-        }
-        if !tools.is_empty() {
-            native["tools"] = Value::Object(tools);
-        }
-        roles.insert(role_id(nexus, name), native);
-    }
-
-    let entry = role_id(nexus, "总经理");
-    let mut definition = json!({
-        "name":"Nexus Hook contract",
-        "entry":entry,
-        "roles":roles,
-        "hooks":{}
-    });
-    for hook in nexus["hooks"].as_array().expect("hooks array") {
-        if hook["name"] == "自动化检查" && !code_delivery {
-            continue;
-        }
-        let owner = hook["owner"].as_str().expect("Hook owner");
-        let event = hook["event"].as_str().expect("Hook event");
-        let scope = if owner == "全局" {
-            &mut definition["hooks"]
-        } else {
-            let owner_id = role_id(nexus, owner);
-            &mut definition["roles"][&owner_id]["hooks"]
-        };
-        if scope.get(event).is_none() {
-            scope[event] = json!([]);
-        }
-        scope[event]
-            .as_array_mut()
-            .expect("Hook event array")
-            .push(native_declaration(nexus, hook));
-    }
-    definition
-}
-
 fn load_native(definition: &Value) -> Result<Value> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("nexus-workflow.json");
@@ -216,13 +107,42 @@ fn event<'a>(
 }
 
 #[test]
-fn shared_asset_contains_the_exact_twelve_hook_contracts() {
-    let nexus = nexus();
-    assert_eq!(nexus["name"], "Nexus · 通用智能组织");
-    assert_eq!(nexus["roles"].as_array().map(Vec::len), Some(18));
-    assert_eq!(nexus["hooks"], expected_hooks());
+fn shared_asset_contains_the_exact_twelve_hook_contracts() -> Result<()> {
+    let nexus = config::organization::load(nexus_path())?;
+    assert_eq!(nexus.name, "Nexus · 通用智能组织");
+    assert_eq!(nexus.entry, "general_manager");
+    assert_eq!(nexus.roles.len(), 18);
+    assert_eq!(nexus.hooks.len(), 12);
+    let role_name = |id: &str| {
+        nexus
+            .roles
+            .iter()
+            .find(|role| role["id"] == id)
+            .unwrap_or_else(|| panic!("Unknown Nexus role {id}"))["name"]
+            .as_str()
+            .unwrap()
+    };
+    let contracts: Vec<_> = nexus
+        .hooks
+        .iter()
+        .map(|hook| {
+            // The action role comes from the handler. The tool target filters delegation.
+            let handler = hook["handler"].as_str().unwrap();
+            let target = handler.strip_prefix("agent:").map(role_name);
+            json!({
+                "name": hook["name"],
+                "owner": hook["owner"].as_str().map_or("全局", role_name),
+                "event": hook["event"],
+                "condition": hook["condition"],
+                "action": hook["action"],
+                "target": target,
+                "mode": if hook["async"] == true { "async" } else { "sync" }
+            })
+        })
+        .collect();
+    assert_eq!(Value::Array(contracts), expected_hooks());
     assert_eq!(
-        nexus["hook_rules"],
+        json!(nexus.hook_rules),
         json!([
             "Hook 基于角色生命周期、工具调用与任务事件触发。",
             "同步 Hook 必须等待执行结果，异步 Hook 不阻塞原任务。",
@@ -233,39 +153,26 @@ fn shared_asset_contains_the_exact_twelve_hook_contracts() {
             "正式文档交付无需配置 run_checks。"
         ])
     );
-    for hook in nexus["hooks"].as_array().expect("Hook array") {
-        let owner = hook["owner"].as_str().expect("Hook owner");
-        assert!(
-            owner == "全局"
-                || nexus["roles"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|role| role["name"] == owner)
-        );
-        if let Some(target) = hook["target"].as_str() {
-            assert!(
-                nexus["roles"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|role| role["name"] == target)
-            );
-        }
-    }
+    Ok(())
 }
 
 #[test]
 fn native_after_agent_dispatch_keeps_sync_order_and_document_delivery_omits_checks() -> Result<()> {
-    let nexus = nexus();
-    let code = load_native(&native_definition(&nexus, true))?;
-    let document = load_native(&native_definition(&nexus, false))?;
+    let nexus = config::organization::load(nexus_path())?;
+    let snapshot = config::load(nexus_path())?;
+    let code = config::definition(&snapshot)?.clone();
+    let manager = nexus.entry.as_str();
+    let mut document = nexus.definition();
+    document["roles"][manager]["hooks"]["after_agent"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|hook| hook["handler"] != "run_checks");
+    let document = load_native(&document)?;
     assert_eq!(workflow::delivery_mode(&code)?, TaskMode::Development);
     assert_eq!(workflow::delivery_mode(&document)?, TaskMode::Brainstorming);
 
-    let manager = role_id(&nexus, "总经理");
-    let reviewer = format!("agent:{}", role_id(&nexus, "独立审查员"));
-    let code_preview = hooks::preview(&code, &manager, "after_agent", None, "candidate")?;
+    let reviewer = "agent:independent_reviewer".to_owned();
+    let code_preview = hooks::preview(&code, manager, "after_agent", None, "candidate")?;
     let code_steps = code_preview["steps"].as_array().expect("code Hook steps");
     assert_eq!(code_steps.len(), 2);
     assert_eq!(code_steps[0]["handler"], "run_checks");
@@ -276,7 +183,7 @@ fn native_after_agent_dispatch_keeps_sync_order_and_document_delivery_omits_chec
         })
     );
 
-    let document_preview = hooks::preview(&document, &manager, "after_agent", None, "candidate")?;
+    let document_preview = hooks::preview(&document, manager, "after_agent", None, "candidate")?;
     let document_steps = document_preview["steps"]
         .as_array()
         .expect("document Hook steps");
@@ -284,21 +191,23 @@ fn native_after_agent_dispatch_keeps_sync_order_and_document_delivery_omits_chec
     assert_eq!(document_steps[0]["handler"], reviewer);
     assert_eq!(document_steps[0]["wait"], true);
 
-    for hook in nexus["hooks"]
-        .as_array()
-        .expect("Hook array")
+    for hook in nexus
+        .hooks
         .iter()
-        .filter(|hook| hook["event"] == "after_agent" && hook["owner"] != "总经理")
+        .filter(|hook| hook["event"] == "after_agent" && hook["owner"] != manager)
     {
-        let owner = role_id(&nexus, hook["owner"].as_str().expect("Hook owner"));
-        let expected_handler = handler(&nexus, hook);
-        let preview = hooks::preview(&code, &owner, "after_agent", None, "candidate")?;
+        let owner = hook["owner"].as_str().unwrap();
+        let expected_handler = hook["handler"].as_str().unwrap();
+        if owner == "researcher" {
+            assert_eq!(expected_handler, "collect_citations");
+        }
+        let preview = hooks::preview(&code, owner, "after_agent", None, "candidate")?;
         assert_eq!(preview["steps"].as_array().map(Vec::len), Some(1));
         assert_eq!(preview["steps"][0]["handler"], expected_handler);
         assert_eq!(preview["steps"][0]["async"], false);
         assert_eq!(preview["steps"][0]["wait"], true);
 
-        let boundary = event(&owner, "after_agent", None, "candidate", &[]);
+        let boundary = event(owner, "after_agent", None, "candidate", &[]);
         let mut calls = Vec::new();
         assert_eq!(
             hooks::dispatch(&code, &boundary, &mut Map::new(), |call| {
@@ -310,7 +219,7 @@ fn native_after_agent_dispatch_keeps_sync_order_and_document_delivery_omits_chec
         assert_eq!(calls, vec![expected_handler]);
     }
 
-    let boundary = event(&manager, "after_agent", None, "candidate", &[]);
+    let boundary = event(manager, "after_agent", None, "candidate", &[]);
     let mut calls = Vec::new();
     assert_eq!(
         hooks::dispatch(&code, &boundary, &mut Map::new(), |call| {
@@ -339,37 +248,33 @@ fn native_after_agent_dispatch_keeps_sync_order_and_document_delivery_omits_chec
 
 #[test]
 fn tool_hooks_match_exact_tool_target_and_failed_status_without_expanding_tools() -> Result<()> {
-    let nexus = nexus();
-    let native = native_definition(&nexus, true);
+    let nexus = config::organization::load(nexus_path())?;
+    let native = nexus.definition();
     let definition = load_native(&native)?;
 
-    let manager = role_id(&nexus, "总经理");
-    let senior = role_id(&nexus, "高级工程师");
-    let engineer = role_id(&nexus, "系统架构师");
+    let manager = nexus.entry.as_str();
+    let senior = "senior";
     let target_view = hooks::preview_with_context(
         &definition,
-        &manager,
+        manager,
         "before_tool",
         Some("delegate_task"),
-        Some(&senior),
+        Some(senior),
         "running",
         &json!({"tool_args":{"role":senior}}),
     )?;
     assert_eq!(target_view["matched"], true);
-    assert_eq!(
-        target_view["steps"][0]["handler"],
-        format!("agent:{engineer}")
-    );
+    assert_eq!(target_view["steps"][0]["handler"], "agent:architect");
     assert_eq!(target_view["steps"][0]["async"], false);
     assert_eq!(target_view["steps"][0]["wait"], true);
 
-    let wrong_target = role_id(&nexus, "测试工程师");
+    let wrong_target = "tester";
     let wrong_target_view = hooks::preview_with_context(
         &definition,
-        &manager,
+        manager,
         "before_tool",
         Some("delegate_task"),
-        Some(&wrong_target),
+        Some(wrong_target),
         "running",
         &json!({"tool_args":{"role":wrong_target}}),
     )?;
@@ -377,7 +282,7 @@ fn tool_hooks_match_exact_tool_target_and_failed_status_without_expanding_tools(
     assert_eq!(wrong_target_view["steps"][0]["matched"], false);
 
     let no_target_evidence = event(
-        &manager,
+        manager,
         "before_tool",
         Some("delegate_task"),
         "running",
@@ -393,22 +298,12 @@ fn tool_hooks_match_exact_tool_target_and_failed_status_without_expanding_tools(
     );
     assert!(calls.is_empty());
 
-    // This boundary checks native event matching and async scheduling only.
-    // Dispatching the matcher requires lifecycle host evidence; no agent job is started here.
-    for (name, expected_handler) in [
-        (
-            "运维工程师",
-            format!("agent:{}", role_id(&nexus, "运维工程师")),
-        ),
-        (
-            "测试工程师",
-            format!("agent:{}", role_id(&nexus, "性能专家")),
-        ),
-    ] {
-        let owner = role_id(&nexus, name);
+    // Preview checks matching and wait policy only. The runner rejects the
+    // matched Ops self-hook before starting an agent (see hooks/action_tests.rs).
+    for (owner, expected_handler) in [("ops", "agent:ops"), ("tester", "agent:performance")] {
         let failed = hooks::preview_with_context(
             &definition,
-            &owner,
+            owner,
             "after_tool",
             Some("bash"),
             None,
@@ -427,20 +322,20 @@ fn tool_hooks_match_exact_tool_target_and_failed_status_without_expanding_tools(
         ] {
             let miss = hooks::preview_with_context(
                 &definition,
-                &owner,
+                owner,
                 "after_tool",
                 tool,
                 None,
                 status,
                 &json!({}),
             )?;
-            assert_eq!(miss["matched"], false, "{name}: {tool:?} {status}");
+            assert_eq!(miss["matched"], false, "{owner}: {tool:?} {status}");
         }
     }
 
     let mut unavailable_tool = native.clone();
     assert!(
-        unavailable_tool["roles"][&manager]["tools"]
+        unavailable_tool["roles"][manager]["tools"]
             .as_object_mut()
             .expect("manager tool map")
             .remove("delegate_task")
@@ -448,9 +343,9 @@ fn tool_hooks_match_exact_tool_target_and_failed_status_without_expanding_tools(
     );
     assert!(load_native(&unavailable_tool).is_err());
     let mut unavailable_bash = native;
-    let ops = role_id(&nexus, "运维工程师");
+    let ops = "ops";
     assert!(
-        unavailable_bash["roles"][&ops]["tools"]
+        unavailable_bash["roles"][ops]["tools"]
             .as_object_mut()
             .expect("operator tool map")
             .remove("bash")
@@ -463,21 +358,21 @@ fn tool_hooks_match_exact_tool_target_and_failed_status_without_expanding_tools(
 
 #[test]
 fn global_handoff_requires_success_and_generic_hook_runner_rejects_reentry() -> Result<()> {
-    let nexus = nexus();
-    let definition = load_native(&native_definition(&nexus, true))?;
-    let manager = role_id(&nexus, "总经理");
-    let completed = hooks::preview(&definition, &manager, "after_workflow", None, "completed")?;
+    let nexus = config::organization::load(nexus_path())?;
+    let definition = load_native(&nexus.definition())?;
+    let manager = nexus.entry.as_str();
+    let completed = hooks::preview(&definition, manager, "after_workflow", None, "completed")?;
     assert_eq!(completed["matched"], true);
     assert_eq!(completed["steps"][0]["handler"], "offer_handoff");
     assert_eq!(completed["steps"][0]["async"], false);
     assert_eq!(completed["steps"][0]["wait"], true);
     for status in ["failed", "cancelled"] {
         assert_eq!(
-            hooks::preview(&definition, &manager, "after_workflow", None, status)?["matched"],
+            hooks::preview(&definition, manager, "after_workflow", None, status)?["matched"],
             false
         );
     }
-    let boundary = event(&manager, "after_workflow", None, "completed", &[]);
+    let boundary = event(manager, "after_workflow", None, "completed", &[]);
     let mut handoffs = Vec::new();
     assert_eq!(
         hooks::dispatch(&definition, &boundary, &mut Map::new(), |call| {
@@ -489,8 +384,8 @@ fn global_handoff_requires_success_and_generic_hook_runner_rejects_reentry() -> 
     assert_eq!(handoffs, vec!["offer_handoff".to_owned()]);
 
     // A separate native Hook event exercises the runner's recursion guard.
-    let analyst = role_id(&nexus, "数据分析师");
-    let boundary = event(&analyst, "after_agent", None, "candidate", &[]);
+    let analyst = "analyst";
+    let boundary = event(analyst, "after_agent", None, "candidate", &[]);
     let mut nested_error = None;
     let outcome = hooks::dispatch(&definition, &boundary, &mut Map::new(), |call| {
         let nested_boundary = hooks::Event {
@@ -518,10 +413,12 @@ fn global_handoff_requires_success_and_generic_hook_runner_rejects_reentry() -> 
 
 #[test]
 fn native_tool_target_validation_rejects_a_non_delegate_hook() -> Result<()> {
-    let nexus = nexus();
-    let mut native = native_definition(&nexus, true);
-    let manager = role_id(&nexus, "总经理");
-    native["roles"][&manager]["hooks"]["before_tool"][0]["tool"] = json!("bash");
+    let nexus = config::organization::load(nexus_path())?;
+    let mut native = nexus.definition();
+    let manager = nexus.entry.as_str();
+    native["roles"][manager]["tools"]["bash"] = json!("");
+    load_native(&native)?;
+    native["roles"][manager]["hooks"]["before_tool"][0]["tool"] = json!("bash");
     assert!(load_native(&native).is_err());
     Ok(())
 }

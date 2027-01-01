@@ -24,6 +24,7 @@ pub mod authoring;
 pub mod collection;
 pub mod details;
 pub mod operations;
+pub mod organization;
 pub mod prediction;
 pub mod provider;
 pub mod review;

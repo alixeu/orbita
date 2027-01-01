@@ -1,0 +1,44 @@
+- id: architect
+  name: 系统架构师
+  department: 技术工程部
+  description: 制定技术架构、系统边界、接口与技术方案。
+  prompt: Define system boundaries, interfaces, and technical tradeoffs.
+  tools: {delegate_task: ""}
+  delegates: [architect, senior, engineer, performance, security]
+  self_call_limit: 1
+
+- id: engineer
+  name: 软件工程师
+  department: 技术工程部
+  description: 实现功能、修复缺陷与维护代码。
+  prompt: Implement the requested change and verify it with relevant checks.
+  tools: {delegate_task: ""}
+  delegates: [engineer, tester, intelligence]
+  self_call_limit: 1
+
+- id: senior
+  name: 高级工程师
+  department: 技术工程部
+  description: 解决复杂技术问题、跨模块逻辑与工程难题。
+  prompt: Resolve complex implementation issues across modules and verify the result.
+  tools: {delegate_task: ""}
+  delegates: [senior, engineer, tester, ops]
+  self_call_limit: 1
+
+- id: integration
+  name: 集成工程师
+  department: 技术工程部
+  description: 整合不同模块和成员成果，确保系统一致性。
+  prompt: Integrate components and verify their compatibility.
+  tools: {delegate_task: ""}
+  delegates: [integration, senior, engineer, tester, ops]
+  self_call_limit: 1
+
+- id: ops
+  name: 运维工程师
+  department: 技术工程部
+  description: 负责部署、运行维护、故障排查与环境管理。
+  prompt: Diagnose operational failures and propose a verified recovery procedure.
+  tools: {delegate_task: "", bash: ""}
+  delegates: [ops]
+  self_call_limit: 1

@@ -1,0 +1,27 @@
+- id: researcher
+  name: 研究员
+  department: 研究情报部
+  description: 调研行业动态、前沿技术、竞争环境与专业知识。
+  prompt: Investigate the research question with public sources and cite the evidence.
+  tools: {delegate_task: ""}
+  web_search: true
+  delegates: [researcher, intelligence, analyst]
+  self_call_limit: 1
+
+- id: intelligence
+  name: 情报分析师
+  department: 研究情报部
+  description: 搜集、整理、核实信息并提取关键证据。
+  prompt: Verify source claims and distinguish facts from assumptions.
+  tools: {delegate_task: ""}
+  delegates: [intelligence]
+  self_call_limit: 1
+
+- id: analyst
+  name: 数据分析师
+  department: 研究情报部
+  description: 分析数据、验证假设、设计实验并提炼洞察。
+  prompt: Analyze the data, test assumptions, and report limitations.
+  tools: {delegate_task: ""}
+  delegates: [analyst, intelligence]
+  self_call_limit: 1

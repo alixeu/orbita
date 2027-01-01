@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::orchestration::records::canonical_digest;
 
+pub mod organization;
 mod parse;
 mod prompt;
 #[cfg(test)]
@@ -17,7 +18,7 @@ mod tests;
 pub fn load(path: &Path) -> Result<Value> {
     let source =
         fs::read_to_string(path).with_context(|| format!("Reading workflow {}", path.display()))?;
-    load_text(path, &source)
+    load_source(path, &source, Origin::File)
 }
 
 /// External triggers may read only files opened beneath the configured project root.
@@ -33,18 +34,42 @@ pub(crate) fn load_bound(path: &Path, root: &Path) -> Result<Value> {
     )?;
     let source = std::io::read_to_string(file)
         .with_context(|| format!("Reading workflow {}", path.display()))?;
-    load_source(path, &source, Some(root))
+    load_source(path, &source, Origin::Bound(root))
 }
 
 /// Resolve an already-read proposal as it would load at `path`, before replacing any files.
 pub(crate) fn load_text(path: &Path, source: &str) -> Result<Value> {
-    load_source(path, source, None)
+    load_source(path, source, Origin::Proposal)
 }
 
-fn load_source(path: &Path, source: &str, root: Option<&Path>) -> Result<Value> {
+enum Origin<'a> {
+    File,
+    Bound(&'a Path),
+    Proposal,
+}
+
+fn load_source(path: &Path, source: &str, origin: Origin<'_>) -> Result<Value> {
     let resolve = || -> Result<Value> {
         let mut definition = parse::decode(path, source, false)?;
-        let base = path.parent().context("Missing workflow directory")?;
+        let mut base = path.parent().context("Missing workflow directory")?;
+        let mut root = match origin {
+            Origin::Bound(root) => Some(root),
+            _ => None,
+        };
+        if definition["kind"] == "organization" {
+            base = organization::directory(path)?;
+            let boundary = root.unwrap_or(base);
+            // An ordinary explicit workflow may follow links. Reopen an organization
+            // through the checked reader before trusting any of its file references.
+            definition = match origin {
+                Origin::File => organization::load(path)?,
+                Origin::Bound(_) | Origin::Proposal => {
+                    organization::from_source(path, source, boundary)?
+                }
+            }
+            .definition();
+            root = Some(boundary);
+        }
         match root {
             Some(root) => prompt::expand_bound(&mut definition, base, root)?,
             None => prompt::expand(&mut definition, base)?,

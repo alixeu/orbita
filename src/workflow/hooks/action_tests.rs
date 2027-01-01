@@ -290,6 +290,41 @@ fn staged_delegation_matches_the_host_reservation_and_preview() -> Result<()> {
 }
 
 #[test]
+fn nexus_ops_failure_hook_matches_but_cannot_reenter_its_owner() -> Result<()> {
+    // The public preview used in tests/nexus_hooks.rs stops before Step::call.
+    let definition = json!({"roles":{"ops":{"self_call_limit":1,"hooks":{"after_tool":[{
+        "tool":"bash","handler":"agent:ops","async":true,"prompt":"Investigate the failure.",
+        "matcher":{"mode":"all","conditions":[
+            {"field":"outcome.status","op":"equals","value":"failed"}
+        ]}
+    }]}}}});
+    let event = Event {
+        role: "ops",
+        event: "after_tool",
+        tool: Some("bash"),
+        source: "call",
+        version: "1",
+        status: "failed",
+        chain: &[],
+    };
+    let context = json!({"role":"ops","status":"failed","tool_result":{"isError":true}});
+    let mut receipts = Map::new();
+    let error = dispatch_with_context(
+        &definition,
+        &event,
+        Some((&context, &context)),
+        &mut receipts,
+        |_| panic!("The owner must not start a recursive Hook"),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Recursive hook"), "{error:#}");
+    let receipt = &receipts[&event.key(0)];
+    assert_eq!(receipt["matched"], true);
+    assert_eq!(receipt["state"], "fault");
+    Ok(())
+}
+
+#[test]
 fn only_explicit_async_failure_actions_can_handle_a_failed_tool() -> Result<()> {
     let condition = json!({"mode":"all","conditions":[{"field":"outcome.status","op":"equals","value":"failed"}]});
     let notify =

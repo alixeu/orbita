@@ -1,41 +1,7 @@
-//! The Nexus walkthrough is a bundled, read-only projection. The Studio board
-//! stays parked while the walkthrough is open and is restored on exit.
+//! The read-only walkthrough keeps the Studio board parked until exit.
 use super::*;
-use anyhow::{Context as _, Result, ensure};
+use orbita_app::engine::organization::{Organization, bundled, read};
 use prism_ui::SegmentedControl;
-use serde::Deserialize;
-use std::collections::HashSet;
-
-const NEXUS: &str = include_str!("../../../assets/nexus.json");
-
-#[derive(Clone, Debug, Deserialize)]
-struct Nexus {
-    name: String,
-    description: String,
-    roles: Vec<NexusRole>,
-    hooks: Vec<NexusHook>,
-    collaboration_rules: Vec<String>,
-    hook_rules: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct NexusRole {
-    department: String,
-    name: String,
-    description: String,
-    delegates: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct NexusHook {
-    name: String,
-    owner: String,
-    event: String,
-    condition: String,
-    action: String,
-    target: Option<String>,
-    mode: String,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DemoSection {
@@ -45,103 +11,39 @@ enum DemoSection {
 
 pub(in crate::desktop) struct Demo {
     previous: Board,
-    nexus: Nexus,
+    org: Organization,
     section: DemoSection,
     selected_role: usize,
     selected_hook: usize,
+    organization_scroll: ScrollHandle,
+    hooks_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
 }
 
-fn load_nexus() -> Result<Nexus> {
-    let nexus: Nexus = serde_json::from_str(NEXUS).context("无法读取内置的 Nexus 演示定义。")?;
-    let names: HashSet<_> = nexus.roles.iter().map(|role| role.name.as_str()).collect();
-    ensure!(
-        nexus.roles.len() == 18,
-        "Nexus 演示定义必须包含 18 个角色。"
-    );
-    ensure!(
-        departments(&nexus).len() == 6,
-        "Nexus 演示定义必须包含 6 个部门。"
-    );
-    ensure!(
-        names.len() == nexus.roles.len(),
-        "Nexus 演示定义中的角色名称必须唯一。"
-    );
-    let manager = nexus
-        .roles
-        .iter()
-        .find(|role| role.name == "总经理")
-        .context("Nexus 演示定义缺少总经理角色。")?;
-    ensure!(
-        manager.delegates.len() == 18,
-        "总经理必须能调遣全部 18 个角色。"
-    );
-    ensure!(
-        nexus.hooks.len() == 12,
-        "Nexus 演示定义必须包含 12 条 Hook。"
-    );
-    ensure!(
-        nexus
-            .hooks
-            .iter()
-            .filter(|hook| hook.mode == "async")
-            .count()
-            == 2,
-        "Nexus 演示定义必须包含 2 条异步 Hook。"
-    );
-    for role in &nexus.roles {
-        let unique_delegates: HashSet<_> = role.delegates.iter().collect();
-        ensure!(
-            unique_delegates.len() == role.delegates.len(),
-            "角色“{}”的调遣范围包含重复角色。",
-            role.name
-        );
-        ensure!(
-            role.delegates.contains(&role.name),
-            "角色“{}”的调遣范围必须包含自身。",
-            role.name
-        );
-        ensure!(
-            role.delegates
-                .iter()
-                .all(|name| names.contains(name.as_str())),
-            "角色“{}”的调遣范围包含未定义角色。",
-            role.name
-        );
+impl Demo {
+    fn select_role(&mut self, index: usize, w: &Window) {
+        self.inspector_scroll.set_offset(Default::default());
+        self.section = DemoSection::Organization;
+        self.selected_role = index;
+        let row = departments(&self.org)
+            .chunks(organization_columns(w.viewport_size().width.into()))
+            .position(|row| row.iter().any(|(_, members)| members.contains(&index)))
+            .unwrap();
+        // The description precedes the department rows.
+        self.organization_scroll.scroll_to_item(row + 1);
     }
-    ensure!(
-        nexus.hooks.iter().any(|hook| hook.name == "自动化检查"),
-        "Nexus 演示定义缺少自动化检查 Hook。"
-    );
-    ensure!(
-        nexus.hooks.iter().any(|hook| hook.name == "独立终审"),
-        "Nexus 演示定义缺少独立终审 Hook。"
-    );
-    for hook in &nexus.hooks {
-        ensure!(
-            hook.owner == "全局" || names.contains(hook.owner.as_str()),
-            "Hook“{}”的所有者未定义。",
-            hook.name
-        );
-        ensure!(
-            hook.target
-                .as_ref()
-                .is_none_or(|name| names.contains(name.as_str())),
-            "Hook“{}”的目标角色未定义。",
-            hook.name
-        );
-        ensure!(
-            matches!(hook.mode.as_str(), "sync" | "async"),
-            "Hook“{}”的模式无效。",
-            hook.name
-        );
+
+    fn select_hook(&mut self, index: usize) {
+        self.inspector_scroll.set_offset(Default::default());
+        self.section = DemoSection::Hooks;
+        self.selected_hook = index;
+        self.hooks_scroll.scroll_to_item(index);
     }
-    Ok(nexus)
 }
 
-fn departments(nexus: &Nexus) -> Vec<(String, Vec<usize>)> {
+fn departments(org: &Organization) -> Vec<(String, Vec<usize>)> {
     let mut result: Vec<(String, Vec<usize>)> = Vec::new();
-    for (index, role) in nexus.roles.iter().enumerate() {
+    for (index, role) in org.roles.iter().enumerate() {
         if let Some((_, members)) = result
             .iter_mut()
             .find(|(department, _)| department == &role.department)
@@ -162,23 +64,69 @@ impl Desktop {
     }
 
     pub(in crate::desktop) fn enter_demo(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.model.settings_open || self.demo.is_some() || !self.demo_available() {
+        self.show_demo(bundled(), w, cx);
+    }
+
+    pub(in crate::desktop) fn open_demo_yaml(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_enter_demo() {
             return;
         }
-        let nexus = match load_nexus() {
-            Ok(nexus) => nexus,
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("打开组织 YAML".into()),
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = match picker.await {
+                Ok(Ok(Some(paths))) => {
+                    let Some(path) = paths.into_iter().next() else {
+                        return;
+                    };
+                    cx.background_executor()
+                        .spawn(async move { read(&path) })
+                        .await
+                }
+                Ok(Ok(None)) => return,
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(anyhow::anyhow!("文件选择器意外关闭。")),
+            };
+            let _ = weak.update_in(cx, |this, w, cx| this.show_demo(result, w, cx));
+        })
+        .detach();
+    }
+
+    fn can_enter_demo(&self) -> bool {
+        self.model.settings_open && self.demo.is_none() && self.demo_available()
+    }
+
+    fn show_demo(
+        &mut self,
+        result: anyhow::Result<Organization>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_enter_demo() {
+            return;
+        }
+        let org = match result {
+            Ok(org) => org,
             Err(err) => return self.error(err, w, cx),
         };
         self.cancel_prediction(cx);
         self.tick_timer = None;
-        self.demo = Some(Box::new(Demo {
+        let mut demo = Demo {
             previous: std::mem::take(&mut self.board),
-            nexus,
+            selected_role: org.entry,
+            org,
             section: DemoSection::Organization,
-            selected_role: 0,
             selected_hook: 0,
+            organization_scroll: ScrollHandle::new(),
+            hooks_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
-        }));
+        };
+        demo.select_role(demo.selected_role, w);
+        self.demo = Some(Box::new(demo));
         w.focus(&self.focus, cx);
         cx.notify();
     }
@@ -232,10 +180,10 @@ impl Desktop {
                     .flex_1()
                     .min_w_0()
                     .gap_1()
-                    .child(heading(demo.nexus.name.clone(), p))
+                    .child(heading(demo.org.name.clone(), p).min_w_0().truncate())
                     .child(label("只读演示", CAPTION, p.muted)),
             )
-            .child(picker)
+            .when(!demo.org.hooks.is_empty(), |header| header.child(picker))
             .child(
                 button("exit-demo", "退出演示", p, false)
                     .on_click(cx.listener(|s, _, w, c| s.exit_demo(w, c))),
@@ -249,23 +197,25 @@ impl Desktop {
         };
         let main = match demo.section {
             DemoSection::Organization => organization(
-                &demo.nexus,
+                &demo.org,
                 demo.selected_role,
+                &demo.organization_scroll,
                 f32::from(w.viewport_size().width),
                 p,
                 cx,
             ),
             DemoSection::Hooks => hook_list(
-                &demo.nexus,
+                &demo.org,
                 demo.selected_hook,
+                &demo.hooks_scroll,
                 f32::from(w.viewport_size().width),
                 p,
                 cx,
             ),
         };
         let inspector = match demo.section {
-            DemoSection::Organization => role_inspector(&demo.nexus, demo.selected_role, p, cx),
-            DemoSection::Hooks => hook_inspector(&demo.nexus, demo.selected_hook, p, cx),
+            DemoSection::Organization => role_inspector(&demo.org, demo.selected_role, p, cx),
+            DemoSection::Hooks => hook_inspector(&demo.org, demo.selected_hook, p, cx),
         };
         col()
             .size_full()
@@ -307,18 +257,24 @@ impl Desktop {
     }
 }
 
+fn organization_columns(viewport_width: f32) -> usize {
+    if viewport_width >= 1180. { 3 } else { 2 }
+}
+
 fn organization(
-    nexus: &Nexus,
+    org: &Organization,
     selected: usize,
+    scroll: &ScrollHandle,
     viewport_width: f32,
     p: Palette,
     cx: &Context<Desktop>,
 ) -> Stateful<Div> {
-    let columns = if viewport_width >= 1180. { 3 } else { 2 };
-    let departments = departments(nexus);
-    let selected_role = &nexus.roles[selected];
+    let columns = organization_columns(viewport_width);
+    let departments = departments(org);
+    let selected_role = &org.roles[selected];
     let mut content = col()
         .id("demo-organization")
+        .track_scroll(scroll)
         .flex_1()
         .min_w_0()
         .h_full()
@@ -326,7 +282,22 @@ fn organization(
         .overflow_y_scroll()
         .gap(px(12.))
         .p(px(16.))
-        .child(label(nexus.description.clone(), BODY, p.muted));
+        .child(
+            col()
+                .flex_none()
+                .gap_1()
+                .child(label(
+                    format!(
+                        "{} 个部门 · {} 个角色 · {} 条 Hook",
+                        departments.len(),
+                        org.roles.len(),
+                        org.hooks.len()
+                    ),
+                    BODY,
+                    p.ink,
+                ))
+                .child(label(org.description.clone(), BODY, p.muted)),
+        );
 
     for department_row in departments.chunks(columns) {
         let mut department_line = row().flex_none().items_start().gap(px(12.));
@@ -352,20 +323,15 @@ fn organization(
                         .child(label(format!("{} 人", members.len()), CAPTION, p.muted)),
                 );
             for &index in members {
-                let role = &nexus.roles[index];
+                let role = &org.roles[index];
                 let selected_role_row = index == selected;
-                let all_delegates = selected_role.delegates.len() == nexus.roles.len();
-                let delegate = !all_delegates
-                    && selected_role
-                        .delegates
-                        .iter()
-                        .any(|name| name == &role.name);
-                let description = if delegate {
-                    "在所选角色的日常调遣范围内；包括自身独立实例。"
-                } else if all_delegates {
-                    "总经理可调遣全部角色，包括自身独立实例。"
+                let delegate = selected_role.delegates.contains(&index);
+                let description = if delegate && selected_role_row {
+                    "所选角色可自调。"
+                } else if delegate {
+                    "所选角色可委派给此角色。"
                 } else {
-                    "不在所选角色的日常调遣范围内。"
+                    "不在所选角色的委派范围内。"
                 };
                 card = card.child(
                     menu_option(action_row(format!("demo-role-{index}")), p)
@@ -391,14 +357,18 @@ fn organization(
                                 .min_w_0()
                                 .truncate(),
                         )
-                        .when(delegate, |row| {
+                        .when(index == org.entry, |row| {
+                            row.child(label("入口", CAPTION, p.muted))
+                        })
+                        .when(delegate && selected_role_row, |row| {
+                            row.child(label("自调", CAPTION, p.accent))
+                        })
+                        .when(delegate && !selected_role_row, |row| {
                             row.child(glyph("arrow-up-right", 14., p.accent))
                         })
-                        .on_click(cx.listener(move |s, _, _, cx| {
+                        .on_click(cx.listener(move |s, _, w, cx| {
                             if let Some(demo) = &mut s.demo {
-                                demo.inspector_scroll.set_offset(Default::default());
-                                demo.section = DemoSection::Organization;
-                                demo.selected_role = index;
+                                demo.select_role(index, w);
                             }
                             cx.notify();
                         })),
@@ -417,24 +387,25 @@ fn organization(
         .border_1()
         .border_color(p.line)
         .child(label("组织协作规则", BODY, p.ink).font_weight(FontWeight::SEMIBOLD));
-    for rule in &nexus.collaboration_rules {
+    for rule in &org.collaboration_rules {
         rules = rules.child(label(rule.clone(), BODY, p.muted));
     }
-    rules = rules.child(label(
-        "演示约束 · 同一调用链限一次自调；有祖先时跨角色回返与 Hook 重入拒绝。",
-        CAPTION,
-        p.muted,
-    ));
-    content = content.child(rules);
-    content.child(label(
-        "所选角色的日常调遣范围；Hook 专属目标单独展示。",
-        CAPTION,
-        p.muted,
-    ))
+    if let Some(note) = &org.note {
+        rules = rules.child(label(note.clone(), CAPTION, p.muted));
+    }
+    content
+        .when(
+            !org.collaboration_rules.is_empty() || org.note.is_some(),
+            |content| content.child(rules),
+        )
+        .when(
+            org.hooks.is_empty() && !org.hook_rules.is_empty(),
+            |content| content.child(hook_rules(org, p)),
+        )
 }
 
-fn role_inspector(nexus: &Nexus, selected: usize, p: Palette, cx: &Context<Desktop>) -> Div {
-    let role = &nexus.roles[selected];
+fn role_inspector(org: &Organization, selected: usize, p: Palette, cx: &Context<Desktop>) -> Div {
+    let role = &org.roles[selected];
     let mut body = col()
         .flex_none()
         .gap_3()
@@ -456,27 +427,24 @@ fn role_inspector(nexus: &Nexus, selected: usize, p: Palette, cx: &Context<Deskt
         .child(label(role.description.clone(), BODY, p.ink))
         .child(divider(p))
         .child(label(
-            if role.delegates.len() == nexus.roles.len() {
-                format!("可调遣范围 · 全部 {} 人 · 含自身", role.delegates.len())
-            } else {
-                format!("可调遣范围 · {} 人 · 含自身", role.delegates.len())
-            },
+            format!(
+                "可委派给其他角色 · {} 人",
+                role.delegates
+                    .iter()
+                    .filter(|&&index| index != selected)
+                    .count()
+            ),
             BODY,
             p.ink,
-        ))
-        .child(label("自身调遣会创建同角色的独立实例。", CAPTION, p.muted));
+        ));
     let mut targets = row().flex_wrap().gap(px(5.));
-    for (target_index, target) in role.delegates.iter().enumerate() {
-        if let Some(index) = nexus
-            .roles
-            .iter()
-            .position(|candidate| &candidate.name == target)
-        {
-            targets = targets.child(
-                menu_option(
-                    action_row(format!("demo-delegate-{selected}-{target_index}")),
-                    p,
-                )
+    for &index in &role.delegates {
+        if index == selected {
+            continue;
+        }
+        let target = &org.roles[index].name;
+        targets = targets.child(
+            menu_option(action_row(format!("demo-delegate-{selected}-{index}")), p)
                 .w_auto()
                 .max_w(px(126.))
                 .min_w_0()
@@ -484,32 +452,31 @@ fn role_inspector(nexus: &Nexus, selected: usize, p: Palette, cx: &Context<Deskt
                 .h(px(28.))
                 .px(px(8.))
                 .border_1()
-                .border_color(if index == selected { p.accent } else { p.line })
-                .bg(if index == selected {
-                    p.selected
-                } else {
-                    p.well
-                })
+                .border_color(p.line)
+                .bg(p.well)
                 .aria_label(target.clone())
-                .aria_selected(index == selected)
-                .child(label(target.clone(), CAPTION, p.ink))
-                .on_click(cx.listener(move |s, _, _, cx| {
+                .child(label(target.clone(), CAPTION, p.ink).truncate())
+                .on_click(cx.listener(move |s, _, w, cx| {
                     if let Some(demo) = &mut s.demo {
-                        demo.inspector_scroll.set_offset(Default::default());
-                        demo.section = DemoSection::Organization;
-                        demo.selected_role = index;
+                        demo.select_role(index, w);
                     }
                     cx.notify();
                 })),
-            );
-        }
+        );
     }
-    body = body.child(targets).child(divider(p));
-    let related: Vec<_> = nexus
+    body = body.child(targets);
+    if role.delegates.contains(&selected) {
+        body = body.child(label("可自调 · 创建同角色的独立实例。", CAPTION, p.muted));
+    }
+    if org.hooks.is_empty() {
+        return body;
+    }
+    body = body.child(divider(p));
+    let related: Vec<_> = org
         .hooks
         .iter()
         .enumerate()
-        .filter(|(_, hook)| hook.owner == role.name || hook.target.as_deref() == Some(&role.name))
+        .filter(|(_, hook)| hook.owner == Some(selected) || hook.target == Some(selected))
         .collect();
     body = body.child(label(
         format!("关联 Hook · {} 条", related.len()),
@@ -517,13 +484,15 @@ fn role_inspector(nexus: &Nexus, selected: usize, p: Palette, cx: &Context<Deskt
         p.ink,
     ));
     if related.is_empty() {
-        body = body.child(label("此角色没有专属 Hook。", CAPTION, p.muted));
+        body = body.child(label("此角色没有关联 Hook。", CAPTION, p.muted));
     }
     for (index, hook) in related {
-        let relationship = if hook.owner == role.name {
-            "所有者"
+        let relationship = if hook.owner != Some(selected) {
+            "执行角色"
+        } else if hook.target == Some(selected) {
+            "所有者和执行角色"
         } else {
-            "条件命中时的目标"
+            "所有者"
         };
         body = body.child(
             menu_option(action_row(format!("demo-related-hook-{index}")), p)
@@ -550,100 +519,23 @@ fn role_inspector(nexus: &Nexus, selected: usize, p: Palette, cx: &Context<Deskt
                 )
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if let Some(demo) = &mut s.demo {
-                        demo.inspector_scroll.set_offset(Default::default());
-                        demo.section = DemoSection::Hooks;
-                        demo.selected_hook = index;
+                        demo.select_hook(index);
                     }
                     cx.notify();
                 })),
         );
     }
-    body.child(divider(p)).child(label(
-        "Hook 目标只在各自的触发条件命中时进入，不扩大日常调遣范围。",
-        CAPTION,
-        p.muted,
-    ))
+    body
 }
 
 fn hook_list(
-    nexus: &Nexus,
+    org: &Organization,
     selected: usize,
+    scroll: &ScrollHandle,
     viewport_width: f32,
     p: Palette,
     cx: &Context<Desktop>,
 ) -> Stateful<Div> {
-    let code_hook = nexus
-        .hooks
-        .iter()
-        .position(|hook| hook.name == "自动化检查")
-        .expect("自动化检查 Hook 已在 Nexus 加载时校验");
-    let review_hook = nexus
-        .hooks
-        .iter()
-        .position(|hook| hook.name == "独立终审")
-        .expect("独立终审 Hook 已在 Nexus 加载时校验");
-    let code = menu_option(action_row("demo-code-delivery"), p)
-        .flex_1()
-        .min_w_0()
-        .h_auto()
-        .items_start()
-        .gap_2()
-        .p(px(10.))
-        .bg(if selected == code_hook {
-            p.selected
-        } else {
-            p.card
-        })
-        .border_1()
-        .border_color(p.line)
-        .child(glyph("shield-check", 16., p.accent))
-        .child(
-            col()
-                .flex_1()
-                .min_w_0()
-                .gap_1()
-                .child(label("代码交付", BODY, p.ink).font_weight(FontWeight::SEMIBOLD))
-                .child(label("run_checks → 独立终审", CAPTION, p.muted)),
-        )
-        .on_click(cx.listener(move |s, _, _, cx| {
-            if let Some(demo) = &mut s.demo {
-                demo.inspector_scroll.set_offset(Default::default());
-                demo.section = DemoSection::Hooks;
-                demo.selected_hook = code_hook;
-            }
-            cx.notify();
-        }));
-    let document = menu_option(action_row("demo-document-delivery"), p)
-        .flex_1()
-        .min_w_0()
-        .h_auto()
-        .items_start()
-        .gap_2()
-        .p(px(10.))
-        .bg(if selected == review_hook {
-            p.selected
-        } else {
-            p.card
-        })
-        .border_1()
-        .border_color(p.line)
-        .child(glyph("file-check-2", 16., p.accent))
-        .child(
-            col()
-                .flex_1()
-                .min_w_0()
-                .gap_1()
-                .child(label("文档交付", BODY, p.ink).font_weight(FontWeight::SEMIBOLD))
-                .child(label("仅独立终审", CAPTION, p.muted)),
-        )
-        .on_click(cx.listener(move |s, _, _, cx| {
-            if let Some(demo) = &mut s.demo {
-                demo.inspector_scroll.set_offset(Default::default());
-                demo.section = DemoSection::Hooks;
-                demo.selected_hook = review_hook;
-            }
-            cx.notify();
-        }));
     let mut content = col()
         .id("demo-hooks")
         .flex_1()
@@ -653,22 +545,62 @@ fn hook_list(
         .overflow_hidden()
         .gap(px(10.))
         .p(px(16.))
-        .child(heading("Hook 规则", p))
-        .child(label(
-            "只读浏览 12 条 Hook 声明，按数据顺序列出。",
-            BODY,
-            p.muted,
-        ))
-        .child(row().flex_none().gap(px(8.)).child(code).child(document));
+        .child(heading(format!("Hook 规则 · {} 条", org.hooks.len()), p));
+    let mut shortcuts = row()
+        .id("demo-shortcuts")
+        .flex_none()
+        .overflow_x_scroll()
+        .gap(px(8.));
+    for (index, hook) in org.hooks.iter().enumerate() {
+        let Some((name, description)) = &hook.shortcut else {
+            continue;
+        };
+        shortcuts = shortcuts.child(
+            menu_option(action_row(format!("demo-shortcut-{index}")), p)
+                .flex_grow(1.)
+                .w_auto()
+                .min_w(px(185.))
+                .h_auto()
+                .items_start()
+                .gap_2()
+                .p(px(10.))
+                .bg(if selected == index {
+                    p.selected
+                } else {
+                    p.card
+                })
+                .border_1()
+                .border_color(p.line)
+                .child(glyph("orbita-hook", 16., p.accent))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(label(name.clone(), BODY, p.ink).font_weight(FontWeight::SEMIBOLD))
+                        .child(label(description.clone(), CAPTION, p.muted)),
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if let Some(demo) = &mut s.demo {
+                        demo.select_hook(index);
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+    if org.hooks.iter().any(|hook| hook.shortcut.is_some()) {
+        content = content.child(shortcuts);
+    }
 
     let meta_width = if viewport_width >= 1180. { 210. } else { 160. };
     let mut items = col()
         .id("demo-hook-list")
+        .track_scroll(scroll)
         .flex_1()
         .min_w_0()
         .min_h_0()
         .overflow_y_scroll();
-    for (index, hook) in nexus.hooks.iter().enumerate() {
+    for (index, hook) in org.hooks.iter().enumerate() {
         let meta = col()
             .w(px(meta_width))
             .flex_none()
@@ -679,7 +611,13 @@ fn hook_list(
                 row()
                     .flex_wrap()
                     .gap_1()
-                    .child(label(hook.owner.clone(), CAPTION, p.muted))
+                    .child(label(
+                        hook.owner
+                            .map(|index| org.roles[index].name.clone())
+                            .unwrap_or_else(|| "全局".into()),
+                        CAPTION,
+                        p.muted,
+                    ))
                     .child(label(event_summary(&hook.event), CAPTION, p.muted))
                     .child(label(
                         mode_name(&hook.mode),
@@ -711,14 +649,18 @@ fn hook_list(
             )
             .on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(demo) = &mut s.demo {
-                    demo.inspector_scroll.set_offset(Default::default());
-                    demo.section = DemoSection::Hooks;
-                    demo.selected_hook = index;
+                    demo.select_hook(index);
                 }
                 cx.notify();
             }));
         items = items.child(item);
     }
+    content.child(items.when(!org.hook_rules.is_empty(), |items| {
+        items.child(hook_rules(org, p))
+    }))
+}
+
+fn hook_rules(org: &Organization, p: Palette) -> Div {
     let mut rules = col()
         .flex_none()
         .gap(px(5.))
@@ -728,16 +670,16 @@ fn hook_list(
         .border_1()
         .border_color(p.line)
         .child(label("Hook 约束", BODY, p.ink).font_weight(FontWeight::SEMIBOLD));
-    for rule in &nexus.hook_rules {
+    for rule in &org.hook_rules {
         rules = rules.child(label(rule.clone(), BODY, p.muted));
     }
-    items = items.child(rules);
-    content = content.child(items);
-    content
+    rules
 }
 
 fn event_summary(event: &str) -> &str {
     match event {
+        "before_workflow" => "工作流开始前",
+        "before_agent" => "角色开始前",
         "after_agent" => "角色完成后",
         "before_tool" => "工具调用前",
         "after_tool" => "工具调用后",
@@ -746,8 +688,21 @@ fn event_summary(event: &str) -> &str {
     }
 }
 
-fn hook_inspector(nexus: &Nexus, selected: usize, p: Palette, cx: &Context<Desktop>) -> Div {
-    let hook = &nexus.hooks[selected];
+fn hook_inspector(org: &Organization, selected: usize, p: Palette, cx: &Context<Desktop>) -> Div {
+    let hook = &org.hooks[selected];
+    let role_link = |id: &'static str, index: usize| {
+        menu_option(action_row(id), p)
+            .h_auto()
+            .min_h(px(32.))
+            .bg(p.soft)
+            .child(label(org.roles[index].name.clone(), BODY, p.ink))
+            .on_click(cx.listener(move |s, _, w, cx| {
+                if let Some(demo) = &mut s.demo {
+                    demo.select_role(index, w);
+                }
+                cx.notify();
+            }))
+    };
     let mut body = col()
         .flex_none()
         .gap_3()
@@ -759,7 +714,10 @@ fn hook_inspector(nexus: &Nexus, selected: usize, p: Palette, cx: &Context<Deskt
         )
         .child(divider(p))
         .child(label("所有者", CAPTION, p.muted))
-        .child(label(hook.owner.clone(), BODY, p.ink))
+        .child(match hook.owner {
+            Some(index) => role_link("demo-hook-owner", index).into_any_element(),
+            None => label("全局", BODY, p.ink).into_any_element(),
+        })
         .child(label("触发时机", CAPTION, p.muted))
         .child(label(event_name(&hook.event), BODY, p.ink))
         .child(label("触发条件", CAPTION, p.muted))
@@ -771,27 +729,11 @@ fn hook_inspector(nexus: &Nexus, selected: usize, p: Palette, cx: &Context<Deskt
             mode_name(&hook.mode),
             BODY,
             mode_color(&hook.mode, p),
-        ))
-        .child(label("动作目标", CAPTION, p.muted));
-    if let Some(target) = &hook.target {
-        if let Some(index) = nexus.roles.iter().position(|role| &role.name == target) {
-            body = body.child(
-                menu_option(action_row("demo-hook-target"), p)
-                    .h(px(32.))
-                    .bg(p.soft)
-                    .child(label(target.clone(), BODY, p.ink))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if let Some(demo) = &mut s.demo {
-                            demo.inspector_scroll.set_offset(Default::default());
-                            demo.section = DemoSection::Organization;
-                            demo.selected_role = index;
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-    } else {
-        body = body.child(label("工具动作 · 只读展示", BODY, p.muted));
+        ));
+    if let Some(index) = hook.target {
+        body = body
+            .child(label("执行角色", CAPTION, p.muted))
+            .child(role_link("demo-hook-target", index));
     }
     body.child(divider(p)).child(label(
         "同步规则会等待处理结果；异步规则不阻塞原任务。演示中不会执行动作。",
@@ -801,13 +743,7 @@ fn hook_inspector(nexus: &Nexus, selected: usize, p: Palette, cx: &Context<Deskt
 }
 
 fn event_name(event: &str) -> String {
-    match event {
-        "after_agent" => "after_agent · 角色完成后".into(),
-        "before_tool" => "before_tool · 工具调用前".into(),
-        "after_tool" => "after_tool · 工具调用后".into(),
-        "after_workflow" => "after_workflow · 工作流结束后".into(),
-        _ => event.to_owned(),
-    }
+    format!("{event} · {}", event_summary(event))
 }
 
 fn mode_name(mode: &str) -> &'static str {

@@ -1,0 +1,44 @@
+- id: tester
+  name: 测试工程师
+  department: 质量保障部
+  description: 验证功能、执行测试、复现缺陷与保障质量。
+  prompt: Design and execute tests and report reproducible defects.
+  tools: {delegate_task: "", bash: ""}
+  delegates: [tester, ops]
+  self_call_limit: 1
+
+- id: performance
+  name: 性能专家
+  department: 质量保障部
+  description: 识别性能瓶颈、评估资源消耗并优化效率。
+  prompt: Measure resource usage and identify performance bottlenecks.
+  tools: {delegate_task: ""}
+  delegates: [performance, analyst, ops]
+  self_call_limit: 1
+
+- id: security
+  name: 安全专家
+  department: 质量保障部
+  description: 识别安全风险、审查权限并保护系统边界。
+  prompt: Review security boundaries, permissions, and data integrity.
+  tools: {delegate_task: ""}
+  delegates: [security, intelligence, tester]
+  self_call_limit: 1
+
+- id: critic
+  name: 批判性顾问
+  department: 质量保障部
+  description: 挑战既有假设，发现盲点、反例与潜在风险。
+  prompt: Challenge assumptions and identify counterexamples and overlooked risks.
+  tools: {delegate_task: ""}
+  delegates: [critic, analyst, intelligence, security]
+  self_call_limit: 1
+
+- id: independent_reviewer
+  name: 独立审查员
+  department: 质量保障部
+  description: 客观审查交付成果的正确性、完整性与质量。
+  prompt: Independently verify the deliverable against the requirements and evidence.
+  tools: {delegate_task: ""}
+  delegates: [independent_reviewer, tester, performance, security]
+  self_call_limit: 1

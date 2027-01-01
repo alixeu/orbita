@@ -1,0 +1,26 @@
+- id: strategy
+  name: 战略顾问
+  department: 战略产品部
+  description: 洞察行业趋势、识别发展机会并制定长期战略。
+  prompt: Identify market trends and assess long-term opportunities and risks.
+  tools: {delegate_task: ""}
+  delegates: [strategy, product, researcher, intelligence, analyst]
+  self_call_limit: 1
+
+- id: product
+  name: 产品经理
+  department: 战略产品部
+  description: 分析用户需求，定义产品方向、功能与价值。
+  prompt: Define the user need, product scope, and measurable acceptance criteria.
+  tools: {delegate_task: ""}
+  delegates: [product, designer, researcher, analyst, architect, writer]
+  self_call_limit: 1
+
+- id: designer
+  name: 体验设计师
+  department: 战略产品部
+  description: 负责交互设计、视觉设计、信息架构与用户体验。
+  prompt: Design interaction flows and assess usability and accessibility.
+  tools: {delegate_task: ""}
+  delegates: [designer, researcher, intelligence]
+  self_call_limit: 1

@@ -1,0 +1,39 @@
+- id: citations
+  name: 资料溯源
+  owner: researcher
+  event: after_agent
+  condition: 研究任务完成
+  action: collect_citations，核验资料出处
+  handler: collect_citations
+
+- id: data_review
+  name: 数据核验
+  owner: analyst
+  event: after_agent
+  condition: 分析结果完成
+  action: 调遣批判性顾问检查假设与结论
+  handler: agent:critic
+
+- id: requirements
+  name: 需求审查
+  owner: product
+  event: after_agent
+  condition: 产品方案完成
+  action: 调遣战略顾问评估产品价值
+  handler: agent:strategy
+
+- id: architecture
+  name: 架构审查
+  owner: architect
+  event: after_agent
+  condition: 架构方案完成
+  action: 调遣安全专家检查系统边界
+  handler: agent:security
+
+- id: acceptance
+  name: 开发验收
+  owner: engineer
+  event: after_agent
+  condition: 开发任务完成
+  action: 调遣测试工程师验证实现
+  handler: agent:tester

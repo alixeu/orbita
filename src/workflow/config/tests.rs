@@ -2,6 +2,138 @@ use super::*;
 
 use tempfile::tempdir;
 
+const ORGANIZATION: &str = r#"
+kind: organization
+name: Example
+description: Review work
+entry: lead
+collaboration_rules: [Delegate]
+hook_rules: [Review]
+roles:
+  - {id: lead, name: Lead, description: Manage, department: Ops, prompt: ./lead.md, delegates: [peer]}
+role_files: [parts/roles.yaml]
+hooks:
+  - {id: check, name: Check, owner: lead, event: after_agent, condition: Done, action: Verify, handler: run_checks}
+hook_files: [parts/hooks.yaml]
+"#;
+const PEER: &str = "- {id: peer, name: Peer, description: Review, department: Ops, prompt: Review}";
+const REVIEW: &str = r#"
+- id: review
+  name: Review
+  owner: lead
+  event: after_agent
+  condition: Done
+  action: Review
+  handler: agent:peer
+  shortcut: {name: Docs, description: Review documents}
+- {id: end, name: End, event: after_workflow, condition: Done, action: Offer, handler: offer_handoff}
+"#;
+
+#[test]
+fn organization_preserves_order_and_freezes_only_executable_fields() -> Result<()> {
+    let dir = tempdir()?;
+    let base = dir.path().join("team");
+    fs::create_dir_all(base.join("parts"))?;
+    let path = base.join("team.yaml");
+    fs::write(&path, ORGANIZATION)?;
+    fs::write(base.join("parts/roles.yaml"), PEER)?;
+    fs::write(base.join("parts/hooks.yaml"), REVIEW)?;
+    fs::write(base.join("lead.md"), "Ask @peer")?;
+    let org = organization::load(&path)?;
+    assert_eq!(org.roles[0]["id"], "lead");
+    assert_eq!(org.roles[1]["id"], "peer");
+    assert_eq!(org.hooks[1]["shortcut"]["name"], "Docs");
+    assert_eq!(org.definition()["roles"]["lead"]["prompt"], "./lead.md");
+    let snapshot = load_bound(&path, dir.path())?;
+    assert_eq!(snapshot, load(&path)?);
+    let draft = ORGANIZATION.replace("./lead.md", "Lead");
+    load_text(&path, &draft)?;
+    assert!(inline(&path, &draft).is_err());
+    let saved = serde_json::to_string(&snapshot)?;
+    fs::write(base.join("parts/roles.yaml"), "[]")?;
+    fs::write(base.join("lead.md"), "Changed")?;
+    assert!(load(&path).is_err());
+    let restored = serde_json::from_str(&saved)?;
+    let workflow = definition(&restored)?;
+    assert_eq!(workflow["roles"]["lead"]["prompt"], "Ask @peer");
+    assert_eq!(
+        workflow["roles"]["lead"]["hooks"]["after_agent"],
+        json!([
+            {"name":"Check","handler":"run_checks"}, {"name":"Review","handler":"agent:peer"}
+        ])
+    );
+    assert_eq!(
+        workflow["hooks"]["after_workflow"][0]["handler"],
+        "offer_handoff"
+    );
+    Ok(())
+}
+
+#[test]
+fn organization_rejects_invalid_metadata_references_and_fragments() -> Result<()> {
+    let parse = |source: &str, roles: &str, hooks: &str| {
+        organization::parse(source, |file| match file {
+            "parts/roles.yaml" => Ok(roles.to_owned()),
+            "parts/hooks.yaml" => Ok(hooks.to_owned()),
+            _ => panic!("unexpected read {file}"),
+        })
+    };
+    parse(ORGANIZATION, PEER, REVIEW)?;
+    for source in [
+        ORGANIZATION.replace("entry: lead", "entry: missing"),
+        ORGANIZATION.replace("[peer]", "[missing]"),
+        ORGANIZATION.replace("parts/roles.yaml", "../roles.yaml"),
+        ORGANIZATION.replace("Ops", "''"),
+        ORGANIZATION.replace("id: lead", "id: lead, hooks: {}"),
+        ORGANIZATION.replace("name: Example", "name: Example\nname: Other"),
+    ] {
+        assert!(parse(&source, PEER, REVIEW).is_err(), "{source}");
+    }
+    for roles in [
+        "role_files: [other.yaml]".to_owned(),
+        format!("{PEER}\n{PEER}"),
+        PEER.replace("id: peer", "id: peer, id: peer"),
+    ] {
+        assert!(parse(ORGANIZATION, &roles, REVIEW).is_err(), "{roles}");
+    }
+    for hooks in [
+        REVIEW.replace("id: review", "id: check"),
+        REVIEW.replace("owner: lead", "owner: missing"),
+        REVIEW.replace("agent:peer", "agent:missing"),
+        REVIEW.replace("description: Review documents", "description: ''"),
+        REVIEW.replace(
+            "event: after_agent",
+            "event: before_tool\n  tool: delegate_task\n  target: missing",
+        ),
+    ] {
+        assert!(parse(ORGANIZATION, PEER, &hooks).is_err(), "{hooks}");
+    }
+    Ok(())
+}
+
+#[test]
+fn organization_rejects_linked_fragments_and_intermediate_directories() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = tempdir()?;
+    let root = dir.path();
+    let path = root.join("team.yaml");
+    fs::write(&path, ORGANIZATION)?;
+    fs::write(root.join("lead.md"), "Lead")?;
+    fs::create_dir(root.join("real"))?;
+    fs::write(root.join("real/hooks.yaml"), REVIEW)?;
+    fs::write(root.join("real/roles.yaml"), PEER)?;
+    symlink("real", root.join("parts"))?;
+    assert!(load_bound(&path, root).is_err());
+    assert!(organization::load(&path).is_err());
+    fs::remove_file(root.join("parts"))?;
+    fs::create_dir(root.join("parts"))?;
+    fs::write(root.join("parts/hooks.yaml"), REVIEW)?;
+    symlink("../real/roles.yaml", root.join("parts/roles.yaml"))?;
+    assert!(load(&path).is_err());
+    assert!(load_bound(&path, root).is_err());
+    Ok(())
+}
+
 #[test]
 fn self_call_limit_is_a_bounded_integer_in_frozen_yaml() -> Result<()> {
     let dir = tempdir()?;

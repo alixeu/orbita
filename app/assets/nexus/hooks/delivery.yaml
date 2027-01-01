@@ -1,0 +1,36 @@
+- id: consistency
+  name: 交付一致性检查
+  owner: integration
+  event: after_agent
+  condition: 集成任务完成
+  action: 调遣测试工程师检查模块一致性
+  handler: agent:tester
+
+- id: checks
+  name: 自动化检查
+  owner: general_manager
+  event: after_agent
+  condition: 正式代码交付
+  action: 执行 run_checks
+  handler: run_checks
+  shortcut:
+    name: 代码交付
+    description: run_checks → 独立终审
+
+- id: final_review
+  name: 独立终审
+  owner: general_manager
+  event: after_agent
+  condition: 正式成果交付
+  action: 调遣独立审查员进行最终验收
+  handler: agent:independent_reviewer
+  shortcut:
+    name: 文档交付
+    description: 仅独立终审
+
+- id: handoff
+  name: 后续任务建议
+  event: after_workflow
+  condition: 任务成功结束
+  action: offer_handoff，提供后续任务交接入口
+  handler: offer_handoff

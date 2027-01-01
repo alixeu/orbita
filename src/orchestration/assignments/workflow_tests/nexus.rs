@@ -1,6 +1,6 @@
 use super::{dispatch, register};
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path};
 use tempfile::TempDir;
 
@@ -25,7 +25,7 @@ struct NexusRole {
 struct Nexus {
     roles: Vec<NexusRole>,
     by_id: HashMap<String, usize>,
-    by_name: HashMap<String, String>,
+
     entry: String,
 }
 
@@ -35,13 +35,6 @@ impl Nexus {
             .get(id)
             .map(|index| &self.roles[*index])
             .with_context(|| format!("Unknown Nexus test role {id:?}."))
-    }
-
-    fn id(&self, name: &str) -> Result<&str> {
-        self.by_name
-            .get(name)
-            .map(String::as_str)
-            .with_context(|| format!("Missing Nexus fixture role {name:?}."))
     }
 
     // This test-only policy narrows the existing all-role schema. Production
@@ -83,54 +76,33 @@ impl Nexus {
 }
 
 fn nexus_fixture() -> Result<(Nexus, Value)> {
-    let source: Value = serde_json::from_str(include_str!("../../../../app/assets/nexus.json"))?;
-    let rows = source["roles"]
-        .as_array()
-        .context("Nexus fixture roles must be an array.")?;
-    ensure!(rows.len() == 18, "Expected all 18 Nexus fixture roles.");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("app/assets/nexus/organization.yaml");
+    let mut source = config::organization::load(&path)?;
+    assert_eq!(source.entry, "general_manager");
+    assert_eq!(source.roles.len(), 18);
 
-    let mut by_name = HashMap::new();
-    for (index, row) in rows.iter().enumerate() {
+    // Exercise delegation alone, without running delivery or tool Hooks.
+    source.hooks.clear();
+    let mut definition = source.definition();
+    let mut roles = Vec::with_capacity(source.roles.len());
+    for row in &source.roles {
+        let id = crate::string(row, "id")?.to_owned();
         let name = crate::string(row, "name")?.to_owned();
         ensure!(
-            by_name
-                .insert(name.clone(), format!("nexus_role_{index:02}"))
-                .is_none(),
+            !roles.iter().any(|role: &NexusRole| role.name == name),
             "Duplicate Nexus fixture role {name:?}."
         );
-    }
-
-    let mut roles = Vec::with_capacity(rows.len());
-    let mut definition_roles = Map::new();
-    for (index, row) in rows.iter().enumerate() {
-        let name = crate::string(row, "name")?.to_owned();
-        let id = format!("nexus_role_{index:02}");
         let department = crate::string(row, "department")?.to_owned();
-        let delegates = row["delegates"]
-            .as_array()
-            .context("Nexus fixture delegates must be an array.")?
-            .iter()
-            .map(|delegate| {
-                let name = delegate.as_str().context("Invalid Nexus delegate name.")?;
-                by_name
-                    .get(name)
-                    .cloned()
-                    .with_context(|| format!("Unknown Nexus delegate {name:?}."))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let delegates: Vec<String> = serde_json::from_value(row["delegates"].clone())?;
         ensure!(delegates.contains(&id), "{} must list itself.", name);
+        assert_eq!(row["self_call_limit"], 1, "{id}");
 
-        definition_roles.insert(
-            id.clone(),
-            json!({
-                "name":name,
-                "description":row["description"],
-                "prompt":format!("Test-only instructions for {name}."),
-                "tools":{"delegate_task":""},
-                "delegates":delegates,
-                "self_call_limit":1
-            }),
-        );
+        let role = &mut definition["roles"][&id];
+        role.as_object_mut().unwrap().remove("web_search");
+        role["tools"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|tool, _| tool == "delegate_task");
         roles.push(NexusRole {
             id,
             name,
@@ -138,17 +110,7 @@ fn nexus_fixture() -> Result<(Nexus, Value)> {
             delegates,
         });
     }
-
-    let entry = by_name
-        .get("总经理")
-        .context("Nexus fixture has no general manager.")?
-        .clone();
-    let definition = json!({
-        "name":"Nexus regression fixture",
-        "entry":entry,
-        "roles":definition_roles
-    });
-    let snapshot = config::load_text(Path::new("/nexus.json"), &definition.to_string())?;
+    let snapshot = config::load_text(Path::new("/delegation.json"), &definition.to_string())?;
     let by_id = roles
         .iter()
         .enumerate()
@@ -158,8 +120,7 @@ fn nexus_fixture() -> Result<(Nexus, Value)> {
         Nexus {
             roles,
             by_id,
-            by_name,
-            entry,
+            entry: source.entry,
         },
         snapshot,
     ))
@@ -305,9 +266,6 @@ fn actual_role_path(run: &NexusRun, node: &WorkNode) -> Result<Vec<String>> {
                 .transpose()?;
         }
         path.reverse();
-        if path.first() != Some(&run.nexus.entry) {
-            path.insert(0, run.nexus.entry.clone());
-        }
         Ok(path)
     })
 }
@@ -385,7 +343,7 @@ fn nexus_ops_self_call_creates_an_independent_instance_and_stops_at_one() -> Res
     let run = start_nexus_run()?;
 
     // The Ops instance and its child use the real persisted delegation path.
-    let ops_id = run.nexus.id("运维工程师")?.to_owned();
+    let ops_id = "ops".to_owned();
     let ops_index = run
         .nexus
         .roles
@@ -459,21 +417,21 @@ fn nexus_test_preflight_gates_real_dispatch_and_ancestor_returns() -> Result<()>
         "Manager must reach all roles."
     );
 
-    // Exercise every listed edge, including each role's self edge, through the
-    // existing reservation and plan validation path. The manager's full batch
-    // was also registered into the isolated test DAG by start_nexus_run().
+    // Registration persisted the manager's batch. Dispatch each other caller
+    // once, then read the reserved nodes back from the committed DAG.
+    let mut edges = 0;
     for (index, role) in run.nexus.roles.iter().enumerate() {
+        let node = &run.role_nodes[index];
+        let ancestors = actual_role_path(&run, node)?;
+        assert_eq!(ancestors, [manager_id.as_str(), role.id.as_str()]);
+        let registered = &run.task.data["research_frame"]["analysts"][index];
+        assert_eq!(registered["delegation"]["thread_id"], node.node_id);
+        edges += 1;
         if role.id == manager_id {
             continue;
         }
-        let node = &run.role_nodes[index];
-        let ancestors = actual_role_path(&run, node)?;
-        ensure!(
-            ancestors.last() == Some(&role.id),
-            "Registered caller and Nexus fixture role do not match."
-        );
-        let context = assignment_context(&run, node)?;
-        dispatch_authorized(
+        let (node, context) = activate_node(&run, node, Some(index))?;
+        let frame = dispatch_authorized(
             &run.nexus,
             &run.task,
             &ancestors,
@@ -482,18 +440,34 @@ fn nexus_test_preflight_gates_real_dispatch_and_ancestor_returns() -> Result<()>
             "research_analyze",
             "declared Nexus edge",
         )?;
+        run.rt.store.write(|db| {
+            super::super::branch::dispatch(db, &run.task, &run.run, &context, &frame)?;
+            Ok(())
+        })?;
+        edges += run.rt.store.read(|db| {
+            let children = dag::research_children(db, &node.node_id)?;
+            assert_eq!(children.len(), role.delegates.len(), "{}", role.name);
+            for job in crate::array_items(&frame["analysts"]) {
+                let id = crate::string(&job["delegation"], "thread_id")?;
+                let child = children
+                    .iter()
+                    .find(|child| child.node_id == id)
+                    .with_context(|| format!("Missing child {id} for {}.", role.name))?;
+                let target = crate::workflow::threads::workflow_role(db, &run.task, child)?;
+                assert_eq!(target.as_deref(), Some(crate::string(job, "role")?));
+            }
+            Ok(children.len())
+        })?;
     }
+    assert_eq!(edges, 74);
 
     // The Hook matcher and runner are covered by their own tests. Here the
     // already-matched Hook target is supplied only as test ancestry, and the
     // normal downstream delegate must not return to the original caller.
-    for (origin_name, hook_target_name, returned_name) in [
-        ("产品经理", "战略顾问", "产品经理"),
-        ("数据分析师", "批判性顾问", "数据分析师"),
-    ] {
-        let origin = run.nexus.id(origin_name)?.to_owned();
-        let hook_target = run.nexus.id(hook_target_name)?.to_owned();
-        let returned = run.nexus.id(returned_name)?.to_owned();
+    for (origin, hook_target) in [("product", "strategy"), ("analyst", "critic")] {
+        let returned = origin.to_owned();
+        let origin = origin.to_owned();
+        let hook_target = hook_target.to_owned();
         ensure!(
             run.nexus.role(&hook_target)?.delegates.contains(&returned),
             "The returned target must be an ordinary listed delegate."
@@ -526,9 +500,9 @@ fn nexus_test_preflight_gates_real_dispatch_and_ancestor_returns() -> Result<()>
 
     // A real, persisted role path also blocks a return to its ancestor before
     // the existing dispatcher can stage any child.
-    let architect_id = run.nexus.id("系统架构师")?.to_owned();
-    let performance_id = run.nexus.id("性能专家")?.to_owned();
-    let senior_id = run.nexus.id("高级工程师")?.to_owned();
+    let architect_id = "architect".to_owned();
+    let performance_id = "performance".to_owned();
+    let senior_id = "senior".to_owned();
     ensure!(
         run.nexus.role(&architect_id)?.department != run.nexus.role(&performance_id)?.department,
         "Expected the authorized sample edge to cross departments."
@@ -539,51 +513,13 @@ fn nexus_test_preflight_gates_real_dispatch_and_ancestor_returns() -> Result<()>
         .iter()
         .position(|role| role.id == architect_id)
         .context("Missing architecture role slot.")?;
-    let architect_node = run.role_nodes[architect_index].clone();
-    let (architect_node, architect_input) =
-        activate_node(&run, &architect_node, Some(architect_index))?;
-    let architect_path = actual_role_path(&run, &architect_node)?;
-    let cross_department = vec![performance_id.clone(), senior_id.clone()];
-    let architecture_frame = dispatch_authorized(
-        &run.nexus,
-        &run.task,
-        &architect_path,
-        &cross_department,
-        &architect_input,
-        "research_analyze",
-        "Architecture cross-department delegation",
-    )?;
-    run.rt.store.write(|db| {
-        super::super::branch::dispatch(
-            db,
-            &run.task,
-            &run.run,
-            &architect_input,
-            &architecture_frame,
-        )?;
-        Ok(())
-    })?;
-    let architecture_children = run
-        .rt
-        .store
-        .read(|db| dag::research_children(db, &architect_node.node_id))?;
-    ensure!(
-        architecture_children.len() == 2,
-        "Expected two scheduled architecture children."
-    );
-    let performance_child = child_for_role(&run, &architect_node, &performance_id)?;
-    let performance_role = run
-        .rt
-        .store
-        .read(|db| crate::workflow::threads::workflow_role(db, &run.task, &performance_child))?
-        .context("Missing scheduled performance role.")?;
-    ensure!(
-        performance_role == performance_id,
-        "Existing scheduler omitted the authorized performance expert."
-    );
+    let architect_node = &run.role_nodes[architect_index];
+    let architect_input = assignment_context(&run, architect_node)?;
+    let architect_path = actual_role_path(&run, architect_node)?;
+    child_for_role(&run, architect_node, &performance_id)?;
 
     let before_unauthorized = work_node_count(&run)?;
-    let unauthorized_id = run.nexus.id("运维工程师")?.to_owned();
+    let unauthorized_id = "ops".to_owned();
     let denied = dispatch_authorized(
         &run.nexus,
         &run.task,
@@ -603,7 +539,7 @@ fn nexus_test_preflight_gates_real_dispatch_and_ancestor_returns() -> Result<()>
         "Rejected out-of-scope role created work."
     );
 
-    let senior_node = child_for_role(&run, &architect_node, &senior_id)?;
+    let senior_node = child_for_role(&run, architect_node, &senior_id)?;
     let (senior_node, senior_input) = activate_node(&run, &senior_node, None)?;
     let senior_path = actual_role_path(&run, &senior_node)?;
     ensure!(

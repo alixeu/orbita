@@ -1,0 +1,39 @@
+- id: preflight
+  name: 疑难任务预审
+  owner: general_manager
+  event: before_tool
+  condition: delegate_task，目标为高级工程师
+  action: 调遣系统架构师检查任务边界
+  handler: agent:architect
+  tool: delegate_task
+  target: senior
+
+- id: ops_incident
+  name: 工具异常调查
+  owner: ops
+  event: after_tool
+  condition: bash 执行失败
+  action: 调遣自身的独立实例调查失败原因
+  handler: agent:ops
+  async: true
+  tool: bash
+  matcher:
+    mode: all
+    conditions:
+      - {field: outcome.status, op: equals, value: failed}
+  prompt: Investigate the failed bash invocation and report its cause.
+
+- id: performance_incident
+  name: 性能异常调查
+  owner: tester
+  event: after_tool
+  condition: bash 执行失败
+  action: 调遣性能专家检查资源与性能问题
+  handler: agent:performance
+  async: true
+  tool: bash
+  matcher:
+    mode: all
+    conditions:
+      - {field: outcome.status, op: equals, value: failed}
+  prompt: Investigate the failed bash invocation and report its cause.

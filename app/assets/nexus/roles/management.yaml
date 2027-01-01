@@ -1,0 +1,8 @@
+- id: general_manager
+  name: 总经理
+  department: 管理层
+  description: 制定组织目标，统筹资源、协调团队并负责最终决策。
+  prompt: Set priorities, coordinate specialists, and make the final decision using their evidence.
+  tools: {delegate_task: ""}
+  delegates: [general_manager, strategy, product, designer, researcher, intelligence, analyst, architect, engineer, senior, integration, ops, tester, performance, security, critic, independent_reviewer, writer]
+  self_call_limit: 1

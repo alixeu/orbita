@@ -1,0 +1,33 @@
+kind: organization
+name: Nexus · 通用智能组织
+description: 集战略决策、产品设计、知识研究、技术研发、质量保障与运营交付于一体的自主协作智能组织，由 6 个部门、18 个角色组成。
+entry: general_manager
+role_files:
+  - roles/management.yaml
+  - roles/strategy.yaml
+  - roles/research.yaml
+  - roles/engineering.yaml
+  - roles/quality.yaml
+  - roles/knowledge.yaml
+hook_files:
+  - hooks/reviews.yaml
+  - hooks/tools.yaml
+  - hooks/delivery.yaml
+
+collaboration_rules:
+  - 总经理拥有全局调遣权。
+  - 每个角色均可调遣自身，创建同角色的独立实例。
+  - 各角色可在指定范围内开展跨部门协作。
+  - 调遣关系不代表固定执行顺序。
+  - 任务根据实际需求动态分配、并行执行与汇总。
+  - 限制递归深度，避免无限自调用。
+  - 禁止未经定义的跨角色调遣与循环调遣。
+hook_rules:
+  - Hook 基于角色生命周期、工具调用与任务事件触发。
+  - 同步 Hook 必须等待执行结果，异步 Hook 不阻塞原任务。
+  - Hook 可根据目标角色、工具名称和执行状态设置匹配条件。
+  - Hook 可以调遣其他角色，也可以调遣当前角色的独立实例。
+  - Hook 不扩大角色权限，也不得无限递归。
+  - 正式代码交付中，自动化检查必须位于独立终审之前。
+  - 正式文档交付无需配置 run_checks。
+note: 演示约束 · 同一调用链限一次自调，跨角色回返由测试限制。同角色 Hook 会被运行时拒绝。
