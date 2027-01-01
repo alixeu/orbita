@@ -1,6 +1,6 @@
 use super::*;
 
-fn thinking_label(level: &str) -> &str {
+pub(in crate::desktop) fn thinking_label(level: &str) -> &str {
     match level {
         "off" => "关闭",
         "minimal" => "最低",

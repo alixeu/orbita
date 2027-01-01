@@ -16,6 +16,7 @@ pub struct State {
     pub page: usize,
     pub viewer: Option<Viewer>,
     pub older: Option<HistoryCursor>,
+    pub(super) loaded_from: Option<(i64, i64)>,
     pub selected: Vec<Summary>,
     pub integration: Option<Integration>,
     pub activity: Activity,
@@ -390,6 +391,7 @@ impl Model {
                         .event
                         .saturating_add(page.events.len())
                         .min(page.events.len() + run.events.len() - 1);
+                    self.tracking.loaded_from = page.events.first().map(|e| (e.revision, e.id));
                     page.events.append(&mut run.events);
                     timeline::pair_intervals(&mut page.events);
                     run.events = page.events;

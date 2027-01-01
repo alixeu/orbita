@@ -207,15 +207,22 @@ impl Model {
     // Opening history or a follow-up can replace the task behind the current form.
     // Preserve only unfinished input.
     pub(super) fn replace_details_run(&mut self, run: engine::Run) {
-        if self.run.as_ref().is_some_and(|old| old.id != run.id)
-            && self.form.as_ref().is_some_and(|f| f.source != Page::Chat)
-        {
-            self.park_form();
+        if self.run.as_ref().is_some_and(|old| {
+            old.id != run.id
+                || old.context.revision != run.context.revision
+                || old.context.is_subtask != run.context.is_subtask
+        }) {
+            self.tracking.session = None;
+            self.tracking.viewer = None;
+            if self.form.as_ref().is_some_and(|f| f.source != Page::Chat) {
+                self.park_form();
+            }
         }
         self.park_details();
         self.reconcile_details(&run);
         self.inputs.remove(&Key::DetailsText);
         self.details = State::default();
+        self.tracking.loaded_from = None;
         self.event = run.events.len().saturating_sub(1);
         self.snapshot = Workflow::from_definition(&run.definition).ok();
         self.recording_faces = self
@@ -233,7 +240,9 @@ impl Model {
 
     pub(super) fn replace_returned_run(&mut self, run: engine::Run) {
         let sources = std::mem::take(&mut self.details.sources);
+        let loaded_from = self.tracking.loaded_from;
         self.replace_details_run(run);
+        self.tracking.loaded_from = loaded_from;
         self.details.sources = sources;
     }
 

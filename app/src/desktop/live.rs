@@ -333,7 +333,9 @@ fn hook_action(n: &Node, identity: &records::Identity) -> String {
         "collect_citations" => "核验引用",
         "offer_handoff" => "提供后续选择",
         _ if let Some(tool) = handler.strip_prefix("tool:") => return rules::tool_label(tool),
-        _ if let Some(role) = handler.strip_prefix("agent:") => return format!("调用 {role}"),
+        _ if let Some(role) = handler.strip_prefix("agent:") => {
+            return format!("调用 {}", identity.target_name.as_deref().unwrap_or(role));
+        }
         _ => "执行规则",
     };
     action.to_owned()
@@ -632,12 +634,7 @@ impl Desktop {
             }
         }
         let mut nodes = timeline::executions(run);
-        let reviewer = self
-            .model
-            .snapshot
-            .as_ref()
-            .and_then(|workflow| workflow.final_reviewer());
-        let facts = Records::new(run, &nodes, reviewer);
+        let facts = Records::new(run, &nodes, self.model.snapshot.as_ref());
         let mut sessions = std::collections::HashSet::new();
         let mut role_names = std::collections::HashMap::new();
         for i in 0..nodes.len() {
@@ -1136,21 +1133,15 @@ impl Desktop {
                     }
                     if run.can_advance && !run.action_failed() && pending.is_empty() {
                         if project_running {
-                            let waiting = "等待本项目后台轮次结束";
                             menu = menu.child(
-                                col()
-                                    .flex_none()
-                                    .child(
-                                        button_enabled(
-                                            "live-continuous",
-                                            "连续推进项目队列",
-                                            p,
-                                            false,
-                                            false,
-                                        )
-                                        .tooltip(timeline::tooltip(waiting.to_owned())),
-                                    )
-                                    .child(label(waiting, CAPTION, p.muted).px_2()),
+                                button_enabled(
+                                    "live-continuous",
+                                    "连续推进项目队列",
+                                    p,
+                                    false,
+                                    false,
+                                )
+                                .tooltip(timeline::tooltip("等待本项目后台轮次结束".to_owned())),
                             );
                         } else {
                             options.push((
@@ -1201,7 +1192,7 @@ impl Desktop {
             menu
         });
         let drawer_width = (width * 0.4).clamp(350., 440.).min(width);
-        let drawer = self.evidence(&nodes, &facts, drawer_width, cx);
+        let drawer = self.evidence(&nodes, &facts, &lanes, drawer_width, cx);
         let workspace = width - if drawer.is_some() { drawer_width } else { 0. };
         let view = col().relative().size_full().child(top);
         let body_height = height - header;
@@ -1246,6 +1237,8 @@ impl Desktop {
         {
             let (state, _, _) = status(&node.status, p);
             format!("{} · {state} · {}", node.title, run.detail)
+        } else if project_running && run.can_advance {
+            "等待本项目后台轮次结束".to_owned()
         } else if let Some((_, _, _, hint)) = &round
             && run.phase != "children"
         {

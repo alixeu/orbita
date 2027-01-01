@@ -100,6 +100,7 @@ impl Desktop {
         &self,
         nodes: &[Node],
         facts: &Records,
+        lanes: &timeline::Lanes,
         width: f32,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
@@ -331,21 +332,23 @@ impl Desktop {
                 .py_2()
                 .rounded(px(10.))
                 .bg(p.well);
+            if let Some(result) = &identity.review_result {
+                intro = intro
+                    .child(heading("宿主核验回执".into()))
+                    .child(label(result.clone(), 13., p.ink).flex_none());
+            }
+            intro = intro.child(heading("本次执行用量".into()));
             if let Some(status) = usage_status {
                 metrics = metrics.child(metric_row("用量", status.into()));
             }
-            for (title, key) in [
-                ("模型", "model"),
-                ("思考强度", "thinking"),
-                ("上次请求 Token", "last_request_tokens"),
-            ] {
-                if !info[key].is_null() {
-                    let value = info[key]
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| info[key].to_string());
-                    metrics = metrics.child(metric_row(title, value));
-                }
+            if let Some(model) = info["model"].as_str() {
+                metrics = metrics.child(metric_row("模型", model.to_owned()));
+            }
+            if let Some(level) = identity.thinking() {
+                metrics = metrics.child(metric_row("思考强度", level.to_owned()));
+            }
+            if let Some(tokens) = info["last_request_tokens"].as_u64() {
+                metrics = metrics.child(metric_row("上次请求 Token", tokens.to_string()));
             }
             // Partial projections fold omitted counters to zero; don't present those as reported values.
             let mut token_values = Vec::new();
@@ -368,7 +371,7 @@ impl Desktop {
                 }
             }
             if let Some(rate) = info["cache_hit_rate"].as_f64() {
-                cache_values.push(format!("命中 {:.0}%", rate * 100.));
+                cache_values.push(format!("命中率 {:.0}%", rate * 100.));
             } else if reported_tokens {
                 cache_values.push("命中率暂无法计算".into());
             }
@@ -394,18 +397,11 @@ impl Desktop {
                 metrics = metrics.child(metric_row(title, value));
             }
             intro = intro.child(metrics);
-            if identity.plan_progress().is_some() {
-                intro = intro.child(heading("任务清单".into()));
+            if let Some((done, total)) = identity.plan_progress() {
+                intro = intro.child(heading(format!("本次执行记录的计划 · {done}/{total}")));
             }
             for todo in info["todos"].as_array().into_iter().flatten() {
-                let mark = match (run.terminal, todo["status"].as_str()) {
-                    (true, Some("completed")) => "已完成",
-                    (true, Some("in_progress")) => "未完成",
-                    (true, _) => "待办",
-                    (false, Some("completed")) => "✓",
-                    (false, Some("in_progress")) => "◉",
-                    (false, _) => "○",
-                };
+                let mark = records::plan_state(todo["status"].as_str(), run.terminal);
                 if let Some(text) = todo["text"].as_str() {
                     intro = intro.child(label(format!("{mark} {text}"), 12., p.ink).flex_none());
                 }
@@ -445,7 +441,9 @@ impl Desktop {
         if let Some((_, key, history)) = history {
             let scroll = &self.live.history_scroll;
             body = body.track_scroll(scroll);
-            if scroll.bounds_for_item(0).is_none()
+            // Open an execution at its overview. Only a Hook jumps directly to its trigger.
+            if hook
+                && scroll.bounds_for_item(0).is_none()
                 && let Some(index) = anchor_index
             {
                 // The intro is one child regardless of how many metrics and tasks
@@ -547,6 +545,7 @@ impl Desktop {
             && n.status == "done"
             && !detail.is_empty()
             && detail.chars().count() <= 140;
+        let review_reply = session && identity.engine_review();
         if hook {
             if !detail.is_empty() && n.status != "failed" {
                 body = body
@@ -561,7 +560,9 @@ impl Desktop {
         } else {
             body = body
                 .child(heading(
-                    if show_summary {
+                    if show_summary && review_reply {
+                        "模型复核意见（以宿主回执为准）"
+                    } else if show_summary {
                         "本次返回"
                     } else {
                         "本次任务"
@@ -620,11 +621,16 @@ impl Desktop {
                 body = body.child(self.evidence_link("tool", j, "调用", nodes, facts, cx));
             }
         }
-        let hooks: Vec<_> = facts.children[i]
-            .iter()
-            .copied()
-            .filter(|&j| nodes[j].kind == "hook")
-            .collect();
+        // Include tool-triggered receipts from the card. The launching Hook is already above.
+        let hooks: Vec<_> = if session {
+            &lanes.hooks[i]
+        } else {
+            &facts.children[i]
+        }
+        .iter()
+        .copied()
+        .filter(|&j| nodes[j].kind == "hook" && facts.parent[i] != Some(j))
+        .collect();
         if !hooks.is_empty() {
             body = body.child(heading(format!("Hook 回执 · {} 项", hooks.len())));
             for j in hooks {
@@ -640,7 +646,14 @@ impl Desktop {
         }
         if !hook && !show_summary && n.status != "failed" && !n.detail.is_empty() {
             body = body
-                .child(heading("返回记录".into()))
+                .child(heading(
+                    if review_reply {
+                        "模型复核意见（以宿主回执为准）"
+                    } else {
+                        "返回记录"
+                    }
+                    .into(),
+                ))
                 .child(label(n.detail.clone(), 13., p.ink).flex_none())
         }
         if hook {
@@ -704,6 +717,11 @@ impl Desktop {
                 ("角色", n.role.as_str()),
                 ("会话", identity.session.as_str()),
                 ("事件", &identity.event),
+                ("触发事件", identity.trigger.as_deref().unwrap_or_default()),
+                (
+                    "来源会话",
+                    identity.trigger_session.as_deref().unwrap_or_default(),
+                ),
                 ("上级任务", identity.origin.as_str()),
                 ("处理器", &identity.handler),
                 ("工具调用", &identity.call),

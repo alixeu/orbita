@@ -17,6 +17,7 @@ pub struct TraceLink {
     pub hook: String,
     pub asynchronous: bool,
     pub review_stage: String,
+    pub review_result: Option<String>,
     pub status: String,
     pub attempt: usize,
     pub retry: bool,
@@ -109,6 +110,7 @@ struct Candidate {
     attempt: Option<Attempt>,
 }
 struct Attempt {
+    launch: usize,
     run: String,
     session: String,
     decision: Option<bool>,
@@ -151,6 +153,7 @@ impl Reviews {
         definition: &Value,
         reviewer: &str,
         dev: bool,
+        links: &mut [TraceLink],
     ) -> Option<(String, &'static str)> {
         if e.run_id.is_empty() || reviewer.is_empty() {
             return None;
@@ -253,6 +256,8 @@ impl Reviews {
                     return None;
                 }
                 c.attempt = Some(Attempt {
+                    // The current launch is appended immediately after observation.
+                    launch: links.len(),
                     run: run.clone(),
                     session: e.session.clone(),
                     decision: None,
@@ -296,6 +301,9 @@ impl Reviews {
                     (false, "revise") => "failed",
                     _ => return None,
                 };
+                // Only a matching effective decision and host verification can
+                // annotate this launch. A model reply cannot supply this result.
+                links[a.launch].review_result = Some(super::timeline::review_result(d));
                 Some((c.stage.key.clone(), status))
             }
             "candidate" if dev => {
@@ -664,7 +672,7 @@ fn append(db: &Db<'_>, task: &Task, child: bool, out: &mut Vec<TraceLink>) -> Re
             ..base
         };
         let review = reviews.entry(event.revision).or_default();
-        let binding = review.observe(&event, &d, definition, &reviewer, dev);
+        let binding = review.observe(&event, &d, definition, &reviewer, dev, out);
         // The verified launch already knows its candidate direction. A later
         // completed mailbox node is a receipt, not a second execution.
         if kind == "pi_session"

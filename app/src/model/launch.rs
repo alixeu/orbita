@@ -745,20 +745,19 @@ impl Model {
             let report = |snapshot| {
                 let _ = sender.try_send(snapshot);
             };
-            let run = if let Some(event) = retry {
-                match engine::retry(dir, &id, event, cancel, report) {
-                    Ok(run) => run,
-                    Err(error) => {
-                        let Ok(current) = engine::inspect(dir, &id) else {
-                            return Err(error);
-                        };
-                        return Ok(Update::Refreshed(Box::new(current), Some(error)));
-                    }
-                }
-            } else {
-                engine::drive(dir, &id, cancel, continuous, report)?
+            let result = match retry {
+                Some(event) => engine::retry(dir, &id, event, cancel, report),
+                None => engine::drive(dir, &id, cancel, continuous, report),
             };
-            Ok(Update::Run(Box::new(run)))
+            match result {
+                Ok(run) => Ok(Update::Run(Box::new(run))),
+                Err(error) => {
+                    let Ok(current) = engine::inspect(dir, &id) else {
+                        return Err(error);
+                    };
+                    Ok(Update::Refreshed(Box::new(current), Some(error)))
+                }
+            }
         })?;
         self.page = Page::Run;
         Ok(())

@@ -315,10 +315,11 @@ impl Desktop {
                     .unwrap_or_else(|| "…".into())
             ),
         ];
-        for (name, key) in [("模型", "model"), ("思考", "thinking")] {
-            if let Some(v) = data[key].as_str() {
-                lines.push(format!("{name} {v}"));
-            }
+        if let Some(model) = data["model"].as_str() {
+            lines.push(format!("模型 {model}"));
+        }
+        if let Some(level) = identity.thinking() {
+            lines.push(format!("思考强度 {level}"));
         }
         let metrics = identity.metrics();
         if !metrics.is_empty() {
@@ -326,24 +327,11 @@ impl Desktop {
         }
         let ended = self.model.run.as_ref().is_some_and(|r| r.terminal);
         if let Some((done, total)) = identity.plan_progress() {
-            lines.push(if ended {
-                "任务清单".into()
-            } else {
-                format!("任务清单 · {done}/{total}")
-            });
+            lines.push(format!("本次执行记录的计划 · {done}/{total}"));
         }
         for t in data["todos"].as_array().into_iter().flatten() {
             if let Some(text) = t["text"].as_str() {
-                let state = match t["status"].as_str() {
-                    Some("completed") if ended => "已完成",
-                    Some("completed") => "✓ 已完成",
-                    Some("in_progress") if ended => "未完成 · 运行终止时仍在进行",
-                    Some("in_progress") => "◉ 进行中",
-                    Some("pending") if ended => "未完成 · 运行终止时仍待办",
-                    Some("pending") => "○ 待办",
-                    _ if ended => "未完成 · 运行终止时状态未知",
-                    _ => "○ 状态未知",
-                };
+                let state = records::plan_state(t["status"].as_str(), ended);
                 lines.push(format!("{state}  {text}"));
             }
         }

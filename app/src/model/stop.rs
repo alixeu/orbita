@@ -72,7 +72,9 @@ pub(crate) struct Background {
     job: Option<BackgroundRound>,
     stop: Option<Pending>,
     receipt: Option<String>,
+    round_failure: Option<String>,
     terminal: bool,
+    refresh_pending: bool,
 }
 
 impl Background {
@@ -88,8 +90,13 @@ impl Background {
         self.target.same_project_task(target)
     }
 
+    fn settled(&self) -> bool {
+        // The scheduler can still be draining work for another root after a stop.
+        !self.active() || (self.terminal && self.receipt.is_some())
+    }
+
     pub(super) fn accepts_returned(&self, run: &Run) -> bool {
-        !self.active() && (!self.terminal || run.terminal || run.context.read_only)
+        self.settled() && (!self.terminal || run.terminal || run.context.read_only)
     }
 
     pub fn stoppable(&self) -> bool {
@@ -107,11 +114,11 @@ impl Background {
                 match result.context("后台执行中断").and_then(|r| r) {
                     Ok(Update::Run(run) | Update::Refreshed(run, None)) => snapshot = Some(*run),
                     Ok(Update::Refreshed(run, Some(error))) => {
-                        self.status = format!("执行失败 · {error:#}");
+                        self.round_failure = Some(format!("项目轮次失败 · {error:#}"));
                         snapshot = Some(*run);
                     }
-                    Err(error) => self.status = format!("执行失败 · {error:#}"),
-                    _ => self.status = "后台返回了意外结果".into(),
+                    Err(error) => self.round_failure = Some(format!("项目轮次失败 · {error:#}")),
+                    _ => self.round_failure = Some("后台返回了意外结果".into()),
                 }
             }
         }
@@ -145,7 +152,7 @@ impl Background {
         if let Some(run) = &snapshot {
             self.target.revision = run.context.revision;
             self.terminal = run.terminal || run.context.read_only;
-            if !self.status.starts_with("执行失败") {
+            if self.round_failure.is_none() {
                 let state = if run.action_failed() {
                     "执行失败"
                 } else if self.job.is_some() {
@@ -160,13 +167,34 @@ impl Background {
                 );
             }
         }
-        if self.stop.is_some() {
-            self.status = "停止中 · 正在核实进程退出".into();
-        } else if let Some(receipt) = &self.receipt {
-            self.status.clone_from(receipt);
+        // A stop receipt covers the selected task, not other work in this round.
+        let stop = if self.stop.is_some() {
+            Some("停止中 · 正在核实进程退出")
+        } else {
+            self.receipt.as_deref()
+        };
+        match (stop, self.round_failure.as_deref()) {
+            (Some(stop), Some(error)) => self.status = format!("{stop}\n{error}"),
+            (Some(message), None) | (None, Some(message)) => self.status = message.to_owned(),
+            (None, None) => {}
         }
         snapshot
     }
+}
+
+pub(super) fn can_replace(current: &Run, run: &Run) -> bool {
+    // A full page of hidden trace rows still advances the raw journal cursor.
+    let watermark = |snapshot: &Run| {
+        snapshot
+            .events
+            .last()
+            .map(|event| event.id)
+            .or(snapshot.older_events)
+    };
+    (!current.terminal || run.terminal)
+        && (current.phase != "cancelled" || run.phase == "cancelled")
+        && (!current.context.read_only || run.context.read_only)
+        && watermark(current) <= watermark(run)
 }
 
 fn load_return_anchor(
@@ -203,23 +231,39 @@ fn load_return_anchor(
 
 impl Model {
     pub(crate) fn close_agent(&mut self) -> Result<()> {
-        let anchor = self.run.as_ref().and_then(|run| {
-            let index = self
-                .tracking
-                .viewer
-                .as_ref()
-                .and_then(|viewer| match viewer.documents.last() {
-                    Some(super::tracking::Document::Event(index)) => Some(*index),
-                    _ => None,
-                })
-                .unwrap_or(self.event);
-            run.events
-                .get(index)
-                .map(|event| (event.revision, event.id))
-        });
+        use super::tracking::Document;
+        if let Some(index) = self.viewer().and_then(|viewer| {
+            viewer.documents.iter().rev().find_map(|doc| match doc {
+                Document::Event(i)
+                | Document::Decisions(i)
+                | Document::Files(i)
+                | Document::File(i, _) => Some(*i),
+                _ => None,
+            })
+        }) {
+            self.event = index;
+        }
         self.tracking.viewer = None;
         self.page = self.agent_origin;
-        if self.page != Page::Run || self.job.is_some() {
+        self.refresh_returned_run()
+    }
+
+    fn pending_return(&self) -> bool {
+        self.page == Page::Run
+            && self.run.as_ref().is_some_and(|run| {
+                self.background.iter().any(|entry| {
+                    entry.refresh_pending
+                        && entry.settled()
+                        && self
+                            .library
+                            .project()
+                            .is_some_and(|repo| entry.target.matches(repo, run))
+                })
+            })
+    }
+
+    fn refresh_returned_run(&mut self) -> Result<()> {
+        if self.page != Page::Run || self.job.is_some() || self.workflow_stop.is_some() {
             return Ok(());
         }
         let (Some(run), Some(repo)) = (self.run.as_ref(), self.library.project()) else {
@@ -233,8 +277,8 @@ impl Model {
         };
         let Some(background) = self
             .background
-            .iter()
-            .find(|entry| !entry.active() && entry.same_project_task(&target))
+            .iter_mut()
+            .find(|entry| entry.settled() && entry.same_project_task(&target))
         else {
             return Ok(());
         };
@@ -242,10 +286,17 @@ impl Model {
             self.notice = "任务身份已更改，请重新打开运行。".into();
             return Ok(());
         }
+        // Consume once, including on read failure. Explicit reopen can retry.
+        background.refresh_pending = false;
+        let anchor = run
+            .events
+            .get(self.event)
+            .map(|event| (event.revision, event.id));
+        let oldest = self.tracking.loaded_from.or(anchor);
         self.spawn("刷新运行状态", move |repo| {
             let mut run = engine::inspect(repo, &target.id)?;
             if target.matches(repo, &run)
-                && let Some((revision, event)) = anchor
+                && let Some((revision, event)) = oldest
                 && !run
                     .events
                     .iter()
@@ -263,10 +314,13 @@ impl Model {
     }
 
     pub fn active_work(&self) -> Option<&'static str> {
-        self.busy().or_else(|| {
-            (!self.finishing_rounds.is_empty() || self.background.iter().any(Background::active))
+        self.busy()
+            .or_else(|| self.pending_return().then_some("刷新运行状态"))
+            .or_else(|| {
+                (!self.finishing_rounds.is_empty()
+                    || self.background.iter().any(Background::active))
                 .then_some("仍有项目在后台运行")
-        })
+            })
     }
 
     pub fn project_running(&self) -> bool {
@@ -309,7 +363,9 @@ impl Model {
             }),
             stop: None,
             receipt: None,
+            round_failure: None,
             terminal: false,
+            refresh_pending: false,
         });
         Ok(())
     }
@@ -328,8 +384,7 @@ impl Model {
 
     pub(crate) fn poll_background(&mut self) -> Result<bool> {
         let mut changed = false;
-        // Only the scheduler's lifetime matters here. Its selected run snapshot
-        // can predate the stop, even when this is the final reply.
+        // Discard the pre-stop snapshot, but surface failures of the project round.
         if let Some((repo, reply)) =
             self.finishing_rounds
                 .iter()
@@ -341,29 +396,80 @@ impl Model {
             self.finishing_rounds.remove(&repo);
             reply
                 .context("后台执行中断")?
+                .and_then(|update| match update {
+                    Update::Refreshed(_, Some(error)) => Err(error),
+                    _ => Ok(()),
+                })
                 .with_context(|| format!("项目轮次失败 · {}", repo.display()))?;
             changed = true;
         }
         for entry in self.background.iter_mut().filter(|b| b.active()) {
             let stoppable = entry.stoppable();
             let status = entry.status.clone();
+            let settled = entry.settled();
             let snapshot = entry.poll();
             changed |= !entry.active() || stoppable != entry.stoppable() || status != entry.status;
-            if let Some(run) = snapshot
+            // A final reply can arrive behind a foreground read or while another
+            // page owns the event indices. Reinspect once that run is visible.
+            if !settled && entry.settled() {
+                entry.refresh_pending = true;
+            }
+            if let Some(mut run) = snapshot
                 && self.page == Page::Run
                 && self.job.is_none()
-                && self.library.project() == Some(entry.target.repo.as_path())
-                && self.run.as_ref().is_some_and(|old| {
-                    old.id == run.id
-                        && old.context.revision == run.context.revision
-                        && old.context.is_subtask == run.context.is_subtask
-                        && old != &run
-                })
+                && self.workflow_stop.is_none()
+                && let Some(repo) = self.library.project()
+                && entry.target.matches(repo, &run)
+                && let Some(old) = self
+                    .run
+                    .as_ref()
+                    .filter(|old| entry.target.matches(repo, old))
+                && can_replace(old, &run)
             {
-                self.event = run.events.len().saturating_sub(1);
-                self.run = Some(run);
-                changed = true;
+                entry.refresh_pending = false;
+                if old != &run {
+                    let anchor = old
+                        .events
+                        .get(self.event)
+                        .filter(|_| self.event + 1 < old.events.len());
+                    // Following the newest event is independent of how far back
+                    // the operator has paged through history.
+                    if let Some((_, first)) = self
+                        .tracking
+                        .loaded_from
+                        .or_else(|| anchor.map(|e| (e.revision, e.id)))
+                        && let Some(before) = run.older_events
+                        && first < before
+                    {
+                        // Keep previously loaded history only where the pages overlap.
+                        // A gap requires the normal paged read on return.
+                        if old.events.last().is_none_or(|last| last.id < before) {
+                            entry.refresh_pending = true;
+                            continue;
+                        }
+                        let prefix = old.events.iter().take_while(|e| e.id < before);
+                        run.events.splice(..0, prefix.cloned());
+                        run.older_events = old.older_events;
+                        engine::timeline::pair_intervals(&mut run.events);
+                        if old == &run {
+                            continue;
+                        }
+                    }
+                    self.event = anchor
+                        .and_then(|anchor| {
+                            run.events.iter().position(|event| {
+                                event.id == anchor.id && event.revision == anchor.revision
+                            })
+                        })
+                        .unwrap_or_else(|| run.events.len().saturating_sub(1));
+                    self.run = Some(run);
+                    changed = true;
+                }
             }
+        }
+        if self.pending_return() && self.job.is_none() && self.workflow_stop.is_none() {
+            self.refresh_returned_run()?;
+            changed = true;
         }
         Ok(changed)
     }

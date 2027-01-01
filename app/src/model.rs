@@ -1059,13 +1059,7 @@ impl Model {
                 else {
                     return Ok(true);
                 };
-                if !background.accepts_returned(&run)
-                    || (current.terminal && !run.terminal)
-                    || (current.phase == "cancelled" && run.phase != "cancelled")
-                    || (current.context.read_only && !run.context.read_only)
-                    || current.events.iter().map(|event| event.id).max()
-                        > run.events.iter().map(|event| event.id).max()
-                {
+                if !background.accepts_returned(&run) || !stop::can_replace(current, &run) {
                     return Ok(true);
                 }
                 let anchor = anchor

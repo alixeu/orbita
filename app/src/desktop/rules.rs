@@ -13,7 +13,7 @@ use orbita_app::engine::workflows::{Event, Hook};
 pub(super) use rules::{Group, groups, target};
 mod editor;
 mod trial;
-pub(super) use editor::fork_settings;
+pub(super) use editor::{fork_settings, thinking_label};
 
 #[derive(Default)]
 pub(super) struct Rules {

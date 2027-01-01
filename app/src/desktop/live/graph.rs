@@ -529,15 +529,21 @@ impl Desktop {
             let unit = z.max(0.8 / text_scale);
             let preferred = (12. * unit).min(14. * z / text_scale);
             let usage_room = (inner - if hooks.is_empty() { 0. } else { marker_side }).max(1.);
-            let usage_size = usage.as_ref().map_or(0., |text| {
-                preferred * (usage_room / measure(text, preferred).max(1.)).min(1.)
-            });
-            let show_usage = usage_size * text_scale >= 8.5;
-            let usage_height = if show_usage {
-                usage_size * text_scale * 1.45
-            } else {
-                0.
-            };
+            let usage = usage
+                .filter(|_| preferred * text_scale >= 8.5)
+                .map(|text| {
+                    fit_line(
+                        &text,
+                        usage_room,
+                        preferred,
+                        (8.5 / text_scale).min(preferred),
+                        measure,
+                    )
+                })
+                .filter(|(text, _)| !text.is_empty() && text != "…");
+            let usage_height = usage
+                .as_ref()
+                .map_or(0., |(_, size)| size * text_scale * 1.45);
             let capacity = (r.h - 2. * border - 8. * z - usage_height).max(z) / (1.45 * text_scale);
             let session = &facts.ids[i].session;
             let subtitle = format!("#{}", compact_id(session));
@@ -593,13 +599,13 @@ impl Desktop {
                 } else {
                     identity.into_any_element()
                 })
-                .when(show_usage, |s| {
+                .when_some(usage, |s, (usage, usage_size)| {
                     let line = row()
                         .w(px(usage_room))
                         .h(px(usage_height))
                         .justify_center()
                         .child(
-                            label(usage.unwrap(), usage_size, p.muted)
+                            label(usage, usage_size, p.muted)
                                 .text_center()
                                 .whitespace_nowrap(),
                         );

@@ -479,7 +479,9 @@ impl Desktop {
                     BODY,
                     p.muted,
                 ));
-            if run.can_advance
+            if run.can_advance && m.project_running() {
+                local = local.child(label("等待本项目后台轮次结束，再刷新状态。", 13., p.muted));
+            } else if run.can_advance
                 && m.busy().is_none()
                 && m.operations
                     .as_ref()

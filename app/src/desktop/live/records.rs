@@ -13,6 +13,8 @@ pub(super) struct Identity {
     receipt_number: String,
     pub event: String,
     pub handler: String,
+    pub target_name: Option<String>,
+    pub review_result: Option<String>,
     pub asynchronous: bool,
     pub origin: String,
     pub call: String,
@@ -27,6 +29,12 @@ impl Identity {
         self.execution
             .as_deref()
             .unwrap_or(&serde_json::Value::Null)
+    }
+
+    pub fn thinking(&self) -> Option<&str> {
+        self.execution()["thinking"]
+            .as_str()
+            .map(super::super::rules::thinking_label)
     }
 
     pub fn engine_review(&self) -> bool {
@@ -49,11 +57,13 @@ impl Identity {
     }
 
     pub fn progress_fraction(&self, n: &Node) -> Option<f32> {
-        if n.status == "done" {
-            return Some(1.);
-        }
-        self.plan_progress()
-            .map(|(done, total)| done as f32 / total as f32)
+        let (done, total) = self.plan_progress()?;
+        // Success fills the execution bar without rewriting the recorded checklist.
+        Some(if n.status == "done" {
+            1.
+        } else {
+            done as f32 / total as f32
+        })
     }
 
     pub fn card_metrics(&self) -> Option<(String, Option<String>)> {
@@ -156,6 +166,18 @@ impl Identity {
     }
 }
 
+pub(super) fn plan_state(status: Option<&str>, ended: bool) -> &'static str {
+    match (status, ended) {
+        (Some("completed"), true) => "已完成",
+        (Some("completed"), false) => "✓ 已完成",
+        (Some("in_progress"), true) => "未完成（结束时进行中）",
+        (Some("in_progress"), false) => "◉ 进行中",
+        (Some("pending"), true) => "未完成（结束时待办）",
+        (Some("pending"), false) => "○ 待办",
+        _ => "状态未知",
+    }
+}
+
 fn format_count(tokens: u64) -> String {
     if tokens >= 1000 {
         format!("{:.1}k", tokens as f64 / 1000.)
@@ -194,7 +216,12 @@ pub(super) struct Records {
     pub hook_events: HashMap<(i64, i64), usize>,
 }
 impl Records {
-    pub fn new(run: &Run, nodes: &[Node], final_reviewer: Option<&str>) -> Self {
+    pub fn new(
+        run: &Run,
+        nodes: &[Node],
+        workflow: Option<&orbita_app::engine::workflows::Workflow>,
+    ) -> Self {
+        let final_reviewer = workflow.and_then(|w| w.final_reviewer());
         let mut entries = HashMap::new();
         // Node.event grants access to the completed document. Resolve the stable
         // creation ID separately so a running session never needs that grant.
@@ -286,6 +313,7 @@ impl Records {
                         };
                     }
                     identity.review_stage = l.review_stage.clone();
+                    identity.review_result = l.review_result.clone();
                     identity.engine_record = l.record.is_some();
                 }
                 if n.kind == "agent" {
@@ -330,6 +358,12 @@ impl Records {
                 if let Some((_, Some(link))) = entries.get(&(run.id.as_str(), e.id)) {
                     out.ids[j].asynchronous |= link.asynchronous;
                 }
+            }
+            if let Some(target) = out.ids[j].handler.strip_prefix("agent:")
+                && let Some(role) = workflow.and_then(|w| w.roles.iter().find(|r| r.id == target))
+                && !role.name.is_empty()
+            {
+                out.ids[j].target_name = Some(role.name.clone());
             }
             let receipt = &out.ids[j];
             if receipt.receipt.is_empty() {
@@ -512,6 +546,8 @@ impl Records {
             self.parent[j].filter(|&i| nodes[i].kind == "agent" && !self.ids[i].session.is_empty())
         {
             lines.push(format!("来源 {}", session(i)));
+        } else if let Some(source) = &identity.trigger_session {
+            lines.push(format!("来源会话 {}", super::compact_id(source)));
         }
         for &i in &self.children[j] {
             if nodes[i].kind == "agent" && !self.ids[i].session.is_empty() {

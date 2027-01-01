@@ -536,30 +536,54 @@ fn event_title(kind: &str, data: &Value) -> Option<String> {
         return None;
     }
     let title = match kind {
-        "task_created" => "Task queued",
-        "workflow_handoff" => "Chat handoff",
-        "run_started" => "Round started",
+        "task_created" => "任务已入队",
+        "workflow_handoff" => "会话交接",
+        "run_started" => "本轮开始",
         "workflow_reply" => "主题回复",
-        "agent_reply" => "Agent reply",
-        "brainstorm_dispatch" => "Research delegated",
-        "brainstorm_review" => "Draft reviewed",
-        "work_step" if data["delivered"] == true => "Draft delivered",
-        "work_step" => "Research update",
-        "pi_session" => "Agent session started",
+        "workflow_hook" => "Hook 触发记录",
+        "workflow_hook_result" => "Hook 执行结果",
+        "workflow_hook_agent_started" => "Hook 角色已启动",
+        "workflow_hook_agent_settled" => "Hook 角色执行结束",
+        "workflow_hook_agent_fault" => "Hook 角色执行故障",
+        "workflow_hook_feedback" => "Hook 反馈",
+        "workflow_suggestion" => "工作流建议",
+        "agent_reply" => "角色回复",
+        "brainstorm_dispatch" => "已委派调研",
+        "brainstorm_review_pending" => "草稿等待复核",
+        "brainstorm_review" => "草稿复核记录",
+        "review_decision" => "复核决定",
+        "review_receipt" => "复核操作已记录",
+        "review_validated" => "复核材料已校验",
+        "workspace_bound" => "工作区已关联",
+        "brainstorm_candidate_staged" => "已暂存文档候选",
+        "brainstorm_candidate_validation" => "文档候选检查",
+        "workflow_engine_handoff" => "已交给宿主复核",
+        "workflow_ended" => "工作流已结束",
+        "workflow_stopped" => "工作流已停止",
+        "orch_node_created" => "已建立执行记录",
+        "orch_node_state" => "执行状态已更新",
+        "candidate_approved" => "候选已获批准",
+        "review_rejected" => "复核退回",
+        "action_failed" => "执行失败",
+        "work_step" if data["delivered"] == true => "草稿已交付",
+        "work_step" => "调研进展",
+        "pi_session" => "角色会话已启动",
         "pi_trace" => match data["type"].as_str()? {
-            "agent_start" => "Agent started",
-            "tool_execution_start" => "Tool started",
-            "tool_execution_end" if data["isError"] == true => "Tool failed",
-            "tool_execution_end" => "Tool finished",
-            "message_end" if data["message"]["stopReason"] == "error" => "Agent error",
+            "agent_start" => "角色开始执行",
+            "tool_execution_start" => "工具开始执行",
+            "tool_execution_end" if data["isError"] == true => "工具执行失败",
+            "tool_execution_end" => "工具执行完成",
+            "message_end" if data["message"]["stopReason"] == "error" => "角色执行出错",
             _ => return None,
         },
-        "todo_list_updated" => "Plan updated",
-        "decision_partial" => "Partial answer recorded",
-        "decision_parked" => "Waiting for input",
-        "decision_resumed" => "Workflow resumed",
-        "orch_message_sent" => "Message sent",
-        "workflow_result_returned" => "Result returned",
+        "todo_list_updated" => "计划已更新",
+        "decision_requested" => "请求答复",
+        "decision_answered" => "已记录答复",
+        "decision_partial" => "已记录部分答复",
+        "decision_parked" => "等待答复",
+        "decision_resumed" => "工作流已恢复",
+        "orch_message_sent" => "消息已发送",
+        "workflow_result_returned" => "成果已回传",
         _ => {
             let mut label = kind.replace('_', " ");
             if let Some(initial) = label.get_mut(..1) {
@@ -603,7 +627,50 @@ pub fn workflow_evidence(kind: &str, data: &Value) -> String {
     )
 }
 
+pub(super) fn review_result(data: &Value) -> String {
+    let direction = match data["direction"].as_str() {
+        Some("goal") => "目标复核",
+        Some("evidence") => "证据复核",
+        Some("delivery") => "交付物复核",
+        _ => "文档复核",
+    };
+    let verdict = if data["status"] == "verified" {
+        "通过"
+    } else {
+        "退修"
+    };
+    let mut lines = vec![format!("{direction} · {verdict}")];
+    for check in items(&data["checks"]) {
+        if let Some(path) = check["path"].as_str() {
+            lines.push(format!("检查文档　{path}"));
+        }
+        if let Some(quote) = check["quote"].as_str() {
+            lines.push(format!("核对原文　{quote}"));
+        }
+    }
+    for goal in items(&data["coverage"]) {
+        if let (Some(id), Some(evidence)) = (goal["goal_id"].as_str(), goal["evidence"].as_str()) {
+            lines.push(format!("复核员引用证据 · {id}　{evidence}"));
+        }
+    }
+    excerpt(&lines.join("\n"))
+}
+
 pub(super) fn event_detail(kind: &str, data: &Value) -> String {
+    if kind == "agent_reply"
+        && data["phase"] == "brainstorm_verify"
+        && let Some(text) = data["text"].as_str()
+        && let Ok(reply) = serde_json::from_str::<Value>(text)
+        && let (Some(passed), Some(feedback)) =
+            (reply["passed"].as_bool(), reply["feedback"].as_str())
+    {
+        let verdict = if passed {
+            "建议通过"
+        } else {
+            "建议退修"
+        };
+        return excerpt(&format!("复核员{verdict}\n{feedback}"));
+    }
     if kind == "workflow_reply" {
         return data["text"].as_str().unwrap_or_default().to_owned();
     }
@@ -637,7 +704,8 @@ pub(super) fn event_detail(kind: &str, data: &Value) -> String {
         first(&[&data["toolName"], &data["tool"]]),
         first(&[&receipt["handler"], &data["handler"]]),
         first(&[&receipt["state"], &data["state"], &data["status"]]),
-        first(&[&data["step"], &data["phase"], &data["loop_phase"]]),
+        first(&[&data["step"], &data["phase"], &data["loop_phase"]])
+            .map(super::details::phase_name),
         first(&[&data["model"], &data["loop_model"]]),
     ]
     .into_iter()
@@ -682,7 +750,13 @@ pub(super) fn event_detail(kind: &str, data: &Value) -> String {
     }
     for todo in items(&data["todos"]) {
         if let (Some(status), Some(text)) = (todo["status"].as_str(), todo["text"].as_str()) {
-            lines.push(format!("{status} · {text}"));
+            let state = match status {
+                "completed" => "已完成",
+                "in_progress" => "进行中",
+                "pending" => "待办",
+                other => other,
+            };
+            lines.push(format!("{state} · {text}"));
         }
     }
     evidence(data, &mut lines);
