@@ -529,11 +529,7 @@ impl Desktop {
                 .justify_center()
                 .p_4()
                 .child(enter(
-                    // Keep the form and its inputs on the main GPUI layer when
-                    // replacing the composited attachment popover.
                     sheet(p)
-                        .material(prism_ui::Material::Solid)
-                        .bg(p.overlay)
                         .w(px(560.))
                         .max_w_full()
                         .max_h(px(576.))

@@ -425,7 +425,10 @@ impl Desktop {
                 .position(self.work.info_anchor)
                 .snap_to_window_with_margin(px(10.))
                 .child(enter(
-                    sheet(p).w(px(396.)).max_h(px(490.)).child(info),
+                    named_sheet(p, "chat-info-frame")
+                        .w(px(396.))
+                        .max_h(px(490.))
+                        .child(info),
                     "chat-info-sheet",
                     Entrance::Popover,
                 )),

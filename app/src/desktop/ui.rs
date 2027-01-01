@@ -222,8 +222,12 @@ pub(crate) fn row_selection(p: Palette, selected: bool) -> Hsla {
     }
 }
 
+/// Keep centered dialogs and their controls on the same GPUI layer. A native
+/// backdrop can hide the entire form, including confirmation buttons.
 pub(crate) fn sheet(p: Palette) -> Surface {
     named_sheet(p, "sheet")
+        .material(Material::Solid)
+        .bg(p.overlay)
 }
 
 /// Keep scrolling on the inner list. Prism composites the surface's entire
