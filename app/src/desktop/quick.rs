@@ -78,7 +78,7 @@ impl Desktop {
         if matches!(self.quick.phase, Phase::Idle) {
             return;
         }
-        let current = self.quick_available()
+        let current = (self.quick_available() || self.work.composer_menu.is_some())
             && match &self.quick.phase {
                 Phase::Running(edit, _) | Phase::Preview(edit, _) | Phase::Applied(edit) => {
                     self.message_editor() == Some(&edit.editor)

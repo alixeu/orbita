@@ -1,11 +1,6 @@
 use super::*;
 use gpui::base::A11yDisabledExt;
-use gpui_component::{
-    Icon,
-    button::{Button, ButtonVariants},
-    menu::{DropdownMenu, PopupMenuItem},
-    tooltip::Tooltip,
-};
+use gpui_component::tooltip::Tooltip;
 use motion::{Entrance, enter};
 mod attachment;
 mod info;
@@ -567,8 +562,6 @@ impl Desktop {
             && !self.quick_pending()
             && !self.modal()
             && !self.model.value(Key::Message).trim().is_empty();
-        let (prediction_enabled, prediction_running, can_predict_draft) =
-            self.prediction_menu_state(cx);
         let prediction_hint = self.prediction_hint(cx);
         let model = self.chat_model();
         let model_label = self.composer_model_label();
@@ -587,7 +580,7 @@ impl Desktop {
             .px_2()
             .bg(transparent_black())
             .child(
-                label(model_label, CAPTION, p.ink)
+                label(model_label, BODY, p.ink)
                     .min_w_0()
                     .max_w(relative(1.))
                     .truncate(),
@@ -660,68 +653,17 @@ impl Desktop {
             "想问什么都可以。用回形针添加文件"
         };
         let message = self.field(Key::Message, placeholder, true, window, cx);
-        let add_attachment = std::rc::Rc::new(
-            cx.listener(|this, event, window, cx| this.attach_text(event, window, cx)),
-        );
-        let open_quick =
-            std::rc::Rc::new(cx.listener(|this, _, window, cx| this.open_quick_menu(window, cx)));
-        let open_prediction = std::rc::Rc::new(
-            cx.listener(|this, _, window, cx| this.open_prediction_settings(window, cx)),
-        );
-        let predict_draft = std::rc::Rc::new(
-            cx.listener(|this, _, window, cx| this.predict_current_draft(window, cx)),
-        );
-        let quick_disabled = self.model.busy().is_some() || self.quick_pending();
-        let attachment_disabled = self.model.busy().is_some();
-        let prediction_label = if prediction_enabled && prediction_running {
-            "输入预测 · 开 · 预测中".to_owned()
-        } else if prediction_enabled {
-            "输入预测 · 开".to_owned()
-        } else {
-            "输入预测 · 关".to_owned()
-        };
-        let attachment_button = Button::new("composer-actions")
-            .ghost()
-            .size(px(16. / 0.75))
-            .w(px(30.))
-            .h(px(30.))
-            .rounded(px(15.))
-            .icon(Icon::empty().path("icons/paperclip.svg").text_color(p.ink))
-            .accessibility_label("附件与输入处理")
-            .tooltip("附件与输入处理")
-            .dropdown_menu(move |menu, _, _| {
-                let attach = add_attachment.clone();
-                let menu = menu
-                    .item(
-                        PopupMenuItem::new("附加 UTF-8 文本文件 · 最大 128 KiB")
-                            .disabled(attachment_disabled)
-                            .on_click(move |event, window, cx| {
-                                attach(event, window, cx);
-                            }),
-                    )
-                    .item(PopupMenuItem::separator())
-                    .item({
-                        let open = open_quick.clone();
-                        PopupMenuItem::new("输入处理 · 改写与旁注")
-                            .disabled(quick_disabled)
-                            .on_click(move |event, window, cx| open(event, window, cx))
-                    })
-                    .item({
-                        let open = open_prediction.clone();
-                        PopupMenuItem::new(prediction_label.clone())
-                            .checked(prediction_enabled)
-                            .on_click(move |event, window, cx| open(event, window, cx))
-                    });
-                if can_predict_draft {
-                    let predict = predict_draft.clone();
-                    menu.item(
-                        PopupMenuItem::new("预测草稿")
-                            .on_click(move |event, window, cx| predict(event, window, cx)),
-                    )
-                } else {
-                    menu
-                }
-            });
+        let attachment_button = icon_button("composer-actions", "paperclip", p)
+            .size(px(32.))
+            .aria_label("附件与输入处理")
+            .aria_expanded(self.work.composer_menu.is_some())
+            .tooltip(|w, c| Tooltip::new("附件与输入处理").build(w, c))
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                let pos = event.position();
+                this.work.composer_menu = Some(point(pos.x - px(16.), pos.y - px(22.)));
+                window.focus(&this.popup, cx);
+                cx.notify();
+            }));
         let composer = col()
             .w_full()
             .min_w_0()
@@ -730,7 +672,7 @@ impl Desktop {
             .bg(p.card)
             .border_1()
             .border_color(p.line)
-            .gap(px(if starter { 6. } else { 4. }))
+            .gap(px(if starter { 4. } else { 3. }))
             .flex_none()
             .child(
                 col()
@@ -812,7 +754,7 @@ impl Desktop {
         });
         let mut project_status = row()
             .min_w_0()
-            .flex_none()
+            .flex_1()
             .items_center()
             .gap_1()
             .child(glyph("laptop", 13., p.muted))
@@ -821,10 +763,11 @@ impl Desktop {
             .child(glyph("folder", 13., p.muted));
         if let Some(name) = project_name {
             project_status = project_status.child(
-                label(name, CAPTION, p.muted)
+                label(name.clone(), CAPTION, p.muted)
+                    .id("composer-project-name")
                     .min_w_0()
-                    .max_w(relative(0.55))
-                    .truncate(),
+                    .truncate()
+                    .tooltip(move |w, c| Tooltip::new(name.clone()).build(w, c)),
             );
         } else {
             project_status = project_status.child(
@@ -845,24 +788,22 @@ impl Desktop {
         let footer = row()
             .w_full()
             .min_w_0()
-            .flex_wrap()
             .items_center()
-            .gap_2()
+            .px_2()
+            .pt_1()
+            .gap_3()
             .child(project_status)
             .when_some(branch, |footer, branch| {
-                footer.child(div().flex_1().min_w_0()).child(
+                footer.child(
                     row()
+                        .id("composer-branch")
+                        .max_w(relative(0.48))
                         .min_w_0()
-                        .flex_none()
                         .items_center()
                         .gap_1()
                         .child(glyph("git-branch", 13., p.muted))
-                        .child(
-                            label(branch, CAPTION, p.muted)
-                                .min_w_0()
-                                .max_w(relative(0.55))
-                                .truncate(),
-                        ),
+                        .child(label(branch.clone(), CAPTION, p.muted).min_w_0().truncate())
+                        .tooltip(move |w, c| Tooltip::new(branch.clone()).build(w, c)),
                 )
             });
         col()

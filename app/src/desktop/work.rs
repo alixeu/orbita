@@ -19,6 +19,7 @@ pub(super) struct Work {
     messages: ScrollHandle,
     first_message: usize,
     info_anchor: Point<Pixels>,
+    pub(super) composer_menu: Option<Point<Pixels>>,
     team_prompt: Option<String>,
     submission: Option<String>,
     last_turn: Option<(PathBuf, String, usize)>,

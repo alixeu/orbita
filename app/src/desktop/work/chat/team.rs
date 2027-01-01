@@ -23,11 +23,11 @@ fn welcome_faces() -> [usize; 5] {
 
 fn welcome_orbit(p: Palette) -> Div {
     const PORTRAITS: [(f32, f32, f32); 5] = [
-        (28., 27., 24.),
-        (69., 41., 30.),
-        (110., 23., 36.),
-        (151., 40., 30.),
-        (192., 22., 24.),
+        (28., 27., 27.),
+        (69., 41., 32.),
+        (110., 23., 40.),
+        (151., 40., 32.),
+        (192., 22., 27.),
     ];
     const NODES: [(f32, f32, f32); 5] = [
         (2., 36., 4.),
@@ -49,7 +49,7 @@ fn welcome_orbit(p: Palette) -> Div {
             main.cubic_bezier_to(at(168., 40.), at(179., 22.), at(192., 22.));
             main.line_to(at(218., 31.));
             if let Ok(path) = main.build() {
-                window.paint_path(path, p.accent.opacity(0.24));
+                window.paint_path(path, p.accent.opacity(0.38));
             }
 
             let mut upper = PathBuilder::stroke(px(0.9)).dash_array(&[px(2.), px(3.)]);

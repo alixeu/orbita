@@ -336,7 +336,8 @@ impl Desktop {
     }
 
     pub(super) fn modal(&self) -> bool {
-        self.model.conversation.model_picker.is_some()
+        self.work.composer_menu.is_some()
+            || self.model.conversation.model_picker.is_some()
             || self.prediction_form_open()
             || self.chat_info_open()
             || self.model.settings_open
@@ -474,6 +475,8 @@ impl Desktop {
                     cx,
                 );
             }
+        } else if self.work.composer_menu.is_some() {
+            self.close_composer_menu(window, cx);
         } else if self.prediction_form_open() {
             self.close_prediction_form(window, cx);
         } else if self.search.is_some() {
@@ -1136,6 +1139,11 @@ impl Render for Desktop {
         let sidebar = self.sidebar(window, cx);
         let overlay = if self.model.conversation.model_picker.is_some() {
             Some(("模型与思考强度", self.chat_model_overlay(window, cx)))
+        } else if let Some(anchor) = self.work.composer_menu {
+            Some((
+                "附件与输入处理",
+                self.composer_menu(anchor, cx).into_any_element(),
+            ))
         } else if let Some(form) = self.prediction_overlay(cx) {
             Some(("输入预测设置", form.into_any_element()))
         } else if self.chat_info_open() {

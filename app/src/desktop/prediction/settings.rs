@@ -131,7 +131,7 @@ impl Desktop {
         cx.notify();
     }
 
-    fn ensure_prediction_config(&mut self) {
+    pub(in crate::desktop) fn ensure_prediction_config(&mut self) {
         let root = self.model.library.root();
         if self.prediction.root.as_deref() == Some(root) {
             return;
@@ -147,20 +147,14 @@ impl Desktop {
         self.prediction = prediction;
     }
 
-    pub(in crate::desktop) fn prediction_menu_state(
-        &mut self,
-        cx: &Context<Self>,
-    ) -> (bool, bool, bool) {
-        self.ensure_prediction_config();
-        let enabled = self.prediction.config.enabled;
-        let running = self.prediction.request.is_some();
-        let can_run = !running
-            && self.can_predict()
+    pub(in crate::desktop) fn prediction_menu_state(&self, cx: &Context<Self>) -> (bool, bool) {
+        let can_run = self.prediction.request.is_none()
+            && self.prediction_available()
             && super::eligible(
                 self.model.value(super::Key::Message),
                 self.field_selection(super::Key::Message, cx),
             );
-        (enabled, running, can_run)
+        (self.prediction.config.enabled, can_run)
     }
 
     pub(in crate::desktop) fn open_prediction_settings(

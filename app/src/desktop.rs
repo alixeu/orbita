@@ -132,6 +132,7 @@ impl Desktop {
                 _ => None,
             },
         };
+        this.ensure_prediction_config();
         this.apply_theme(window, cx);
         this.schedule_tick(window, cx);
         this

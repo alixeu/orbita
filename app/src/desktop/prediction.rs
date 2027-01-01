@@ -94,10 +94,13 @@ impl Desktop {
     }
 
     fn can_predict(&self) -> bool {
+        !self.modal() && self.prediction_available()
+    }
+
+    fn prediction_available(&self) -> bool {
         !self.quick_pending()
             && !self.quick.menu_open()
             && self.prediction.config.enabled
-            && !self.modal()
             && self.model.page == Page::Chat
             && matches!(
                 self.model.conversation.view,

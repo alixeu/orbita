@@ -1,12 +1,104 @@
 use super::*;
 
 impl Desktop {
-    pub(super) fn attach_text(
+    pub(in crate::desktop) fn close_composer_menu(
         &mut self,
-        _: &ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.work.composer_menu = None;
+        if let Some(editor) = self.message_editor() {
+            window.focus(&editor.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::desktop) fn composer_menu(
+        &self,
+        anchor: Point<Pixels>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let p = self.palette;
+        let (enabled, can_predict) = self.prediction_menu_state(cx);
+        let idle = self.model.busy().is_none();
+        let item = |id: &'static str,
+                    icon: &'static str,
+                    title: &'static str,
+                    enabled: bool,
+                    action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            let row = menu_option(action_row(id), p)
+                .aria_label(title)
+                .gap_2()
+                .child(glyph(icon, 16., p.muted))
+                .child(label(title, BODY, p.ink));
+            if enabled {
+                row.on_click(cx.listener(move |this, _, w, c| {
+                    this.close_composer_menu(w, c);
+                    action(this, w, c);
+                }))
+            } else {
+                row.tab_stop(false).cursor_default().opacity(0.5)
+            }
+            .a11y_disabled(!enabled)
+        };
+        let menu = sheet(p)
+            .w(px(290.))
+            .p_1()
+            .child(item(
+                "attach-file",
+                "file-text",
+                "附加 UTF-8 文本文件 · 最大 128 KiB",
+                idle,
+                Self::attach_text,
+            ))
+            .child(item(
+                "quick-menu",
+                "pencil",
+                "输入处理 · 改写与旁注",
+                idle && !self.quick_pending(),
+                Self::open_quick_menu,
+            ))
+            .child(item(
+                "prediction-settings",
+                "settings",
+                if enabled {
+                    "输入预测 · 开"
+                } else {
+                    "输入预测 · 关"
+                },
+                true,
+                Self::open_prediction_settings,
+            ))
+            .when(can_predict, |menu| {
+                menu.child(item(
+                    "predict-draft",
+                    "sparkles",
+                    "预测当前草稿",
+                    true,
+                    Self::predict_current_draft,
+                ))
+            });
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .child(
+                div()
+                    .id("dismiss-composer-menu")
+                    .absolute()
+                    .inset_0()
+                    .on_click(cx.listener(|this, _, w, c| this.close_composer_menu(w, c))),
+            )
+            .child(
+                anchored()
+                    .anchor(Anchor::BottomLeft)
+                    .position(anchor)
+                    .snap_to_window_with_margin(px(10.))
+                    .child(menu),
+            )
+    }
+
+    fn attach_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.model.busy().is_some() {
             return;
         }
