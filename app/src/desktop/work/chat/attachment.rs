@@ -41,7 +41,7 @@ impl Desktop {
             }
             .a11y_disabled(!enabled)
         };
-        let menu = sheet(p)
+        let menu = named_sheet(p, "composer-menu-frame")
             .w(px(290.))
             .p_1()
             .child(item(

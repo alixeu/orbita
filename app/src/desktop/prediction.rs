@@ -61,10 +61,11 @@ fn tail(text: &str, max: usize) -> &str {
 }
 
 pub(super) fn eligible(text: &str, range: Option<Range<usize>>) -> bool {
-    range == Some(text.len()..text.len())
-        && text.len() <= 8192
-        && !text.trim().is_empty()
-        && !text.ends_with(['。', '！', '？', '\n'])
+    range == Some(text.len()..text.len()) && completable(text)
+}
+
+fn completable(text: &str) -> bool {
+    text.len() <= 8192 && !text.trim().is_empty() && !text.ends_with(['。', '！', '？', '\n'])
 }
 
 impl Desktop {

@@ -150,10 +150,9 @@ impl Desktop {
     pub(in crate::desktop) fn prediction_menu_state(&self, cx: &Context<Self>) -> (bool, bool) {
         let can_run = self.prediction.request.is_none()
             && self.prediction_available()
-            && super::eligible(
-                self.model.value(super::Key::Message),
-                self.field_selection(super::Key::Message, cx),
-            );
+            // Manual completion moves the caret to the end, including on restored drafts.
+            && super::completable(self.model.value(super::Key::Message))
+            && self.field_selection(super::Key::Message, cx).is_some_and(|range| range.is_empty());
         (self.prediction.config.enabled, can_run)
     }
 
@@ -530,7 +529,11 @@ impl Desktop {
                 .justify_center()
                 .p_4()
                 .child(enter(
+                    // Keep the form and its inputs on the main GPUI layer when
+                    // replacing the composited attachment popover.
                     sheet(p)
+                        .material(prism_ui::Material::Solid)
+                        .bg(p.overlay)
                         .w(px(560.))
                         .max_w_full()
                         .max_h(px(576.))

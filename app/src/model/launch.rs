@@ -759,6 +759,7 @@ impl Model {
                 }
             }
         })?;
+        self.retire_round_notice();
         self.page = Page::Run;
         Ok(())
     }

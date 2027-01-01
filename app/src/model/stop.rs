@@ -160,11 +160,16 @@ impl Background {
                 } else {
                     "本轮结束"
                 };
-                self.status = format!(
+                let status = format!(
                     "{state} · {} · {} 条事件",
                     engine::details::phase_name(&run.phase),
                     run.events.len()
                 );
+                if run.action_failed() && !self.active() && self.receipt.is_none() {
+                    self.round_failure = Some(status);
+                } else {
+                    self.status = status;
+                }
             }
         }
         // A stop receipt covers the selected task, not other work in this round.
@@ -338,6 +343,18 @@ impl Model {
             && !self.workflow_stopping()
             && self.round_target().is_some()
             && !self.project_running()
+    }
+
+    pub(super) fn retire_round_notice(&mut self) {
+        let (Some(repo), Some(run)) = (self.library.project(), self.run.as_ref()) else {
+            return;
+        };
+        self.background.retain(|entry| {
+            entry.active()
+                || entry.receipt.is_some()
+                || entry.round_failure.is_some()
+                || !entry.target.matches(repo, run)
+        });
     }
 
     pub fn park_round(&mut self) -> Result<()> {
