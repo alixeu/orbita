@@ -880,7 +880,48 @@ impl Runtime {
                 ensure!(prior.is_none(), "Unborn branch already exists.");
                 add.args(["--orphan", "-b", branch, "--"]).arg(&path);
             }
-            checked(run_git(&mut add, None)?, "add task worktree")?;
+            let result = run_git(&mut add, None)?;
+            if r.head.is_empty()
+                && result.status.code() == Some(129)
+                && result.stderr.starts_with(b"error: unknown option `orphan'")
+            {
+                // Older Git needs a commit to register a worktree, even without checkout.
+                // Keep the empty commit unreferenced so the first real commit has no parent.
+                let mut tree = git_command(&self.root, &["mktree"]);
+                let empty = checked(run_git(&mut tree, Some(b""))?, "create empty tree")?;
+                let tree = std::str::from_utf8(&empty.stdout)?.trim();
+                let seed = git_text(
+                    &self.root,
+                    &[
+                        "-c",
+                        "user.name=Orbita",
+                        "-c",
+                        "user.email=orbita@example.invalid",
+                        "commit-tree",
+                        tree,
+                        "-m",
+                        "Initialize detached worktree",
+                    ],
+                )?;
+                let mut detached = git_command(
+                    &self.root,
+                    &[
+                        "worktree",
+                        "add",
+                        "--lock",
+                        "--reason",
+                        &marker,
+                        "--detach",
+                        "--no-checkout",
+                        "--",
+                    ],
+                );
+                detached.arg(&path).arg(seed);
+                checked(run_git(&mut detached, None)?, "add detached task worktree")?;
+                git_bytes(&path, &["symbolic-ref", "HEAD", &reference])?;
+            } else {
+                checked(result, "add task worktree")?;
+            }
             r.restored = recover;
             if recover {
                 r.retention = "restoring".into();

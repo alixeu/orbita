@@ -9,6 +9,30 @@ prepare_pi() {
 }
 
 mode=${1:-test}
+progress() { :; }
+if [ -t 1 ] && [ -t 2 ] && { [ "$mode" = prepare ] || [ "$mode" = package ]; }; then
+    mkdir -p target/qa
+    log=$(mktemp "$PWD/target/qa/$mode.XXXXXX")
+    exec 3>&2 >"$log" 2>&1
+    progress() {
+        filled=$((20 * $1 / $2))
+        bar=$(printf '%*s' "$filled" '' | tr ' ' '#')
+        printf '\r[%-20s] %3d%%  %-30s' "$bar" "$((100 * $1 / $2))" "$3" >&3
+    }
+    finish() {
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            progress 1 1 '完成'
+            printf '\n' >&3
+            if [ "$mode" = package ]; then printf '%s\n' "$dmg" >&3; fi
+        else
+            printf '\n检查失败 (exit %s)\n' "$rc" >&3
+            tail -n 35 "$log" >&3
+        fi
+        printf '日志  %s\n' "$log" >&3
+    }
+    trap finish EXIT
+fi
 case $mode in
     core) exec cargo test --locked -p orbita --all-targets ;;
     test)
@@ -17,10 +41,14 @@ case $mode in
             exec cargo test --locked -p orbita --all-targets
         fi ;;
     prepare)
+        progress 0 2 '安装 Pi 依赖'
         prepare_pi
-        exec cargo test --locked -p orbita --no-run ;;
+        progress 1 2 '编译 Rust 测试'
+        cargo test --locked -p orbita --no-run
+        exit 0 ;;
     offline) ;;
     package|accept)
+        progress 0 8 '检查环境和依赖'
         if [ "$(uname -s)-$(uname -m)" != Darwin-arm64 ]; then
             echo 'Packaging requires Apple silicon and macOS.' >&2
             exit 1
@@ -128,13 +156,16 @@ if [ "$mode" != test ]; then
 fi
 
 if [ "$mode" != offline ]; then
+    progress 1 8 '编译桌面应用'
     cargo build --locked -p orbita-app --bin orbita-app
     report 'PASS desktop build'
+    progress 2 8 '运行核心测试'
     cargo test --locked -p orbita --all-targets -- --format pretty
     report 'PASS core tests'
 fi
 if [ "$mode" != test ]; then
     # Exercise each independent fixture even when an earlier one fails.
+    progress 3 8 '运行离线集成测试'
     status=0
     PATH="$modules/.bin:$PATH" node --test tests/*.cjs tests/codemode.mjs || status=1
     python3 -EsB tests/test_codemode_eval.py || status=1
@@ -213,6 +244,7 @@ verify_startup() (
 if [ "$mode" = package ] || [ "$mode" = accept ]; then
     unset ORBITA_BINARY
     verify_sources 'during verification'
+    progress 4 8 '构建应用和磁盘映像'
     sh app/package.sh
     target=${CARGO_TARGET_DIR:-"$PWD/target"}
     output=${ORBITA_OUTPUT_DIR:-"$target/macos"}
@@ -220,6 +252,7 @@ if [ "$mode" = package ] || [ "$mode" = accept ]; then
     dmg="$output/orbita.dmg"
     bin="$app/Contents/MacOS/orbita-app"
     release="$target/release/orbita-app"
+    progress 5 8 '验证签名和产物'
     for file in "$release" "$bin" "$dmg"; do
         if [ ! -f "$file" ] || [ ! -s "$file" ]; then
             echo "Missing or empty artifact: $file" >&2
@@ -243,7 +276,9 @@ if [ "$mode" = package ] || [ "$mode" = accept ]; then
         codesign --verify --strict -R='identifier "dev.orbita.desktop"' "$copies/verify.app"
         cmp "$signed" "$bin"
     )
+    progress 6 8 '验证应用启动'
     verify_startup
+    progress 7 8 '验证安装和启动'
     verify_install "$dmg"
     verify_sources 'during packaging'
     report "PASS packaged executable matches independently signed Cargo release: $bin"

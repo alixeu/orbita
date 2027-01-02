@@ -390,10 +390,8 @@ fn subdirectory_ignores_unrelated_ancestors_and_linked_checkouts() -> Result<()>
     crate::test_support::init_repo(&root)?;
     crate::test_support::init_repo(&nested)?;
     assert!(settings(&sub)?.is_none()); // Nested checkout has no config.
-    crate::workspace::git_text(
-        &root,
-        &["worktree", "add", "--orphan", "-b", "linked", "linked"],
-    )?;
+    crate::workspace::git_text(&root, &["commit", "--allow-empty", "-qm", "baseline"])?;
+    crate::workspace::git_text(&root, &["worktree", "add", "-b", "linked", "linked"])?;
     let linked = root.join("linked");
     fs::copy(root.join(".loop.toml"), linked.join(".loop.toml"))?;
     fs::create_dir(linked.join("src"))?;
