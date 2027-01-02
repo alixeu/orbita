@@ -75,29 +75,41 @@ struct Sample {
 
 #[cfg(target_os = "macos")]
 fn available_memory() -> Option<i64> {
-    use std::{mem::MaybeUninit, sync::OnceLock};
+    use std::sync::OnceLock;
     // Keep one process-wide send right, not one Mach port per scheduler tick.
     static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
     #[allow(deprecated)] // libc exposes the native Mach API used by host_statistics64.
     let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
-    let mut stats = MaybeUninit::<libc::vm_statistics64>::uninit();
+    // SAFETY: vm_statistics64 contains integer counters. Older kernels fill only a prefix.
+    let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = libc::HOST_VM_INFO64_COUNT;
     // SAFETY: HOST_VM_INFO64 writes at most `count` integer_t values to this buffer.
     let result = unsafe {
         libc::host_statistics64(
             host,
             libc::HOST_VM_INFO64,
-            stats.as_mut_ptr().cast(),
+            std::ptr::addr_of_mut!(stats).cast(),
             &mut count,
         )
     };
-    if result != libc::KERN_SUCCESS || count != libc::HOST_VM_INFO64_COUNT {
+    if result != libc::KERN_SUCCESS {
         return None;
     }
-    let stats = unsafe { stats.assume_init() };
+    let pages = available_pages(&stats, count)?;
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    (size > 0)
-        .then(|| (i64::from(stats.free_count) + i64::from(stats.inactive_count)) * size / (1 << 20))
+    (size > 0).then(|| pages * size / (1 << 20))
+}
+
+#[cfg(target_os = "macos")]
+fn available_pages(
+    stats: &libc::vm_statistics64,
+    count: libc::mach_msg_type_number_t,
+) -> Option<i64> {
+    // Mach reports integer_t units. Only the prefix through inactive_count is needed.
+    const REQUIRED_BYTES: usize =
+        std::mem::offset_of!(libc::vm_statistics64, inactive_count) + size_of::<libc::natural_t>();
+    (count as usize >= REQUIRED_BYTES.div_ceil(size_of::<libc::integer_t>()))
+        .then(|| i64::from(stats.free_count) + i64::from(stats.inactive_count))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -379,6 +391,22 @@ impl Db<'_> {
 mod tests {
     use super::*;
     use crate::settings::spec_from_text;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn memory_sample_requires_only_through_inactive_count() {
+        // SAFETY: all fields are integer counters.
+        let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+        stats.free_count = 7;
+        stats.inactive_count = 11;
+        assert_eq!(
+            available_pages(&stats, libc::HOST_VM_INFO64_COUNT),
+            Some(18)
+        );
+        assert_eq!(available_pages(&stats, 38), Some(18));
+        assert_eq!(available_pages(&stats, 3), Some(18));
+        assert_eq!(available_pages(&stats, 2), None);
+    }
 
     fn project(root: &Path, name: &str) -> Result<Runtime> {
         let repo = root.join(name);
