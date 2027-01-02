@@ -66,7 +66,7 @@ impl Identity {
         })
     }
 
-    pub fn card_metrics(&self) -> Option<(String, Option<String>)> {
+    pub fn card_metrics(&self, print: bool) -> Option<(String, Option<String>)> {
         if self.session.is_empty() {
             return None;
         }
@@ -78,28 +78,37 @@ impl Identity {
             return Some(("用量未上报".into(), None));
         }
         let partial = data["partial"] == true;
-        let tokens = match data["tokens"].as_u64() {
-            Some(tokens) if !partial || tokens > 0 => {
-                let tokens = format_count(tokens);
+        let tokens = data["tokens"]
+            .as_u64()
+            .filter(|&t| !partial || t > 0)
+            .map(|t| {
+                let count = format_count(t);
                 if partial {
-                    format!("已报 {tokens} tok")
+                    format!("已报 {count} tok")
                 } else {
-                    format!("{tokens} tok")
+                    format!("{count} tok")
                 }
-            }
-            _ => "Token —".into(),
-        };
+            });
         let cache = data["cache_hit_rate"]
             .as_f64()
-            .map(|rate| format!("缓存 {:.0}%", rate * 100.))
-            .unwrap_or_else(|| "缓存 —".into());
-        let context = if let Some(fraction) = self.context_fraction() {
-            format!("上下文 {:.0}%", 100. * fraction)
-        } else if let Some(used) = data["context_tokens"].as_u64() {
-            format!("上下文 {}", format_count(used))
-        } else {
-            "上下文 —".into()
-        };
+            .map(|rate| format!("缓存 {:.0}%", rate * 100.));
+        let context = self
+            .context_fraction()
+            .map(|f| format!("上下文 {:.0}%", 100. * f))
+            .or_else(|| {
+                data["context_tokens"]
+                    .as_u64()
+                    .map(|used| format!("上下文 {}", format_count(used)))
+            });
+        if print {
+            let mut values = [tokens, cache, context].into_iter().flatten();
+            let first = values.next().unwrap_or_else(|| "用量未上报".into());
+            let rest = values.collect::<Vec<_>>().join(" · ");
+            return Some((first, (!rest.is_empty()).then_some(rest)));
+        }
+        let tokens = tokens.unwrap_or_else(|| "Token —".into());
+        let cache = cache.unwrap_or_else(|| "缓存 —".into());
+        let context = context.unwrap_or_else(|| "上下文 —".into());
         Some((tokens, Some(format!("{cache} · {context}"))))
     }
 

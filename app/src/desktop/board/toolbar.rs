@@ -78,7 +78,11 @@ impl Desktop {
                     .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(title).build(w, cx))
             };
             views = views.child(action(
-                tab.aria_selected(selected).bg(row_selection(p, selected)),
+                tab.aria_selected(selected)
+                    .bg(row_selection(p, selected))
+                    .when(p.experimental && selected, |s| {
+                        s.bg(p.accent_fill).font_weight(FontWeight::BLACK).italic()
+                    }),
                 command,
                 cx,
             ));
@@ -279,7 +283,9 @@ pub(super) fn foot(b: &Board, scene: &Scene, width: f32, p: Palette, cx: &Contex
                 if width < 625. {
                     control("board-overview", "network", title, p)
                 } else {
-                    tool("board-overview", "network", title, p)
+                    tool("board-overview", "network", title, p).when(p.experimental, |s| {
+                        s.bg(p.card).rounded_none().border_b_2().border_color(p.ok)
+                    })
                 }
             }
             .on_click(cx.listener(|s, _, _, cx| {
@@ -287,11 +293,11 @@ pub(super) fn foot(b: &Board, scene: &Scene, width: f32, p: Palette, cx: &Contex
                 cx.notify();
             })),
         )
-        .when(!b.offsets.is_empty(), |el| {
+        .when(!b.offsets[usize::from(p.experimental)].is_empty(), |el| {
             el.child(
                 control("board-reset", "rotate-cw", "重置布局", p).on_click(cx.listener(
                     |s, _, _, cx| {
-                        s.board.offsets.clear();
+                        s.board.offsets[usize::from(s.palette.experimental)].clear();
                         s.board.fit();
                         cx.notify();
                     },
@@ -302,6 +308,9 @@ pub(super) fn foot(b: &Board, scene: &Scene, width: f32, p: Palette, cx: &Contex
         .child(zoom("board-less", "minus", "缩小", 1. / 1.2))
         .child(
             label(format!("{:.0}%", b.camera.zoom * 100.), BODY, p.ink)
+                .when(p.experimental, |s| {
+                    s.text_color(p.ok).font_weight(FontWeight::BLACK)
+                })
                 .w(px(42.))
                 .text_center()
                 .flex_none(),
@@ -334,25 +343,32 @@ pub(super) fn hook_details(
             .gap_2()
             .px_1()
             .py_1()
-            .rounded(px(CONTROL_RADIUS))
+            .when(!p.experimental, |s| s.rounded(px(CONTROL_RADIUS)))
             .flex_none();
         if let Some(id) = role {
             let id = id.to_owned();
-            step = step
-                .child(avatar(d.face(&id), 26.))
-                .child(
-                    label(d.label(&id).to_owned(), BODY, p.ink)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .min_w_0(),
-                )
-                .cursor_pointer()
-                .tab_index(0)
-                .focus_visible(move |s| s.bg(p.selected))
-                .hover(move |s| s.bg(p.hover))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.board.focus_role(id.clone());
-                    cx.notify();
-                }));
+            step = if p.experimental {
+                menu_option(step, p)
+                    .rounded_none()
+                    .px_1()
+                    .min_h_0()
+                    .aria_label(format!("定位角色 {}", d.label(&id)))
+            } else {
+                step.cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(move |s| s.bg(p.selected))
+                    .hover(move |s| s.bg(p.hover))
+            }
+            .child(avatar(d.face(&id), 26.))
+            .child(
+                label(d.label(&id).to_owned(), BODY, p.ink)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .min_w_0(),
+            )
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.board.focus_role(id.clone());
+                cx.notify();
+            }));
         } else {
             step = step.child(heading("整个工作流"));
         }
@@ -452,6 +468,13 @@ pub(super) fn hook_details(
                                 .child(
                                     label(g.name.clone(), 16., p.ink)
                                         .font_weight(FontWeight::SEMIBOLD)
+                                        .when(p.experimental, |s| {
+                                            s.italic()
+                                                .font_weight(FontWeight::BLACK)
+                                                .bg(p.accent_fill)
+                                                .px_2()
+                                                .py_1()
+                                        })
                                         .min_w_0()
                                         .flex_1(),
                                 )

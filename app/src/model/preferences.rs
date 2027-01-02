@@ -12,13 +12,18 @@ pub enum Preference {
     Sidebar,
     Text,
     Suggestions,
+    Experimental,
+    ExperimentalRail,
+    /// Stored in the order Roles, Tools, Hooks, Teams, Workflows.
+    ExperimentalTab,
 }
 
 impl Preference {
     fn count(self) -> usize {
         match self {
             Self::Glass | Self::Sidebar | Self::Text => 3,
-            Self::Suggestions => 2,
+            Self::Suggestions | Self::Experimental | Self::ExperimentalRail => 2,
+            Self::ExperimentalTab => 5,
         }
     }
 }
@@ -29,6 +34,9 @@ pub(super) struct State {
     sidebar: usize,
     text: usize,
     suggestions: usize,
+    experimental: usize,
+    experimental_rail: usize,
+    experimental_tab: usize,
 }
 
 impl State {
@@ -50,6 +58,9 @@ impl State {
             sidebar: index("sidebar", Preference::Sidebar, 1),
             text: index("text", Preference::Text, 1),
             suggestions: index("suggestions", Preference::Suggestions, 0),
+            experimental: index("experimental", Preference::Experimental, 0),
+            experimental_rail: index("experimental_rail", Preference::ExperimentalRail, 0),
+            experimental_tab: index("experimental_tab", Preference::ExperimentalTab, 0),
         }
     }
 
@@ -68,6 +79,9 @@ impl State {
             Preference::Sidebar => self.sidebar,
             Preference::Text => self.text,
             Preference::Suggestions => self.suggestions,
+            Preference::Experimental => self.experimental,
+            Preference::ExperimentalRail => self.experimental_rail,
+            Preference::ExperimentalTab => self.experimental_tab,
         }
     }
 }
@@ -77,14 +91,20 @@ impl Model {
         self.preferences.get(key)
     }
 
-    pub(super) fn set_preference(&mut self, key: Preference, index: usize) -> Result<()> {
+    pub fn set_preference(&mut self, key: Preference, index: usize) -> Result<()> {
         ensure!(index < key.count(), "Invalid preference index for {key:?}");
+        if self.preference(key) == index {
+            return Ok(());
+        }
         let mut next = self.preferences;
         match key {
             Preference::Glass => next.glass = index,
             Preference::Sidebar => next.sidebar = index,
             Preference::Text => next.text = index,
             Preference::Suggestions => next.suggestions = index,
+            Preference::Experimental => next.experimental = index,
+            Preference::ExperimentalRail => next.experimental_rail = index,
+            Preference::ExperimentalTab => next.experimental_tab = index,
         }
         next.save(self.library.root())?;
         if self.preferences.suggestions != next.suggestions {

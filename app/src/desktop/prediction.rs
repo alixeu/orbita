@@ -281,15 +281,23 @@ impl Desktop {
             state.bounds_for_range(end..end, Bounds::default(), window, cx)
         })?;
         Some(
-            super::ui::label(suffix, super::ui::BODY, self.palette.muted.opacity(0.72))
-                .absolute()
-                .top(caret.origin.y + px(super::input::PAD_Y))
-                .left(caret.origin.x + px(super::input::PAD_X))
-                .right(px(super::input::PAD_X))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .line_height(caret.size.height)
-                .font_family("PingFang SC"),
+            super::ui::label(
+                suffix,
+                super::ui::BODY,
+                if self.palette.experimental {
+                    self.palette.ok
+                } else {
+                    self.palette.muted.opacity(0.72)
+                },
+            )
+            .absolute()
+            .top(caret.origin.y + px(super::input::PAD_Y))
+            .left(caret.origin.x + px(super::input::PAD_X))
+            .right(px(super::input::PAD_X))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .line_height(caret.size.height)
+            .font_family("PingFang SC"),
         )
     }
 }

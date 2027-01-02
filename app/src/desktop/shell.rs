@@ -1,3 +1,5 @@
+mod art;
+mod sessions;
 use super::{Desktop, ui::*};
 use crate::model::{
     Action, Model, Page, conversation, editing,
@@ -5,6 +7,7 @@ use crate::model::{
     studio::{Command as Studio, Dialog, View, inspector, prose, rules},
     tracking,
 };
+use art::Sleeve;
 use gpui::{base::StyledExt as _, prelude::*, *};
 use gpui_component::{FocusTrapElement, input};
 use std::{cell::Cell, rc::Rc};
@@ -25,6 +28,7 @@ struct PanelFrame {
 #[derive(Default)]
 pub(super) struct Shell {
     previous_focus: Option<WeakFocusHandle>,
+    sessions: bool,
     result: usize,
     results_scroll: ScrollHandle,
     sidebar: Option<Animated>,
@@ -70,7 +74,7 @@ pub(super) fn search_field(
         .w_full()
         .min_h(px(30.))
         .px(px(10.))
-        .rounded(px(FIELD_RADIUS))
+        .rounded(px(if p.experimental { 0. } else { FIELD_RADIUS }))
         .bg(p.well)
         .border_color(p.line)
 }
@@ -168,6 +172,26 @@ fn search_results(desktop: &Desktop, query: &str) -> Vec<(&'static str, String, 
     let model = &desktop.model;
     let query = query.trim().to_lowercase();
     let empty = query.is_empty();
+    if desktop.session_index_open() {
+        return model
+            .library
+            .recent()
+            .iter()
+            .filter_map(|id| {
+                let title = desktop.chat_row_title(id);
+                (empty
+                    || title.to_lowercase().contains(&query)
+                    || id.to_lowercase().contains(&query))
+                .then(|| {
+                    (
+                        "message-circle",
+                        title,
+                        Action::Conversation(conversation::Command::Open(id.clone())),
+                    )
+                })
+            })
+            .collect();
+    }
     let mut found = Vec::new();
     let mut add = |icon: &'static str, name: String, action| {
         if empty || name.to_lowercase().contains(&query) {
@@ -420,6 +444,10 @@ impl Desktop {
     }
 
     pub(super) fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_search(false, window, cx);
+    }
+
+    fn open_search(&mut self, sessions: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.search.is_some() {
             self.close_menu(window, cx);
             return;
@@ -428,10 +456,15 @@ impl Desktop {
             return;
         }
         self.shell.previous_focus = window.focused(cx).map(|focus| focus.downgrade());
+        self.shell.sessions = sessions;
         self.shell.result = 0;
         self.shell.results_scroll = ScrollHandle::new();
         let state = cx.new(|c| {
-            input::InputState::new(window, c).placeholder("搜索工作流、角色、主题、会话或页面")
+            input::InputState::new(window, c).placeholder(if sessions {
+                "搜索会话标题或 ID"
+            } else {
+                "搜索工作流、角色、主题、会话或页面"
+            })
         });
         cx.subscribe_in(
             &state,
@@ -514,11 +547,109 @@ impl Desktop {
     }
     #[cfg(debug_assertions)]
     fn toggle_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.preference(Preference::Experimental) == 1 {
+            return;
+        }
         self.appearance = Some(!self.palette.dark);
         self.apply_theme(window, cx);
     }
 
+    fn strip_height(&self) -> f32 {
+        if self.palette.experimental { 60. } else { 0. }
+    }
+
+    fn strip(&self, window: &mut Window, cx: &Context<Self>) -> Stateful<Div> {
+        use super::collection::Tab;
+        let p = self.palette;
+        let page = self.model.page;
+        let shelf = page == Page::Library && self.collection.tab != Tab::Workflows;
+        let section = match page {
+            Page::Decision => self.model.form.as_ref().map_or(page, |form| form.source),
+            _ => page,
+        };
+        let chat = section == Page::Chat;
+        let workflow = matches!(
+            section,
+            Page::Studio | Page::Blank | Page::Preview | Page::Pick | Page::Launch
+        ) || (section == Page::Library && !shelf);
+        let records = !chat && !workflow && !shelf;
+        let narrow = self.content_width(window) < 1160.;
+        let index = if chat {
+            0
+        } else if workflow {
+            1
+        } else if shelf {
+            2
+        } else {
+            3
+        };
+        let progress = motion::accent(("workspace-tab", index as usize), 235, window, cx);
+        let tab =
+            |id, title, number, active| art::tab(id, title, number, active, narrow, progress, p);
+        let inset = if window.is_fullscreen() {
+            12.
+        } else {
+            (90. - self.sidebar_width(window)).max(12.)
+        };
+        self.title_region("workspace-strip", self.strip_height(), cx)
+            .relative()
+            .bg(p.panel)
+            .pl(px(inset))
+            .pr_4()
+            .pb_1()
+            .gap(px(if narrow { 3. } else { 6. }))
+            .child(ink::banner())
+            .child(ink::rule())
+            .when(self.content_width(window) >= 990., |s| {
+                s.child(super::sidebar::masthead())
+            })
+            .child(
+                self.sidebar_toggle(cx)
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.ink),
+            )
+            .child(div().flex_1())
+            .child(
+                tab("strip-chat", "会话", "01", chat)
+                    .on_click(cx.listener(|this, _, w, c| this.return_to_messages(w, c))),
+            )
+            .child(
+                tab("strip-workflows", "工作流", "02", workflow)
+                    .on_click(Desktop::on_click(cx, Action::Go(Page::Library))),
+            )
+            .child(
+                tab("strip-shelf", "协作库", "03", shelf)
+                    .on_click(Desktop::on_click(cx, Action::Collection)),
+            )
+            .child(
+                tab("strip-history", "记录", "04", records)
+                    .aria_label("运行历史")
+                    .tooltip(|w, c| gpui_component::tooltip::Tooltip::new("运行历史").build(w, c))
+                    .on_click(cx.listener(|this, _, w, c| this.sidebar_history(false, w, c))),
+            )
+            .child(div().flex_1())
+            .child(self.session_switch(cx))
+            .child(
+                icon_button("strip-new", "square-pen", p)
+                    .aria_label("新建会话")
+                    .tooltip(|w, c| {
+                        gpui_component::tooltip::Tooltip::new("新建会话  ⌘N").build(w, c)
+                    })
+                    .on_click(Desktop::on_click(cx, Action::NewChat)),
+            )
+            .child(
+                icon_button("strip-settings", "settings", p)
+                    .aria_label("设置")
+                    .tooltip(|w, c| gpui_component::tooltip::Tooltip::new("设置  ⌘,").build(w, c))
+                    .on_click(cx.listener(|s, _, w, c| s.toggle_settings(w, c))),
+            )
+    }
+
     pub(super) fn header_height(&self, window: &Window) -> f32 {
+        if self.palette.experimental {
+            return 42.;
+        }
         if self.content_width(window) < 900. || window.viewport_size().height < px(760.) {
             50.
         } else {
@@ -527,7 +658,7 @@ impl Desktop {
     }
 
     pub(super) fn content_height(&self, window: &Window) -> f32 {
-        let height = f32::from(window.viewport_size().height);
+        let height = f32::from(window.viewport_size().height) - self.strip_height();
         if self.live_header() {
             height
         } else {
@@ -647,22 +778,45 @@ impl Desktop {
         let left = row()
             .flex_1()
             .min_w_0()
-            .pl(px(if window.is_fullscreen() {
+            .pl(px(if p.experimental || window.is_fullscreen() {
                 12.
             } else {
                 (90. - self.sidebar_width(window)).max(12.)
             }))
             .pr_3()
             .gap_1()
-            .when(self.sidebar_width(window) < 116., |el| {
+            .when(!p.experimental && self.sidebar_width(window) < 116., |el| {
                 el.child(super::sidebar::orbita_logo())
                     .child(self.sidebar_toggle(cx))
-            });
+            })
+            .when(
+                p.experimental && (!design || self.content_width(window) > 950.),
+                |el| {
+                    let chapter = match m.page {
+                        Page::Chat
+                            if matches!(m.conversation.view, conversation::View::Team { .. }) =>
+                        {
+                            "TEAM"
+                        }
+                        Page::Chat => "CHAT",
+                        Page::Studio | Page::Blank => "STUDIO",
+                        Page::Library | Page::Pick => "LIBRARY",
+                        Page::Preview => "PREVIEW",
+                        Page::Run | Page::Launch => "RUN",
+                        Page::History | Page::Activity => "LOG",
+                        Page::Review => "REVIEW",
+                        Page::Decision => "DECIDE",
+                        Page::Details | Page::Agent => "DETAILS",
+                        Page::Controls => "CONTROL",
+                    };
+                    el.child(ink::chapter(chapter, p).mr_2())
+                },
+            );
         let menu = action_row("workspace-menu")
             .role(Role::Button)
             .tab_index(0)
             .aria_label("搜索与导航")
-            .aria_expanded(self.search.is_some())
+            .aria_expanded(self.search.is_some() && !self.session_index_open())
             .aria_description(title.clone())
             .when(chat, |s| s.max_w(px(196.)))
             .tooltip(move |w, c| {
@@ -670,12 +824,22 @@ impl Desktop {
             })
             .cursor_pointer()
             .gap(px(6.))
-            .rounded(px(CONTROL_RADIUS))
+            .when(p.experimental, |s| {
+                menu_option(s, p)
+                    .w_auto()
+                    .flex_shrink_1()
+                    .min_h(px(30.))
+                    .border_b_2()
+                    .border_color(p.accent_fill)
+            })
+            .when(!p.experimental, |s| {
+                s.rounded(px(CONTROL_RADIUS))
+                    .hover(move |s| s.bg(p.hover))
+                    .focus_visible(move |s| s.bg(p.selected))
+            })
             .h(px(30.))
             .min_w_0()
             .px_2()
-            .hover(move |s| s.bg(p.hover))
-            .focus_visible(move |s| s.bg(p.selected))
             .child(glyph(if chat { "search" } else { icon }, 16., p.muted))
             .child(
                 label(
@@ -771,6 +935,9 @@ impl Desktop {
             );
         }
         self.title_region("titlebar", self.header_height(window), cx)
+            .when(p.experimental, |s| {
+                s.bg(p.panel).border_b_2().border_color(p.ink)
+            })
             .child(left)
             .child(right)
             .into_any_element()
@@ -778,6 +945,12 @@ impl Desktop {
 
     fn activate_result(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         // Resuming can resend a turn. Opening a recent chat must never do so.
+        if self.session_index_open()
+            && let Action::Conversation(conversation::Command::Open(id)) = &action
+            && !self.model.library.recent().contains(id)
+        {
+            return;
+        }
         if let Action::Resume(id) = action {
             if let Some(project) = self.model.library.project().map(ToOwned::to_owned) {
                 self.close_menu(window, cx);
@@ -824,24 +997,57 @@ impl Desktop {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.shell.results_scroll);
+        let sessions = self.session_index_open();
         let results = search_results(self, &query);
         if results.is_empty() {
-            list = list.child(label("未找到匹配项", BODY, p.muted).p_3());
+            let empty = if sessions && m.library.project().is_none() {
+                "请先在项目与历史中选择项目"
+            } else if sessions && query.trim().is_empty() {
+                "此项目还没有会话，发送第一条消息后会显示在这里。"
+            } else {
+                "未找到匹配项"
+            };
+            list = list.child(label(empty, BODY, p.muted).p_3());
         }
         for (i, (icon, name, action)) in results.into_iter().enumerate() {
             let project = m.library.project().map(ToOwned::to_owned);
             let selected = i == self.shell.result;
+            if sessions && let Action::Conversation(conversation::Command::Open(id)) = &action {
+                list = list.child(
+                    self.session_row(i, id, name, selected)
+                        .on_click(cx.listener(move |this, _, w, c| {
+                            if this.model.library.project() == project.as_deref() {
+                                this.activate_result(action.clone(), w, c);
+                            }
+                        })),
+                );
+                continue;
+            }
             list = list.child(
-                menu_option(row().id(("result", i)), p)
+                ticket_option(row().id(("result", i)), p, selected, p.accent_fill, p.ink)
                     .aria_label(name.clone())
                     .aria_selected(selected)
                     .h(px(32.))
                     .gap_2()
-                    .when(selected, |s| s.bg(p.selected))
-                    .child(glyph(icon, 16., if selected { p.accent } else { p.muted }))
+                    .when(selected && !p.experimental, |s| s.bg(p.selected))
+                    .child(glyph(
+                        icon,
+                        16.,
+                        if selected && p.experimental {
+                            p.ink
+                        } else if selected {
+                            p.accent
+                        } else {
+                            p.muted
+                        },
+                    ))
                     .child(label(name, BODY, p.ink).flex_1().min_w_0().truncate())
                     .when(selected, |s| {
-                        s.child(glyph("corner-down-left", 14., p.accent))
+                        s.child(glyph(
+                            "corner-down-left",
+                            14.,
+                            if p.experimental { p.ink } else { p.accent },
+                        ))
                     })
                     .on_click(cx.listener(move |this, _, w, c| {
                         if this.model.library.project() == project.as_deref() {
@@ -850,13 +1056,19 @@ impl Desktop {
                     })),
             );
         }
-        let top = px(self.header_height(window) + 12.);
+        let top = px(self.strip_height() + self.header_height(window) + 12.);
         let dismiss_scrim = cx.processor(|this, (), w, c| {
             if !w.has_active_prompt() {
                 this.close_menu(w, c);
             }
         });
-        let panel_width = px(430.);
+        let sleeve = if sessions {
+            Sleeve::Sessions
+        } else {
+            Sleeve::Search
+        };
+        let inset = if p.experimental { sleeve.width() } else { 0. };
+        let panel_width = px(inset + if sessions { 584. } else { 430. });
         let panel = self
             .panel_frame(px(-5.))
             .mt(top)
@@ -876,7 +1088,16 @@ impl Desktop {
                     .w_full()
                     .max_h(px(490.).min(viewport.height - top - px(20.)))
                     .p(px(10.))
+                    .when(p.experimental, |sheet| {
+                        sheet
+                            .relative()
+                            .bg(p.panel)
+                            .border_color(p.ink)
+                            .pl(px(inset + 10.))
+                            .child(sleeve.print())
+                    })
                     .gap(px(8.))
+                    .when(sessions, |s| s.child(self.session_header(cx)))
                     .child(
                         row()
                             .w_full()
@@ -891,7 +1112,11 @@ impl Desktop {
                             }))
                             .child(div().flex_1().min_w_0().child(search_field(
                                 state,
-                                "搜索工作流、角色、主题、会话或页面",
+                                if sessions {
+                                    "搜索会话标题或 ID"
+                                } else {
+                                    "搜索工作流、角色、主题、会话或页面"
+                                },
                                 p,
                             )))
                             .child(
@@ -900,7 +1125,8 @@ impl Desktop {
                                     .on_click(cx.listener(|this, _, w, c| this.close_menu(w, c))),
                             ),
                     )
-                    .child(list),
+                    .child(list)
+                    .when(sessions, |s| s.child(self.session_footer(cx))),
             );
         row()
             .absolute()
@@ -947,10 +1173,35 @@ impl Desktop {
             .px(px(20.))
             .h(px(54.))
             .gap_2()
-            .child(glyph("settings", 18., p.muted))
+            .when(p.experimental, |s| {
+                s.relative()
+                    .bg(p.panel)
+                    .child(ink::print(move |w, o, x, y| {
+                        ink::polygon(
+                            w,
+                            o,
+                            p.accent_fill,
+                            &[(0., 0.), (x * 0.84, 0.), (x * 0.72, y * 0.76), (0., y)],
+                        );
+                        ink::screen(
+                            w,
+                            o + point(px(x), px(0.)),
+                            -x * 0.44,
+                            y,
+                            p.ink.opacity(0.27),
+                        );
+                    }))
+            })
+            .when(!p.experimental, |s| {
+                s.child(glyph("settings", 18., p.muted))
+            })
             .child(
-                label("设置", 16., p.ink)
-                    .font_weight(FontWeight::SEMIBOLD)
+                label("设置", if p.experimental { 23. } else { 16. }, p.ink)
+                    .font_weight(if p.experimental {
+                        FontWeight::BLACK
+                    } else {
+                        FontWeight::SEMIBOLD
+                    })
                     .flex_1(),
             )
             .child(
@@ -964,22 +1215,6 @@ impl Desktop {
             .px(px(20.))
             .py(px(16.))
             .gap(px(12.));
-        let desktop = cx.entity();
-        let theme = SegmentedControl::new("appearance")
-            .options(["跟随系统", "浅色", "深色"])
-            .selected(match self.appearance {
-                None => 0,
-                Some(false) => 1,
-                Some(true) => 2,
-            })
-            .full_width()
-            .on_select(move |i, w, c| {
-                desktop.update(c, |this, c| {
-                    this.appearance = [None, Some(false), Some(true)][i];
-                    this.apply_theme(w, c);
-                    c.notify();
-                })
-            });
         let setting = |name: &'static str, control: SegmentedControl| {
             row()
                 .flex_none()
@@ -988,17 +1223,25 @@ impl Desktop {
                 .child(label(name, BODY, p.ink))
                 .child(div().w(px(272.)).child(control))
         };
-        body = body.child(setting("外观", theme));
-        for (key, name, choices) in [
-            (
-                Preference::Glass,
-                "面板背景",
-                &["自动", "半透明", "纯色"][..],
-            ),
-            (Preference::Sidebar, "角色详情", &["隐藏", "自动", "显示"]),
-            (Preference::Text, "文本大小", &["小", "标准", "大"]),
-            (Preference::Suggestions, "会话建议", &["关闭", "开启"]),
-        ] {
+        let preference = |key, name: &'static str, choices: &[&'static str]| {
+            if p.experimental {
+                let mut buttons = row().w(px(272.)).gap_1();
+                for (i, &choice) in choices.iter().enumerate() {
+                    let selected = m.preference(key) == i;
+                    buttons = buttons.child(
+                        button(format!("setting-{name}-{i}"), choice, p, selected)
+                            .flex_1()
+                            .aria_selected(selected)
+                            .on_click(Desktop::on_click(cx, Action::SetPreference(key, i))),
+                    );
+                }
+                return row()
+                    .flex_none()
+                    .justify_between()
+                    .gap_3()
+                    .child(label(name, BODY, p.ink).font_weight(FontWeight::BOLD))
+                    .child(buttons);
+            }
             let desktop = cx.entity();
             let options = SegmentedControl::new(name)
                 .options(choices.iter().copied())
@@ -1009,8 +1252,92 @@ impl Desktop {
                         this.dispatch(Action::SetPreference(key, i), w, c)
                     })
                 });
-            body = body.child(setting(name, options));
+            setting(name, options)
+        };
+        body = body.child(preference(
+            Preference::Experimental,
+            "实验性 UI",
+            &["关闭", "开启"],
+        ));
+        if p.experimental {
+            let mut choices = row().w(px(272.)).gap_1();
+            for (i, (value, title)) in [
+                (None, "跟随系统"),
+                (Some(false), "浅色"),
+                (Some(true), "深色"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let selected = self.appearance == value;
+                choices = choices.child(
+                    button(format!("classic-appearance-{i}"), title, p, selected)
+                        .flex_1()
+                        .aria_selected(selected)
+                        .on_click(cx.listener(move |this, _, _, c| {
+                            this.appearance = value;
+                            c.notify();
+                        })),
+                );
+            }
+            body = body
+                .child(label(
+                    "实验界面使用深色和纯色背景。以下两项在切回经典界面后生效。",
+                    CAPTION,
+                    p.muted,
+                ))
+                .child(
+                    row()
+                        .flex_none()
+                        .justify_between()
+                        .gap_3()
+                        .child(label("经典外观", BODY, p.ink).font_weight(FontWeight::BOLD))
+                        .child(choices),
+                )
+                .child(preference(
+                    Preference::Glass,
+                    "经典面板背景",
+                    &["自动", "半透明", "纯色"],
+                ));
+        } else {
+            let desktop = cx.entity();
+            let theme = SegmentedControl::new("appearance")
+                .options(["跟随系统", "浅色", "深色"])
+                .selected(match self.appearance {
+                    None => 0,
+                    Some(false) => 1,
+                    Some(true) => 2,
+                })
+                .full_width()
+                .on_select(move |i, w, c| {
+                    desktop.update(c, |this, c| {
+                        this.appearance = [None, Some(false), Some(true)][i];
+                        this.apply_theme(w, c);
+                        c.notify();
+                    })
+                });
+            body = body.child(setting("外观", theme)).child(preference(
+                Preference::Glass,
+                "面板背景",
+                &["自动", "半透明", "纯色"],
+            ));
         }
+        body = body
+            .child(preference(
+                Preference::Sidebar,
+                "角色详情",
+                &["隐藏", "自动", "显示"],
+            ))
+            .child(preference(
+                Preference::Text,
+                "文本大小",
+                &["小", "标准", "大"],
+            ))
+            .child(preference(
+                Preference::Suggestions,
+                "会话建议",
+                &["关闭", "开启"],
+            ));
         let available = self.demo_available();
         body = body.child(divider(p)).child(
             row()
@@ -1048,10 +1375,21 @@ impl Desktop {
         body = body.child(divider(p)).child(self.provider_controls(cx));
         let panel = self
             .panel_frame(px(8.))
-            .w(px(528.))
+            .w(px(if p.experimental {
+                570. + Sleeve::Settings.width()
+            } else {
+                528.
+            }))
             .max_w(window.viewport_size().width - px(32.))
             .child(
                 named_sheet(p, "settings")
+                    .when(p.experimental, |s| {
+                        s.relative()
+                            .bg(p.panel)
+                            .border_color(p.ink)
+                            .pl(px(Sleeve::Settings.width()))
+                            .child(Sleeve::Settings.print())
+                    })
                     .w_full()
                     .max_h(window.viewport_size().height - px(48.))
                     .child(header)
@@ -1089,7 +1427,10 @@ impl Render for Desktop {
                 .size_full()
                 .track_focus(&self.focus)
                 .key_context("OrbitaDemo")
-                .on_action(cx.listener(|s, _: &DismissOverlay, w, c| s.exit_demo(w, c)))
+                .when(self.palette.experimental, |root| {
+                    root.on_key_down(cx.listener(Self::demo_key))
+                })
+                .on_action(cx.listener(|s, _: &DismissOverlay, w, c| s.dismiss_demo(w, c)))
                 .on_action(cx.listener(|s, _: &CloseWindow, w, c| s.close_window(w, c)))
                 .on_action(cx.listener(|s, _: &Quit, w, c| s.close_window(w, c)))
                 .on_action(cx.listener(|_, _: &Minimize, w, _| w.minimize_window()))
@@ -1100,13 +1441,9 @@ impl Render for Desktop {
         let p = self.palette;
         let viewport = window.viewport_size();
         let reduce = p.reduce_motion || !window.is_window_active();
-        self.shell.sidebar_fraction = visibility(
-            &mut self.shell.sidebar,
-            !self.model.library.sidebar_hidden(),
-            240,
-            reduce,
-            window,
-        );
+        let sidebar_open = self.sidebar_open();
+        self.shell.sidebar_fraction =
+            visibility(&mut self.shell.sidebar, sidebar_open, 240, reduce, window);
         let open = self.search.is_some() || self.model.settings_open;
         if !open {
             self.shell.panel.set(None);
@@ -1131,7 +1468,7 @@ impl Render for Desktop {
             self.shell.exiting = None;
         }
         // The Run header also needs the unique saved copy when the rail is hidden.
-        if self.shell.sidebar_fraction > 0. || self.live_header() {
+        if self.shell.sidebar_fraction > 0. || self.live_header() || self.session_index_open() {
             self.sidebar.sync_workflows(&self.model.library);
         }
         // The graph header reads the selection and validation from this frame’s board projection.
@@ -1149,7 +1486,14 @@ impl Render for Desktop {
         } else if self.chat_info_open() {
             Some(("会话信息", self.chat_info_overlay(cx).into_any_element()))
         } else if let Some(state) = &self.search {
-            Some(("搜索与导航", self.navigation(state, window, cx)))
+            Some((
+                if self.session_index_open() {
+                    "切换会话"
+                } else {
+                    "搜索与导航"
+                },
+                self.navigation(state, window, cx),
+            ))
         } else if self.model.settings_open {
             Some(("设置", self.settings(window, cx)))
         } else if self.model.page == Page::Studio {
@@ -1270,12 +1614,23 @@ impl Render for Desktop {
                     .min_h_0()
                     .relative()
                     .bg(p.bg)
+                    .when(p.experimental, |body| body.child(self.strip(window, cx)))
                     .when(!self.live_header(), |body| {
                         body.child(self.header(window, cx))
                     })
                     .child(motion::reveal(
                         div().flex_1().min_w_0().min_h_0().child(page),
                         match self.model.page {
+                            Page::Chat
+                                if p.experimental
+                                    && matches!(
+                                        self.model.conversation.view,
+                                        conversation::View::Team { .. }
+                                    ) =>
+                            {
+                                ("team", 0)
+                            }
+                            Page::Library if p.experimental => self.collection.navigation_key(),
                             Page::Studio if self.in_design() => {
                                 ("editor", self.model.studio.view as usize)
                             }

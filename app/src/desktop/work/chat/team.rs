@@ -105,7 +105,315 @@ fn welcome_orbit(p: Palette) -> Div {
     orbit
 }
 
-fn recipient_access(role: &Value) -> &'static str {
+pub(super) fn member_portrait(face: usize, side: f32) -> Div {
+    let portrait = div().flex_none().size(px(side));
+    match crate::avatars::cast_bust(face) {
+        Some(bust) => portrait.child(img(bust).size_full()),
+        None => portrait.child(avatar(face, side)),
+    }
+}
+
+// Keep text horizontal while the paper shears away at its trailing edge.
+pub(super) fn cut_panel(fill: Hsla, shadow: Hsla, blade: f32) -> Div {
+    div().absolute().inset_0().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                for (offset, color) in [(5., shadow), (0., fill)] {
+                    let mut path = PathBuilder::fill();
+                    let at = |x, y| bounds.origin + point(px(x + offset), px(y + offset));
+                    path.move_to(at(0., 6.));
+                    for (x, y) in [
+                        (w - 6., 0.),
+                        (w - blade, h * 0.54),
+                        (w - blade * 0.35, h * 0.46),
+                        (w - blade, h - 7.),
+                        (0., h - 5.),
+                    ] {
+                        path.line_to(at(x, y));
+                    }
+                    path.close();
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+            },
+        )
+        .size_full(),
+    )
+}
+
+struct Pass {
+    face: usize,
+    name: String,
+    number: usize,
+    checked: bool,
+    detail: String,
+}
+
+pub(super) fn type_mark(text: impl Into<SharedString>, size: f32, color: Hsla) -> Div {
+    div()
+        .font_family("Avenir Next Condensed")
+        .italic()
+        .font_weight(FontWeight::BLACK)
+        .text_size(px(size))
+        .line_height(px(size))
+        .text_color(color)
+        .child(text.into())
+}
+
+pub(super) fn blades(p: Palette) -> Div {
+    ink::print(move |w, o, x, y| {
+        ink::polygon(w, o, p.ink, &[(0., 0.), (x, 0.), (x, y), (0., y)]);
+        for i in 0..7 {
+            let t = i as f32 / 7.;
+            ink::polygon(
+                w,
+                o,
+                p.panel,
+                &[
+                    (0., y * (t + 0.22)),
+                    (x * 0.64, y * t),
+                    (x * 0.53, y * (t + 0.09)),
+                    (x, y * (t - 0.12)),
+                    (x, y * (t - 0.04)),
+                    (x * 0.41, y * (t + 0.21)),
+                    (x * 0.51, y * (t + 0.11)),
+                    (0., y * (t + 0.3)),
+                ],
+            );
+        }
+        ink::polygon(
+            w,
+            o,
+            p.accent_fill,
+            &[
+                (0., 0.),
+                (x * 0.87, 0.),
+                (x * 0.19, y * 0.4),
+                (x * 0.43, y * 0.34),
+                (0., y),
+            ],
+        );
+        ink::screen(w, o, x * 0.86, y * 0.42, p.panel);
+    })
+}
+
+fn lineup(passes: &[Pass], width: f32, height: f32, p: Palette) -> Div {
+    let checked = passes.iter().filter(|r| r.checked).count();
+    let visible = passes.iter().filter(|r| checked == 0 || r.checked);
+    let hero = visible
+        .clone()
+        .find(|r| crate::avatars::CAST.contains(&r.face));
+    let count = if checked == 0 { passes.len() } else { checked };
+    let mut art = col()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .child(blades(p));
+    if let Some(pass) = hero {
+        let side = (width * 1.42).min(height * 1.05);
+        art = art
+            .child(
+                member_portrait(pass.face, side)
+                    .absolute()
+                    .left(px((width - side) / 2.))
+                    .bottom(px(-side * 0.06)),
+            )
+            .child(motion::PortraitCut(("team-cast", pass.face).into()));
+    }
+    let slots = if hero.is_some() {
+        1
+    } else {
+        ((height - 84.) / 137.).clamp(1., 3.) as usize
+    };
+    let n = slots.min(count);
+    let tile = ((height - 84.) / n as f32 - 36.)
+        .min(width * 0.35)
+        .clamp(38., 112.);
+    let mut prints = col()
+        .w_full()
+        .px(px(12.))
+        .gap_3()
+        .when(hero.is_some(), |s| s.absolute().bottom(px(16.)));
+    for (i, pass) in hero.into_iter().chain(visible).take(n).enumerate() {
+        let offset = (width * 0.05).min(20.);
+        prints = prints.child(
+            row()
+                .relative()
+                .min_w_0()
+                .gap_2()
+                .px(px(14.))
+                .py(px(12.))
+                .when(i % 2 == 0, |s| s.mr(px(offset)))
+                .when(i % 2 == 1, |s| s.ml(px(offset)))
+                .child(cut_panel(p.panel, p.ink, 12.))
+                .when(hero.is_none(), |s| s.child(avatar(pass.face, tile)))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(type_mark(
+                            format!("NO. {:02}", pass.number),
+                            (width * 0.11).clamp(20., 49.),
+                            p.ok,
+                        ))
+                        .child(
+                            label(pass.name.clone(), (width * 0.056).clamp(16., 26.), p.ink)
+                                .font_weight(FontWeight::BLACK)
+                                .truncate(),
+                        )
+                        .child(label(pass.detail.clone(), CAPTION, p.muted).truncate()),
+                ),
+        );
+    }
+    art.child(
+        row()
+            .relative()
+            .mt(px(12.))
+            .mx(px(10.))
+            .h(px(58.))
+            .flex_none()
+            .px_4()
+            .gap_2()
+            .child(ink::ticket(p.panel, p.accent_fill))
+            .child(type_mark("TEAM", (width * 0.15).clamp(29., 48.), p.ink))
+            .child(
+                label(if checked == 0 { "可选" } else { "已选" }, BODY, p.ink)
+                    .font_weight(FontWeight::BLACK),
+            )
+            .child(type_mark(format!("{count:02}"), 28., p.ok)),
+    )
+    .child(col().relative().flex_1().justify_center().child(prints))
+}
+
+fn party_stage(body: Stateful<Div>, passes: Vec<Pass>, p: Palette) -> Div {
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .child(gpui::container_query(move |size, window, _| {
+            let width = f32::from(size.width);
+            let height = f32::from(size.height);
+            let minimum = 386. + 76. * f32::from(window.rem_size()) / BODY;
+            let list = if passes.is_empty() || width < minimum + 222. || height < 240. {
+                width
+            } else {
+                (width * 0.59).max(minimum)
+            };
+            let space = width - list;
+            row()
+                .relative()
+                .size_full()
+                .bg(p.panel)
+                .child(
+                    col()
+                        .relative()
+                        .h_full()
+                        .w(px(list))
+                        .flex_none()
+                        .child(body.px(px(17.)).pt_3().pb_4().gap(px(6.))),
+                )
+                .when(space > 0., |s| {
+                    s.child(
+                        div()
+                            .relative()
+                            .w(px(space))
+                            .h_full()
+                            .child(lineup(&passes, space, height, p)),
+                    )
+                })
+        }))
+}
+
+fn member_choice(
+    id: String,
+    face: usize,
+    number: usize,
+    checked: bool,
+    p: Palette,
+) -> Stateful<Div> {
+    let option = if p.experimental {
+        let ink = if checked { p.panel } else { p.ink };
+        menu_option(
+            action_row(id)
+                .relative()
+                .child(ink::print(move |w, o, x, y| {
+                    if checked {
+                        ink::polygon(
+                            w,
+                            o,
+                            p.accent_fill,
+                            &[(14., 6.), (x, 0.), (x - 9., y), (4., y)],
+                        );
+                        ink::polygon(
+                            w,
+                            o,
+                            p.ink,
+                            &[(18., 3.), (x - 5., 0.), (x - 18., y - 6.), (4., y - 3.)],
+                        );
+                        ink::polygon(
+                            w,
+                            o,
+                            p.ok,
+                            &[
+                                (0., y * 0.21),
+                                (24., y * 0.5),
+                                (0., y * 0.79),
+                                (6., y * 0.5),
+                            ],
+                        );
+                    } else {
+                        ink::polygon(
+                            w,
+                            o,
+                            p.line,
+                            &[(14., y - 1.), (x, y - 3.), (x - 10., y), (14., y)],
+                        );
+                    }
+                })),
+            p,
+        )
+        .gap_2()
+        .pl(px(23.))
+        .pr(px(22.))
+        .py(px(9.))
+        .child(avatar(face, 46.))
+        .child(
+            col()
+                .items_center()
+                .flex_none()
+                .child(type_mark(format!("{number:02}"), 23., ink))
+                .child(glyph(
+                    if checked { "check" } else { "plus" },
+                    16.,
+                    if checked { p.accent_fill } else { p.ok },
+                )),
+        )
+    } else {
+        choice(id, checked, p)
+            .child(glyph(
+                if checked { "square-check" } else { "square" },
+                17.,
+                if checked { p.accent } else { p.muted },
+            ))
+            .child(avatar(face, 28.))
+    };
+    option.aria_selected(checked)
+}
+
+fn member_text(p: Palette, checked: bool) -> (Hsla, Hsla) {
+    if p.experimental && checked {
+        (p.panel, rgb(0x484147).into())
+    } else {
+        (p.ink, p.muted)
+    }
+}
+
+pub(super) fn recipient_access(role: &Value) -> &'static str {
     match role["access"].as_str() {
         Some("shell") => "可写 · Shell",
         Some("write") => "可写",
@@ -167,9 +475,13 @@ impl Desktop {
         Some((team["name"].as_str()?, team["roles"].as_array()?))
     }
 
-    pub(super) fn chat_identity(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn chat_identity(&self, compact: bool, cx: &Context<Self>) -> Div {
         let p = self.palette;
-        let mut identity = row().flex_none().justify_center().gap_2();
+        let mut identity = row()
+            .flex_none()
+            .justify_center()
+            .gap_2()
+            .when(p.experimental, |s| s.w_full().min_w_0());
         let saved = self.model.talk.as_ref().and_then(|chat| {
             let team = chat.team.as_ref()?;
             Some((&chat.id, team, team["roles"].as_array()?))
@@ -177,7 +489,11 @@ impl Desktop {
         let Some((thread, team, roles)) = saved else {
             let library = &self.model.library;
             let (Some(key), Some(flow)) = (library.active(), library.workflow.as_ref()) else {
-                return identity.child(welcome_orbit(p));
+                return identity.child(if p.experimental {
+                    ink::headline(compact)
+                } else {
+                    welcome_orbit(p)
+                });
             };
             // This is a shortcut to the picker. No template roles are available
             // for delegation until the operator applies a roster.
@@ -189,7 +505,10 @@ impl Desktop {
                 .gap_2()
                 .aria_label(title.clone());
             for role in flow.roles.iter().take(5) {
-                preview = preview.child(avatar(library.face(&role.id), 34.));
+                preview = preview.child(avatar(
+                    library.face(&role.id),
+                    if p.experimental { 20. } else { 34. },
+                ));
             }
             preview = preview
                 .child(label(title, BODY, p.ink).min_w_0().truncate())
@@ -203,13 +522,98 @@ impl Desktop {
             } else {
                 preview.tab_stop(false).cursor_default().opacity(0.5)
             };
-            return identity.max_w_full().child(preview.a11y_disabled(!idle));
+            let preview = preview
+                .when(p.experimental, |s| s.py_0().h(px(34.)).px_4().gap_1())
+                .a11y_disabled(!idle);
+            if p.experimental {
+                return col()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .flex_none()
+                    .child(ink::headline(compact).h(px(if compact { 110. } else { 168. })))
+                    .child(
+                        row()
+                            .relative()
+                            .max_w_full()
+                            .child(ink::ticket(p.panel, p.accent_fill))
+                            .child(preview),
+                    );
+            }
+            return identity.max_w_full().child(preview);
         };
-        for role in roles.iter().take(5) {
+        for (index, role) in roles.iter().take(5).enumerate() {
             let Some(id) = role["id"].as_str() else {
                 continue;
             };
             let title = member_name(id, role["name"].as_str());
+            let face = self.model.library.team_face(thread, team, id);
+            if p.experimental {
+                let solo = roles.len() == 1;
+                let side = if compact { 98. } else { 148. };
+                let name = roster_name(id, role["name"].as_str().unwrap_or(id), roles);
+                let addressed = self.model.recipients_current()
+                    && self
+                        .model
+                        .conversation
+                        .recipients
+                        .ids
+                        .iter()
+                        .any(|r| r == id);
+                let art = crate::avatars::CAST.contains(&face);
+                identity = identity.child(
+                    col()
+                        .id(format!("chat-face-{id}"))
+                        .relative()
+                        .items_center()
+                        .min_w_0()
+                        .w(px(if solo { 362. } else { 190. }))
+                        .child(
+                            row()
+                                .relative()
+                                .justify_center()
+                                .overflow_hidden()
+                                .w_full()
+                                .h(px(side))
+                                .flex_none()
+                                .child(blades(p))
+                                .child(member_portrait(
+                                    face,
+                                    if art { side } else { (side * 0.78).min(108.) },
+                                ))
+                                .child(
+                                    row()
+                                        .absolute()
+                                        .left_0()
+                                        .bottom_0()
+                                        .px_2()
+                                        .py_1()
+                                        .child(ink::ticket(p.panel, p.accent_fill))
+                                        .child(type_mark(format!("{:02}", index + 1), 21., p.ok)),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .relative()
+                                .w_full()
+                                .px_2()
+                                .h(px(if compact { 34. } else { 42. }))
+                                .justify_center()
+                                .child(ink::ticket(
+                                    if addressed { p.ok } else { p.ink },
+                                    p.accent_fill,
+                                ))
+                                .child(
+                                    label(name, if solo { 18. } else { BODY }, p.panel)
+                                        .font_weight(FontWeight::BLACK)
+                                        .min_w_0()
+                                        .truncate(),
+                                ),
+                        )
+                        .tooltip(move |w, c| Tooltip::new(title.clone()).build(w, c)),
+                );
+                continue;
+            }
             identity = identity.child(
                 div()
                     .id(format!("chat-face-{id}"))
@@ -217,7 +621,7 @@ impl Desktop {
                     .border_1()
                     .border_color(p.line)
                     .p(px(2.))
-                    .child(avatar(self.model.library.team_face(thread, team, id), 40.))
+                    .child(avatar(face, 40.))
                     .tooltip(move |w, c| Tooltip::new(title.clone()).build(w, c)),
             );
         }
@@ -227,7 +631,7 @@ impl Desktop {
         identity
     }
 
-    fn recipient_model(&self, role: &Value) -> String {
+    pub(super) fn recipient_model(&self, role: &Value) -> String {
         let model = match role["model"].as_str() {
             Some(alias) if !alias.contains('/') => format!("旧名单别名 {alias}，请重新应用团队"),
             Some(selector) => format!("角色已指定 {selector}"),
@@ -266,7 +670,11 @@ impl Desktop {
                 )
                 .aria_label("取消点名，由助手协调")
                 .aria_selected(selected.is_empty())
-                .when(selected.is_empty(), |b| b.bg(p.soft).text_color(p.accent)),
+                .when(selected.is_empty(), |b| b.bg(p.soft).text_color(p.accent))
+                .when(
+                    p.experimental && selected.is_empty() && self.model.busy().is_none(),
+                    |b| b.bg(p.ok).text_color(p.panel).active(move |s| s.bg(p.ink)),
+                ),
             );
         for role in roles {
             let Some(id) = role["id"].as_str() else {
@@ -280,11 +688,16 @@ impl Desktop {
                 self.recipient_model(role)
             );
             let checked = !stale && selected.iter().any(|r| r == id);
-            let short = crate::desktop::live::caption(name.trim(), 16);
+            let limit = if p.experimental && roles.len() == 1 {
+                28
+            } else {
+                16
+            };
+            let short = crate::desktop::live::caption(name.trim(), limit);
             let peers = roles.iter().filter_map(|role| {
                 let other = role["id"].as_str()?;
                 let label = role["name"].as_str().unwrap_or(other);
-                (other != id && crate::desktop::live::caption(label.trim(), 16) == short)
+                (other != id && crate::desktop::live::caption(label.trim(), limit) == short)
                     .then_some(other)
             });
             let short = asset_label(&short, id, peers);
@@ -306,7 +719,18 @@ impl Desktop {
                 .when(checked, |b| {
                     b.bg(p.soft)
                         .text_color(p.accent)
-                        .child(glyph("check", 13., p.accent))
+                        .child(glyph(
+                            "check",
+                            13.,
+                            if p.experimental && self.model.busy().is_none() {
+                                p.panel
+                            } else {
+                                p.accent
+                            },
+                        ))
+                        .when(p.experimental && self.model.busy().is_none(), |s| {
+                            s.bg(p.ok).text_color(p.panel).active(move |s| s.bg(p.ink))
+                        })
                 }),
             );
         }
@@ -409,6 +833,7 @@ impl Desktop {
         });
         let changed = roster.is_some() && preset.is_none();
         let idle = self.model.busy().is_none();
+        let mut passes = Vec::new();
         let mut body = scroll(if snapshot.is_some() {
             "chat-team-members"
         } else {
@@ -465,7 +890,16 @@ impl Desktop {
                     row()
                         .flex_none()
                         .gap_2()
-                        .child(section(format!("待应用 · {name}"), p).flex_1().min_w_0())
+                        .child(if p.experimental {
+                            row().flex_1().min_w_0().child(work_ticket(
+                                format!("待应用 · {name}"),
+                                16.,
+                                p.ink,
+                                p,
+                            ))
+                        } else {
+                            section(format!("待应用 · {name}"), p).flex_1().min_w_0()
+                        })
                         .child(self.work_link(
                             "team-change",
                             "更换模板",
@@ -482,41 +916,56 @@ impl Desktop {
                     .flex_none(),
                 );
             let roles = definition["roles"].as_object().unwrap();
-            for (id, role) in roles {
+            for (index, (id, role)) in roles.iter().enumerate() {
                 let checked = selected.contains(id);
+                let face = self.model.library.copy_face(key, id);
                 let open = self.work.team_prompt.as_ref() == Some(id);
                 let name_label = role["name"].as_str().unwrap_or(id);
                 let peers = roles.iter().filter_map(|(key, other)| {
                     let label = other["name"].as_str().unwrap_or(key);
                     (key != id && label.trim() == name_label.trim()).then_some(key.as_str())
                 });
+                let title = asset_label(name_label, id, peers);
+                let tools = if definition["outcome"] == "reply" {
+                    Some("仅回复 · 不使用可选工具".to_owned())
+                } else {
+                    role["tools"]
+                        .as_object()
+                        .map(|tools| format!("{} 项可选工具", tools.len()))
+                };
+                if p.experimental {
+                    passes.push(Pass {
+                        detail: tools.clone().unwrap_or_else(|| "会话模型".to_owned()),
+                        face,
+                        name: title.clone(),
+                        number: index + 1,
+                        checked,
+                    });
+                }
+                let (ink, detail) = member_text(p, checked);
                 let mut summary = col().min_w_0().flex_1().gap_1().child(
-                    label(asset_label(name_label, id, peers), BODY, p.ink)
-                        .font_weight(FontWeight::MEDIUM),
+                    label(title, if p.experimental { 18. } else { BODY }, ink).font_weight(
+                        if p.experimental {
+                            FontWeight::BLACK
+                        } else {
+                            FontWeight::MEDIUM
+                        },
+                    ),
                 );
                 if let Some(description) = role["description"].as_str() {
-                    summary = summary.child(label(description.to_owned(), CAPTION, p.muted));
+                    summary = summary.child(label(description.to_owned(), CAPTION, detail));
                 }
-                if definition["outcome"] == "reply" {
-                    summary = summary.child(label("仅回复 · 不使用可选工具", CAPTION, p.muted));
-                } else if let Some(tools) = role["tools"].as_object() {
-                    summary = summary.child(label(
-                        format!("{} 项可选工具", tools.len()),
-                        CAPTION,
-                        p.muted,
-                    ));
+                if let Some(tools) = tools {
+                    summary = summary.child(
+                        label(tools, CAPTION, detail)
+                            .when(p.experimental && !checked, |s| s.text_color(p.ok)),
+                    );
                 }
-                let member = choice(format!("team-member-{id}"), checked, p)
-                    .aria_selected(checked)
-                    .flex_1()
-                    .w_auto()
-                    .child(glyph(
-                        if checked { "square-check" } else { "square" },
-                        17.,
-                        if checked { p.accent } else { p.muted },
-                    ))
-                    .child(avatar(self.model.library.copy_face(key, id), 28.))
-                    .child(summary);
+                let member =
+                    member_choice(format!("team-member-{id}"), face, index + 1, checked, p)
+                        .flex_1()
+                        .w_auto()
+                        .child(summary);
                 let member = if idle {
                     member.on_click(Desktop::on_click(
                         cx,
@@ -569,22 +1018,57 @@ impl Desktop {
                 }
             }
         } else {
-            body = body.child(section("协作库 · 本次选人", p))
+            body = body.child(if p.experimental {
+                row().flex_none().gap_2().child(work_ticket("协作库 · 本次选人", 16., p.ink, p))
+                    .child(label(format!("已选 {} 人",selected.len()),BODY,p.ok).font_weight(FontWeight::BLACK))
+            } else {section("协作库 · 本次选人", p)})
                 .child(label("选团队后可临时增减成员。应用时使用库中当前版本，单人自动点名，多人默认由助手协调。", CAPTION, p.muted).flex_none());
             for team in &shelf.teams {
                 let checked = preset.is_some_and(|t| t.id == team.id);
                 let name = team.label_in(shelf);
                 let title = format!("{name} · {} 人", team.members.len());
                 let option = choice(format!("chat-roster-{}", team.id), checked, p)
+                    .when(p.experimental, |r| {
+                        r.relative()
+                            .border_0()
+                            .bg(transparent_black())
+                            .child(ink::ticket(
+                                if checked { p.accent_fill } else { p.card },
+                                if checked { p.ink } else { p.line },
+                            ))
+                            .px_4()
+                            .py_2()
+                    })
                     .aria_label(format!("选择团队 {title}"))
                     .aria_selected(checked)
-                    .child(glyph("users-round", 16., p.accent))
-                    .child(label(title, BODY, p.ink).flex_1().min_w_0())
+                    .child(glyph(
+                        "users-round",
+                        16.,
+                        if p.experimental {
+                            if checked { p.ink } else { p.ok }
+                        } else {
+                            p.accent
+                        },
+                    ))
+                    .child(
+                        label(title, BODY, p.ink)
+                            .flex_1()
+                            .min_w_0()
+                            .when(p.experimental, |s| s.font_weight(FontWeight::BLACK)),
+                    )
                     .when(!team.description.is_empty(), |r| {
                         r.child(
-                            label(team.description.clone(), CAPTION, p.muted)
-                                .flex_1()
-                                .min_w_0(),
+                            label(
+                                team.description.clone(),
+                                CAPTION,
+                                if p.experimental && checked {
+                                    p.ink
+                                } else {
+                                    p.muted
+                                },
+                            )
+                            .flex_1()
+                            .min_w_0(),
                         )
                     });
                 body = body.child(
@@ -616,42 +1100,43 @@ impl Desktop {
                     cx,
                 ));
             }
-            for role in &shelf.roles {
+            for (index, role) in shelf.roles.iter().enumerate() {
                 let id = &role.id;
+                let face = crate::library::Library::fallback_face("library", id);
                 let checked = selected.contains(id);
                 let title = role.label_in(shelf);
-                let mut summary =
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(label(title.clone(), BODY, p.ink));
-                if !role.description.is_empty() {
-                    summary = summary.child(label(role.description.clone(), CAPTION, p.muted));
-                }
                 let model = if role.model.is_empty() {
                     "跟随会话"
                 } else {
                     &role.model
                 };
-                summary = summary.child(label(
-                    format!("{model} · {} 项可选工具", role.tools.len()),
-                    CAPTION,
-                    p.muted,
-                ));
-                let option = choice(format!("library-member-{id}"), checked, p)
-                    .aria_label(format!("选择角色 {title}"))
-                    .aria_selected(checked)
-                    .child(glyph(
-                        if checked { "square-check" } else { "square" },
-                        17.,
-                        if checked { p.accent } else { p.muted },
-                    ))
-                    .child(avatar(
-                        crate::library::Library::fallback_face("library", id),
-                        28.,
-                    ))
-                    .child(summary);
+
+                let tools = format!("{model} · {} 项可选工具", role.tools.len());
+                if p.experimental {
+                    passes.push(Pass {
+                        detail: tools.clone(),
+                        face,
+                        name: title.clone(),
+                        number: index + 1,
+                        checked,
+                    });
+                }
+                let (ink, detail) = member_text(p, checked);
+                let mut summary = col().flex_1().min_w_0().gap_1().child(
+                    label(title.clone(), if p.experimental { 18. } else { BODY }, ink)
+                        .when(p.experimental, |s| s.font_weight(FontWeight::BLACK)),
+                );
+                if !role.description.is_empty() {
+                    summary = summary.child(label(role.description.clone(), CAPTION, detail));
+                }
+                summary = summary.child(
+                    label(tools, CAPTION, detail)
+                        .when(p.experimental && !checked, |s| s.text_color(p.ok)),
+                );
+                let option =
+                    member_choice(format!("library-member-{id}"), face, index + 1, checked, p)
+                        .aria_label(format!("选择角色 {title}"))
+                        .child(summary);
                 body = body.child(
                     option
                         .when(idle, |b| {
@@ -719,6 +1204,12 @@ impl Desktop {
             }
             for (key, title) in templates {
                 let option = choice(format!("team-template-{key}"), false, p)
+                    .when(p.experimental, |r| {
+                        r.relative()
+                            .px_4()
+                            .py_2()
+                            .child(ink::ticket(p.card, p.line))
+                    })
                     .child(glyph("workflow", 16., p.accent))
                     .child(label(title.to_owned(), BODY, p.ink).min_w_0().flex_1())
                     .child(glyph("chevron-right", 14., p.muted));
@@ -846,7 +1337,12 @@ impl Desktop {
         col()
             .flex_1()
             .min_h_0()
-            .child(body)
+            .when(p.experimental, |s| s.bg(p.panel))
+            .child(if p.experimental {
+                party_stage(body, passes, p).into_any_element()
+            } else {
+                body.into_any_element()
+            })
             .when(changed, |page| {
                 page.child(
                     label(

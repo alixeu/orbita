@@ -3,6 +3,115 @@ use orbita::workflow::library::HookAction;
 use orbita_app::engine::workflows::{Event, Hook};
 use studio::{Design, rules as catalog};
 
+use super::super::board::{cutout, lettering};
+
+fn role_cover(face: usize, number: Option<usize>, title: &str, meta: Div, p: Palette) -> Div {
+    let art = cutout(face, 211., 0., -12.);
+    let full = art.is_some();
+    let mut cover = col()
+        .relative()
+        .flex_none()
+        .w_full()
+        .overflow_hidden()
+        .child(ink::print(move |win, o, w, h| {
+            ink::polygon(
+                win,
+                o,
+                p.ink,
+                &[(0., h * 0.07), (w, 0.), (w, h * 0.87), (0., h)],
+            );
+            let center = o + point(px(w * 0.75), px(h * 0.42));
+            for i in 0..8 {
+                ink::star(
+                    win,
+                    center,
+                    h * (1.02 - i as f32 * 0.12),
+                    -1.2,
+                    if i % 2 == 0 { ink::BLACK } else { ink::PAPER },
+                );
+            }
+            ink::polygon(
+                win,
+                o,
+                p.accent_fill,
+                &[
+                    (0., 0.),
+                    (w * 0.60, 0.),
+                    (w * 0.23, h * 0.63),
+                    (w * 0.38, h * 0.51),
+                    (0., h),
+                ],
+            );
+            ink::screen(win, o, w * 0.44, h, p.panel.opacity(0.55));
+        }));
+    if let Some(art) = art {
+        cover = cover.child(
+            div()
+                .absolute()
+                .right_0()
+                .top_0()
+                .w(px(211.))
+                .h(px(196.))
+                .child(art),
+        );
+    }
+    let mut top = row()
+        .relative()
+        .flex_none()
+        .px_2()
+        .h(px(if full { 108. } else { 91. }))
+        .gap_2()
+        .child(
+            col()
+                .items_start()
+                .gap_1()
+                .when_some(number, |s, i| {
+                    s.child(
+                        row()
+                            .relative()
+                            .px_2()
+                            .child(ink::ticket(p.panel, p.ink))
+                            .child(lettering(format!("{i:02}"), 46., p.ink)),
+                    )
+                })
+                .child(
+                    row()
+                        .relative()
+                        .gap_1()
+                        .px_2()
+                        .py_1()
+                        .child(ink::ticket(p.ok, p.panel))
+                        .child(glyph("pencil", 13., p.panel))
+                        .child(label("编辑", CAPTION, p.panel).font_weight(FontWeight::BLACK)),
+                ),
+        );
+    if !full {
+        top = top.child(div().flex_1()).child(
+            row()
+                .relative()
+                .p_2()
+                .child(ink::ticket(p.panel, p.ink))
+                .child(avatar(face, 68.)),
+        );
+    }
+    cover
+        .child(top)
+        .child(
+            row()
+                .relative()
+                .px_3()
+                .py_1()
+                .child(ink::ticket(if full { p.ink } else { p.ok }, p.panel))
+                .child(
+                    lettering(title.to_owned(), if full { 24. } else { 29. }, p.panel)
+                        .min_w_0()
+                        .text_ellipsis()
+                        .line_clamp(2),
+                ),
+        )
+        .child(meta.bg(p.panel).px_2().py(px(2.)))
+}
+
 fn trigger(d: &Design, h: &Hook) -> String {
     let event = match h.event {
         Event::BeforeAgent => "角色开始前",
@@ -39,7 +148,7 @@ fn handler_icon(h: &Hook, p: Palette) -> AnyElement {
         "sample" if h.event == Event::BeforeTool => "shield-check",
         _ => "scan",
     };
-    glyph(icon, 16., p.muted)
+    glyph(icon, 16., if p.experimental { p.ok } else { p.muted })
 }
 
 fn pane_action(
@@ -51,8 +160,23 @@ fn pane_action(
     menu_option(action_row(id), p)
         .gap(px(8.))
         .aria_label(title)
-        .child(glyph(icon, 16., p.muted))
-        .child(label(title, BODY, p.ink).flex_1().min_w_0())
+        .when(p.experimental, |v| {
+            v.relative().rounded_none().py_1().child(ink::ticket(
+                p.card,
+                if id == "add-call" { p.ok } else { p.line },
+            ))
+        })
+        .child(glyph(
+            icon,
+            16.,
+            if p.experimental { p.ok } else { p.muted },
+        ))
+        .child(
+            label(title, BODY, p.ink)
+                .flex_1()
+                .min_w_0()
+                .when(p.experimental, |s| s.font_weight(FontWeight::BOLD)),
+        )
         .child(glyph("chevron-right", 13., p.faint))
 }
 
@@ -73,9 +197,17 @@ fn disclosure(id: &'static str, title: &'static str, collapsed: bool, p: Palette
                 "chevron-down"
             },
             14.,
-            p.muted,
+            if p.experimental && !collapsed {
+                p.ok
+            } else {
+                p.muted
+            },
         ))
-        .child(heading(title, p))
+        .child(if p.experimental && !collapsed {
+            paper_title(title, 15., p)
+        } else {
+            heading(title, p)
+        })
 }
 
 impl Desktop {
@@ -142,6 +274,7 @@ impl Desktop {
             view = view.child(
                 menu_option(action_row(format!("reuse-hook-{}", item.id)), p)
                     .aria_label(format!("追加 {title}"))
+                    .when(p.experimental, |v| v.bg(p.card).py_2().gap_1())
                     .child(
                         col()
                             .min_w_0()
@@ -164,6 +297,7 @@ impl Desktop {
     pub(in crate::desktop) fn inspector(
         &mut self,
         show_delivery: bool,
+        number: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette;
@@ -203,7 +337,21 @@ impl Desktop {
             .w_full()
             .items_start()
             .px(px(4.))
-            .child(
+            .when(p.experimental, |v| v.px_0().gap(px(4.)))
+            .child(if p.experimental {
+                role_cover(
+                    d.face(&id),
+                    number,
+                    d.label(&id),
+                    meta.child(
+                        note(format!("@{id}"), p)
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.ok),
+                    ),
+                    p,
+                )
+            } else {
                 row()
                     .w_full()
                     .gap(px(10.))
@@ -219,8 +367,8 @@ impl Desktop {
                             )
                             .child(meta.child(note(format!("@{id}"), p).min_w_0().truncate())),
                     )
-                    .child(glyph("pencil", 15., p.muted)),
-            )
+                    .child(glyph("pencil", 15., p.muted))
+            })
             .child(note(d.caption(&id).to_owned(), p));
         identity = identity.child(note(
             role_model(
@@ -308,6 +456,7 @@ impl Desktop {
                     menu_option(action_row(format!("focus-{inbound}-{target}")), p)
                         .aria_label(format!("{} → {}", d.label(from), d.label(recipient)))
                         .gap(px(6.))
+                        .when(p.experimental, |v| v.bg(p.card).px_1())
                         .py(px(3.))
                         .when(!same, |el| {
                             el.child(glyph(
@@ -319,11 +468,13 @@ impl Desktop {
                         .child(if same {
                             glyph("rotate-cw", 18., p.muted)
                         } else {
-                            avatar(d.face(target), 20.)
+                            role_face(d.face(target), 20., p)
                         })
                         .child(label(name, BODY, p.ink).min_w_0().flex_1().truncate())
                         .when(contains(&d.role(from)["wait_for"], recipient), |v| {
-                            v.child(note("强制等待", p).flex_none())
+                            v.child(note("强制等待", p).flex_none().when(p.experimental, |v| {
+                                v.bg(p.selected).text_color(p.ink).px_1()
+                            }))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.board.focus_role(to.clone());
@@ -393,6 +544,9 @@ impl Desktop {
                 related_hooks = related_hooks.child(
                     menu_option(row().id(("role-hook", index)), p)
                         .aria_label(format!("查看关联 Hook {}", group.name))
+                        .when(p.experimental, |v| {
+                            v.bg(p.card).px_1().border_l_2().border_color(p.ok)
+                        })
                         .gap(px(6.))
                         .py(px(5.))
                         .items_start()
@@ -436,8 +590,8 @@ impl Desktop {
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(SECTION_GAP))
-            .gap(px(10.))
+            .p(px(if p.experimental { 10. } else { SECTION_GAP }))
+            .gap(px(if p.experimental { 7. } else { 10. }))
             .child(identity)
             .child(divider(p))
             .child(targets)

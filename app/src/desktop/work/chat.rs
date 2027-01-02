@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::board::{cutout, lettering};
 use gpui::base::A11yDisabledExt;
 use gpui_component::tooltip::Tooltip;
 use motion::{Entrance, enter};
@@ -15,6 +16,206 @@ const HISTORY_BATCH: usize = 60;
 
 fn chat(command: ChatAction) -> Action {
     Action::Conversation(command)
+}
+
+fn team_cover(face: usize) -> Div {
+    let stage = ink::stage("TEAM", true);
+    let Some(bust) = crate::avatars::cast_bust(face) else {
+        return stage;
+    };
+    let shadow = crate::avatars::cast_shadow(face).expect("cast bust has a shadow");
+    stage.child(
+        div()
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .child(gpui::container_query(move |size, _, _| {
+                let side = (f32::from(size.height) * 1.13).min(f32::from(size.width) * 0.69);
+                div()
+                    .size_full()
+                    .relative()
+                    .child(
+                        img(shadow.clone())
+                            .absolute()
+                            .size(px(side))
+                            .right(px(-side * 0.027))
+                            .bottom(px(-side * 0.077)),
+                    )
+                    .child(
+                        img(bust.clone())
+                            .absolute()
+                            .size(px(side))
+                            .right(px(-side * 0.087))
+                            .bottom(px(-side * 0.103)),
+                    )
+            })),
+    )
+}
+
+const MINT: u32 = 0x55f0dc;
+const SCARLET: u32 = 0xed1028;
+
+// The generic cover illustration is editorial. Only a matched member
+// gets a nameplate, independently of the author labels on each message.
+fn conversation_art(width: f32, member: Option<(usize, String)>, p: Palette) -> Div {
+    let face = member
+        .as_ref()
+        .map_or(crate::avatars::KURISU, |(id, _)| *id);
+    let title = member.map(|(_, name)| name);
+    let paper = ink::print(|w, o, x, y| {
+        let center = o + point(px(x * 0.53), px(y * 0.41));
+        for i in 0..9 {
+            let color = if i % 2 == 0 { ink::PAPER } else { ink::BLACK };
+            ink::star(w, center, (1.56 - i as f32 * 0.15) * y, -1.08, color);
+        }
+        ink::polygon(
+            w,
+            o,
+            rgb(SCARLET).into(),
+            &[
+                (0., y * 0.88),
+                (x, y * 0.55),
+                (x * 0.72, y * 0.72),
+                (x, y * 0.63),
+                (x, y),
+                (0., y),
+            ],
+        );
+        ink::screen(
+            w,
+            o + point(px(x), px(y)),
+            -x,
+            -y * 0.35,
+            rgb(ink::BLACK).into(),
+        );
+    });
+    let cut = ink::print(|w, o, x, y| {
+        for (offset, color) in [(10., ink::BLACK), (6., ink::PAPER), (0., ink::BLACK)] {
+            ink::polygon(
+                w,
+                o + point(px(offset), px(0.)),
+                rgb(color).into(),
+                &[
+                    (-12., 0.),
+                    (x * 0.12, 0.),
+                    (x * 0.015, y * 0.52),
+                    (x * 0.105, y * 0.46),
+                    (x * 0.03, y * 0.79),
+                    (x * 0.19, y * 0.74),
+                    (x * 0.045, y),
+                    (-12., y),
+                ],
+            );
+        }
+    });
+    div()
+        .absolute()
+        .right_0()
+        .top_0()
+        .bottom_0()
+        .w(px(width))
+        .overflow_hidden()
+        .bg(p.panel)
+        .child(paper)
+        .child(gpui::container_query(move |size, _, _| {
+            let height = f32::from(size.height);
+            let mut scene = col().size_full().relative().justify_end().items_center();
+            let side = (width * 1.95).min(height * 1.12);
+            let center = if face == crate::avatars::KURISU {
+                0.555
+            } else {
+                0.5
+            };
+            let top = (height * 0.38 - side * 0.36).max(-side * 0.045);
+            if let Some(actor) = cutout(face, side, width * 0.53 - side * center, top) {
+                scene = scene.child(actor);
+            } else {
+                let side = (width * 0.51).min(128.);
+                scene = scene.child(
+                    div()
+                        .absolute()
+                        .top(relative(0.21))
+                        .p_2()
+                        .bg(p.ink)
+                        .shadow(vec![BoxShadow::new(px(-10.), px(12.), p.panel)])
+                        .child(avatar(face, side)),
+                );
+            }
+            let font = (width * 0.32).min(height * 0.22);
+            scene
+                .child(motion::PortraitCut(("chat-cast", face).into()))
+                .child(cut)
+                .child(
+                    col()
+                        .relative()
+                        .w_full()
+                        .pl(relative(0.17))
+                        .pr_3()
+                        .pb(px(26.))
+                        .pt_3()
+                        .child(ink::print(|w, o, x, y| {
+                            ink::polygon(
+                                w,
+                                o,
+                                rgb(ink::BLACK).into(),
+                                &[(0., y * 0.2), (x, 0.), (x, y * 0.86), (0., y)],
+                            );
+                        }))
+                        .child(lettering("CHAT", font, p.ink).whitespace_nowrap())
+                        .when_some(title, |panel, title| {
+                            panel.child(
+                                label(title, 16., p.panel)
+                                    .font_weight(FontWeight::BLACK)
+                                    .bg(rgb(MINT))
+                                    .px_2()
+                                    .truncate(),
+                            )
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom(px(16.))
+                                .left(relative(0.17))
+                                .w(relative(0.55))
+                                .h(px(7.))
+                                .child(ink::ticket(rgb(MINT).into(), p.panel)),
+                        ),
+                )
+        }))
+}
+
+fn composer_print() -> Div {
+    ink::print(|w, o, x, y| {
+        let paper = rgb(ink::PAPER).into();
+        let black = rgb(ink::BLACK).into();
+        ink::polygon(
+            w,
+            o,
+            rgb(SCARLET).into(),
+            &[
+                (0., 7.),
+                (x * 0.54, 0.),
+                (x * 0.49, 9.),
+                (x, 2.),
+                (x - 8., y * 0.54),
+                (x, y * 0.45),
+                (x - 12., y),
+                (0., y - 6.),
+            ],
+        );
+        ink::polygon(
+            w,
+            o,
+            paper,
+            &[(0., 10.), (x, 2.), (x - 19., y - 6.), (6., y)],
+        );
+        ink::polygon(
+            w,
+            o,
+            black,
+            &[(4., 13.), (x - 6., 6.), (x - 22., y - 10.), (9., y - 3.)],
+        );
+    })
 }
 
 fn transcript_text(text: String, p: Palette) -> Div {
@@ -153,9 +354,10 @@ impl Desktop {
         let model = &self.model;
         let messages = matches!(model.conversation.view, View::Messages | View::Status);
         let pending = model.pending(Page::Chat);
+        let team = matches!(model.conversation.view, View::Team { .. });
         let mut main = col()
             .w_full()
-            .max_w(px(CHAT_WIDTH))
+            .when(!p.experimental || !team, |s| s.max_w(px(CHAT_WIDTH)))
             .flex_1()
             .min_h_0()
             .min_w_0()
@@ -210,18 +412,47 @@ impl Desktop {
                 );
             }
         }
+        let starter = messages
+            && self
+                .model
+                .talk
+                .as_ref()
+                .is_none_or(|thread| thread.messages.is_empty())
+            && self.model.chat_progress().is_none();
+        let cover = starter && p.experimental;
+        let wide = self.content_width(window);
+        let daily = messages && !starter && p.experimental;
+        // Keep a full reading measure even with the project rail open.
+        let reading = (wide * 0.635).clamp(580., 980.).min(wide);
+        let art_width = if daily && wide - reading >= 200. {
+            wide - reading
+        } else {
+            0.
+        };
+        let actor = model.talk.as_ref().and_then(|thread| {
+            let team = thread.team.as_ref()?;
+            let role = team["roles"].as_array()?.first()?;
+            Some(
+                model
+                    .library
+                    .team_face(&thread.id, team, role["id"].as_str()?),
+            )
+        });
+        if cover {
+            // The editor and its scroll view stay on one stable axis. Keep room
+            // for the cut-in without starving the controls in a narrow split.
+            let width = (wide * 0.57).clamp(532., 830.).min(wide);
+            main = main.w(px(width)).ml(px(((wide - width) * 0.11).max(0.)));
+        } else if daily {
+            main = main.max_w_full().w(px(wide - art_width));
+        }
         main = match &self.model.conversation.view {
-            View::Messages | View::Status => {
-                let starter = self
-                    .model
-                    .talk
-                    .as_ref()
-                    .is_none_or(|thread| thread.messages.is_empty())
-                    && self.model.chat_progress().is_none();
-                main.child(self.chat_stream(starter, window, cx))
-                    .child(self.chat_composer(starter, pending.is_empty(), window, cx))
-                    .when(starter, |view| view.child(div().flex_1().min_h_0()))
-            }
+            View::Messages | View::Status => main
+                .child(self.chat_stream(starter, window, cx))
+                .child(self.chat_composer(starter, pending.is_empty(), window, cx))
+                .when(starter, |view| {
+                    view.child(div().flex_1().min_h_0().when(cover, |v| v.max_h(px(90.))))
+                }),
             View::Team {
                 snapshot,
                 selected,
@@ -243,9 +474,54 @@ impl Desktop {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .items_center()
+            .relative()
+            .when(!cover && !daily, |s| s.items_center())
+            .when(cover, |s| {
+                s.child(match actor {
+                    None | Some(crate::avatars::KURISU) => ink::cover(false),
+                    Some(crate::avatars::OKABE) => ink::cover(true),
+                    Some(face) => team_cover(face),
+                })
+            })
+            .when(daily, |s| {
+                s.bg(p.panel).child(ink::print(|w, o, x, y| {
+                    ink::screen(
+                        w,
+                        o + point(px(0.), px(y)),
+                        x.min(700.),
+                        -y * 0.6,
+                        rgb(0x2a252c).into(),
+                    );
+                }))
+            })
+            .when(art_width > 0., |s| {
+                let member = self.chat_protagonist();
+                s.child(conversation_art(art_width, member, p))
+            })
             .child(main)
             .into_any_element()
+    }
+
+    // The team digest covers the role definitions, not the avatar preferences.
+    // Only the current addressee can use the current team's artwork.
+    fn chat_protagonist(&self) -> Option<(usize, String)> {
+        let [id] = self.model.conversation.recipients.ids.as_slice() else {
+            return None;
+        };
+        if !self.model.recipients_current() {
+            return None;
+        }
+        let thread = self.model.talk.as_ref()?;
+        let team = thread.team.as_ref()?;
+        let role = team["roles"]
+            .as_array()?
+            .iter()
+            .find(|r| r["id"] == id.as_str())?;
+        let name = role["name"].as_str().unwrap_or(id);
+        Some((
+            self.model.library.team_face(&thread.id, team, id),
+            format!("点名 · {name}"),
+        ))
     }
 
     pub(in crate::desktop) fn chat_model(&self) -> String {
@@ -282,9 +558,11 @@ impl Desktop {
         }
         let mut replies = col().w_full().min_w_0().flex_none().gap_3();
         for assistant in &batch.assistants {
-            let title = team::member_name(&assistant.role, Some(&assistant.name));
-            replies =
-                replies.child(self.chat_batch_view(&assistant.batch, Some(title), structured));
+            replies = replies.child(self.chat_batch_view(
+                &assistant.batch,
+                Some((&assistant.role, &assistant.name)),
+                structured,
+            ));
         }
         if !batch.text.is_empty()
             || batch.progress.as_ref().is_some_and(|s| !s.is_empty())
@@ -299,10 +577,11 @@ impl Desktop {
     fn chat_batch_view(
         &self,
         batch: &orbita::workflow::chat::ChatBatch,
-        sender: Option<String>,
+        member: Option<(&str, &str)>,
         structured: bool,
     ) -> Div {
         let p = self.palette;
+        let sender = member.map(|(role, name)| team::member_name(role, Some(name)));
         let tools = batch.tools.as_deref().unwrap_or_default();
         let phase = if let Some(state) = batch.phase.as_deref() {
             match state {
@@ -331,6 +610,9 @@ impl Desktop {
                 .child(transcript::author_icon("bot", p.accent, p.soft))
                 .child(
                     label(sender.as_deref().unwrap_or(phase).to_owned(), BODY, p.ink)
+                        .when(p.experimental, |title| {
+                            title.font_weight(FontWeight::BLACK).text_color(rgb(MINT))
+                        })
                         .min_w_0()
                         .truncate(),
                 )
@@ -353,6 +635,7 @@ impl Desktop {
         }
         for tool in tools.iter().skip(tools.len().saturating_sub(6)) {
             let (state, tint) = match tool.status {
+                "running" if p.experimental => ("执行中", rgb(MINT).into()),
                 "running" => ("执行中", p.accent),
                 "ok" => ("成功", p.ok),
                 "error" => ("失败", p.danger),
@@ -362,6 +645,15 @@ impl Desktop {
                 row()
                     .gap_2()
                     .flex_none()
+                    .when(p.experimental, |r| {
+                        r.border_l_4().border_color(tint).pl_2().py_1().bg(
+                            if tool.status == "running" {
+                                rgb(0x10383b).into()
+                            } else {
+                                p.panel
+                            },
+                        )
+                    })
                     .when(tool.nested, |r| r.pl_4())
                     .child(glyph("wrench", 14., tint))
                     .child(label(
@@ -369,7 +661,12 @@ impl Desktop {
                         BODY,
                         p.ink,
                     ))
-                    .child(label(state, CAPTION, tint))
+                    .child(
+                        label(state, CAPTION, tint)
+                            .when(p.experimental && tool.status == "running", |s| {
+                                s.text_color(p.ink).font_weight(FontWeight::BOLD)
+                            }),
+                    )
                     .when_some(tool.output_bytes, |r, bytes| {
                         r.child(label(format!("文本 {bytes} B"), CAPTION, p.muted))
                     }),
@@ -451,20 +748,42 @@ impl Desktop {
             .track_scroll(&self.work.messages)
             .px(px(PAGE_PAD))
             .py_3()
+            .when(starter && p.experimental, |s| s.flex_grow(3.))
             .gap(px(20.));
         let empty_thread = orbita_app::chat::Chat::default();
         let thread = self.model.talk.as_ref().unwrap_or(&empty_thread);
         if starter {
+            let compact = p.experimental
+                && (self.content_height(window) < 660. || self.content_width(window) < 965.);
+            let identity_height = if !p.experimental {
+                76.
+            } else if compact {
+                146.
+            } else {
+                204.
+            };
             let intro = col()
                 .size_full()
                 .items_center()
                 .justify_end()
                 .gap_4()
                 .pb_2()
-                .child(self.chat_identity(cx))
+                .when(p.experimental, |s| s.gap_2().pb_0())
+                .child(self.chat_identity(compact, cx))
                 .child(
-                    label("今天想一起做什么？", 27., p.ink)
-                        .font_weight(FontWeight::SEMIBOLD)
+                    label("今天想一起做什么？", if compact { 23. } else { 27. }, p.ink)
+                        .when(p.experimental, |s| {
+                            s.px_4()
+                                .py_1()
+                                .italic()
+                                .bg(p.panel)
+                                .shadow(vec![BoxShadow::new(px(-6.), px(4.), p.accent_fill)])
+                        })
+                        .font_weight(if p.experimental {
+                            FontWeight::BLACK
+                        } else {
+                            FontWeight::SEMIBOLD
+                        })
                         .text_center(),
                 );
             // Let the composer finish sizing first. A partially visible title
@@ -472,8 +791,8 @@ impl Desktop {
             return stream.overflow_hidden().child(gpui::container_query(
                 move |size, window, _| {
                     let scale = f32::from(window.rem_size()) / BODY;
-                    let fits =
-                        size.height >= px(76. + 68. * scale) && size.width >= px(285. * scale);
+                    let fits = size.height >= px(identity_height + 68. * scale)
+                        && size.width >= px(285. * scale);
                     div().size_full().when(fits, |v| {
                         v.child(enter(intro, "chat-intro", Entrance::Content))
                     })
@@ -526,6 +845,9 @@ impl Desktop {
                     .py_2()
                     .rounded(px(12.))
                     .bg(p.card)
+                    .when(p.experimental, |s| {
+                        s.rounded_none().border_l_4().border_color(rgb(MINT))
+                    })
                     .child(glyph("lightbulb", 16., p.warn))
                     .child(
                         label(suggestion.to_owned(), 13., p.muted)
@@ -555,6 +877,7 @@ impl Desktop {
     ) -> Div {
         let branch = self.composer_branch(cx);
         let p = self.palette;
+        let daily = p.experimental && !starter;
         let has_project = self.model.library.project().is_some();
         let ready = available
             && !self.model.conversation.draft_conflict
@@ -574,13 +897,16 @@ impl Desktop {
         let model_picker = menu_option(action_row("choose-model"), p)
             .aria_label(model_tip.clone())
             .w_auto()
-            .max_w(relative(0.68))
+            .max_w(relative(if daily { 0.61 } else { 0.68 }))
             .h(px(32.))
             .gap_1()
             .px_2()
             .bg(transparent_black())
             .child(
                 label(model_label, BODY, p.ink)
+                    .when(daily, |s| {
+                        s.text_color(rgb(MINT)).font_weight(FontWeight::BOLD)
+                    })
                     .min_w_0()
                     .max_w(relative(1.))
                     .truncate(),
@@ -600,45 +926,67 @@ impl Desktop {
         } else {
             "选择项目后可发送"
         };
-        let send = if let Some(token) = stop {
-            icon_button("send-chat-stop", "square", p)
+        let action = |id: &'static str, icon: &str, enabled: bool| {
+            let mut palette = p;
+            if daily && enabled && icon == "arrow-up" {
+                palette.ink = p.panel;
+                palette.selected = p.ink;
+            }
+            icon_button(id, icon, palette)
                 .size(px(32.))
+                .bg(p.control)
+                .text_color(if enabled { p.ink } else { p.disabled })
+                .when(p.experimental, |b| {
+                    b.w(px(48.))
+                        .rounded_none()
+                        .border_2()
+                        .border_color(if enabled { p.ink } else { p.muted })
+                        .bg(if enabled { p.accent_fill } else { p.panel })
+                })
+        };
+        let send = if let Some(token) = stop {
+            action("send-chat-stop", "square", true)
+                .when(p.experimental, |b| {
+                    b.bg(p.panel).border_color(p.accent_fill).border_4()
+                })
                 .aria_label("停止回复")
                 .tooltip(|w, c| Tooltip::new("停止回复").build(w, c))
-                .bg(p.control)
-                .text_color(p.ink)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.dispatch(chat(ChatAction::StopReply(token.clone())), window, cx);
                 }))
                 .into_any_element()
         } else if generating {
-            icon_button("send-chat-stopping", "square", p)
-                .size(px(32.))
+            action("send-chat-stopping", "square", false)
                 .aria_label("正在停止回复")
-                .bg(p.control)
-                .text_color(p.disabled)
                 .opacity(0.52)
                 .tab_stop(false)
                 .cursor_default()
                 .a11y_disabled(true)
                 .into_any_element()
         } else {
-            let button = icon_button("send-chat", "arrow-up", p)
-                .size(px(32.))
+            let button = action("send-chat", "arrow-up", send_enabled)
+                .when(p.experimental, |b| {
+                    b.w(px(88.)).gap_1().child(
+                        div()
+                            .italic()
+                            .font_weight(FontWeight::BLACK)
+                            .text_size(px(15.))
+                            .child("SEND"),
+                    )
+                })
+                .when(daily && send_enabled, |b| {
+                    b.bg(rgb(MINT)).text_color(p.panel).border_color(rgb(MINT))
+                })
                 .aria_label(send_tip)
                 .tooltip(move |w, c| Tooltip::new(send_tip).build(w, c));
             if send_enabled {
                 button
-                    .bg(p.control)
-                    .text_color(p.ink)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.dispatch(Action::Send, window, cx);
                     }))
                     .into_any_element()
             } else {
                 button
-                    .bg(p.control)
-                    .text_color(p.disabled)
                     .opacity(0.52)
                     .tab_stop(false)
                     .cursor_default()
@@ -672,6 +1020,46 @@ impl Desktop {
             .bg(p.card)
             .border_1()
             .border_color(p.line)
+            .when(daily, |frame| {
+                frame
+                    .relative()
+                    .rounded_none()
+                    .bg(transparent_black())
+                    .border_0()
+                    .pl(px(16.))
+                    .pr(px(32.))
+                    .py(px(11.))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(-7.))
+                            .bottom(px(-5.))
+                            .left(px(-6.))
+                            .right(px(-9.))
+                            .child(composer_print()),
+                    )
+            })
+            .when(p.experimental && starter, |frame| {
+                frame
+                    .relative()
+                    .rounded_none()
+                    .bg(p.panel)
+                    .border(px(3.))
+                    .border_color(p.ink)
+                    .shadow(vec![
+                        BoxShadow::new(px(7.), px(6.), p.accent_fill),
+                        BoxShadow::new(px(10.), px(9.), p.panel),
+                    ])
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(-3.))
+                            .left(px(-2.))
+                            .w(relative(0.26))
+                            .h(px(9.))
+                            .child(ink::ticket(p.accent_fill, p.ink)),
+                    )
+            })
             .gap(px(if starter { 4. } else { 3. }))
             .flex_none()
             .child(
@@ -791,6 +1179,10 @@ impl Desktop {
             .items_center()
             .px_2()
             .pt_1()
+            .when(p.experimental, |footer| footer.mt_1().py_1().bg(p.panel))
+            .when(daily, |s| {
+                s.pr(px(24.)).border_l_4().border_color(rgb(MINT))
+            })
             .gap_3()
             .child(project_status)
             .when_some(branch, |footer, branch| {
@@ -829,17 +1221,42 @@ impl Desktop {
             conversation::REQUEST
         };
         let ready = !self.model.value(key).trim().is_empty();
+        let title = if studio {
+            "工作流目标"
+        } else {
+            "模板需求"
+        };
+        let editor = self.field(key, "描述期望的结果、参与角色和验收条件…", true, window, cx);
         let mut body = scroll("chat-request")
             .p_6()
-            .child(section(
-                if studio {
-                    "工作流目标"
-                } else {
-                    "模板需求"
-                },
-                p,
-            ))
-            .child(self.field(key, "描述期望的结果、参与角色和验收条件…", true, window, cx));
+            .child(if p.experimental {
+                work_stage(if studio { "STUDIO" } else { "DRAFT" })
+                    .h(px(if self.content_height(window) < 650. {
+                        84.
+                    } else {
+                        126.
+                    }))
+                    .justify_end()
+                    .items_start()
+                    .pl_4()
+                    .pb_3()
+                    .child(work_ticket(title, 19., p.ink, p))
+            } else {
+                section(title, p)
+            })
+            .child(if p.experimental {
+                col()
+                    .flex_none()
+                    .min_w_0()
+                    .bg(p.panel)
+                    .border_2()
+                    .border_color(p.ink)
+                    .shadow(vec![BoxShadow::new(px(5.), px(5.), p.accent_fill)])
+                    .child(editor)
+                    .into_any_element()
+            } else {
+                editor
+            });
         let mut actions = row()
             .flex_wrap()
             .gap_2()
@@ -890,7 +1307,11 @@ impl Desktop {
             ..
         } = &self.model.conversation.view
         {
-            body = body.child(separator(p));
+            body = body.child(if p.experimental {
+                div().relative().flex_none().h(px(8.)).child(ink::rule())
+            } else {
+                separator(p)
+            });
             match orbita_app::engine::workflows::Workflow::from_definition(value) {
                 Ok(flow) => {
                     body = body.child(section(
@@ -909,7 +1330,14 @@ impl Desktop {
                             role.name
                         };
                         body = body
-                            .child(label(name, BODY, p.ink).flex_none())
+                            .child(if p.experimental {
+                                row()
+                                    .flex_none()
+                                    .min_w_0()
+                                    .child(work_ticket(name, 16., p.ink, p))
+                            } else {
+                                label(name, BODY, p.ink).flex_none()
+                            })
                             .child(label(role.prompt, CAPTION, p.muted).flex_none());
                     }
                 }

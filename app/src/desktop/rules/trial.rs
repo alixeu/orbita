@@ -80,28 +80,13 @@ impl Desktop {
         let d = probe.temp.as_deref().unwrap_or(d);
         let p = self.palette;
         let mut input = scroll("trial-input")
+            .when(p.experimental, |v| v.bg(p.bg).px_3())
             .min_w_0()
             .gap(px(8.))
-            .child(head("事件来源", p))
+            .child(section_title("事件来源", p))
             .child(choices(d, &probe.id, true, p, cx))
             .child(head("触发时机", p).mt(px(8.)))
-            .child(
-                wrap().children(
-                    Event::ALL
-                        .into_iter()
-                        .filter(|e| e.global() == probe.id.is_empty())
-                        .map(|event| {
-                            chip(
-                                cx,
-                                p,
-                                event.name(),
-                                event_name(event),
-                                probe.event == event,
-                                Cmd::Event(event),
-                            )
-                        }),
-                ),
-            );
+            .child(events(probe.event, Some(probe.id.is_empty()), p, cx));
         input = input
             .child(
                 head(
@@ -136,7 +121,7 @@ impl Desktop {
             ));
             let fields = probe.fields();
             input = input
-                .child(head("模拟数据", p).mt(px(8.)))
+                .child(section_title("模拟数据", p).mt(px(8.)))
                 .child(label(
                     if probe.event == Event::AfterTool && probe.status != "succeeded" {
                         "失败或取消时没有成功回执。未填写的字段视为缺失。"
@@ -161,6 +146,15 @@ impl Desktop {
                     )
                 }));
             if let Some(f) = fields.iter().find(|f| f.key == probe.field) {
+                if p.experimental {
+                    input = input.child(
+                        head(f.field.label.clone(), p)
+                            .bg(p.panel)
+                            .p_2()
+                            .border_l_4()
+                            .border_color(p.accent_fill),
+                    );
+                }
                 let options = f.options(d);
                 if options.is_empty() {
                     let mixed = f.field.has_integer_alternative();
@@ -213,11 +207,12 @@ impl Desktop {
             }
         }
         let mut result = scroll("trial-result")
+            .when(p.experimental, |v| v.px_3())
             .min_w_0()
             .gap(px(8.))
             .border_l_1()
             .border_color(p.line)
-            .child(head(
+            .child(section_title(
                 if probe.temp.is_some() {
                     "匹配结果 · 含未应用修改"
                 } else {
@@ -226,7 +221,12 @@ impl Desktop {
                 p,
             ));
         match probe.report(d) {
-            Err(error) => result = result.child(label(format!("{error:#}"), 13., p.danger)),
+            Err(error) => {
+                result = result.child(
+                    label(format!("{error:#}"), 13., p.danger)
+                        .when(p.experimental, |s| s.bg(p.soft).p_2().flex_none()),
+                )
+            }
             Ok(report) => {
                 let steps = report["steps"]
                     .as_array()
@@ -239,11 +239,23 @@ impl Desktop {
                         record.push(format!("{} · {}", field.label, field.display(d, value)));
                     }
                 }
-                result = result.child(label(
-                    format!("{} 条命中 · {} 条跳过", hits, steps.len() - hits),
-                    14.,
-                    p.ink,
-                ));
+                let skipped = steps.len() - hits;
+                result = result.child(if p.experimental {
+                    signal(p, if hits > 0 { p.ok } else { p.line })
+                        .child(
+                            wrap()
+                                .gap_3()
+                                .child(
+                                    label(format!("{hits} 条命中"), 18., p.ok)
+                                        .italic()
+                                        .font_weight(FontWeight::BLACK),
+                                )
+                                .child(head(format!("{skipped} 条跳过"), p)),
+                        )
+                        .child(label(record[0].clone(), CAPTION, p.muted))
+                } else {
+                    label(format!("{hits} 条命中 · {skipped} 条跳过"), 14., p.ink)
+                });
                 if steps.is_empty() {
                     record.push("没有声明规则".into());
                     result = result.child(label(
@@ -306,23 +318,31 @@ impl Desktop {
                         "跳过 · 条件未满足或预览数据缺失".into()
                     };
                     record.push(format!("{name} · {reason}"));
-                    let mut detail = section()
-                        .child(divider(p))
-                        .child(
-                            row()
-                                .gap_2()
-                                .child(glyph(
-                                    if matched {
-                                        "circle-check"
-                                    } else {
-                                        "circle-dashed"
-                                    },
-                                    16.,
-                                    if matched { p.ok } else { p.muted },
-                                ))
-                                .child(head(name.to_owned(), p).flex_1().min_w_0()),
-                        )
-                        .child(label(reason, 12., if matched { p.ok } else { p.muted }));
+                    let mut detail = if p.experimental {
+                        signal(p, if matched { p.ok } else { p.line })
+                    } else {
+                        section().child(divider(p))
+                    }
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(glyph(
+                                if matched {
+                                    "circle-check"
+                                } else {
+                                    "circle-dashed"
+                                },
+                                16.,
+                                if matched { p.ok } else { p.muted },
+                            ))
+                            .when(p.experimental, |s| s.child(ordinal(index, p)))
+                            .child(head(name.to_owned(), p).flex_1().min_w_0()),
+                    )
+                    .child(label(
+                        reason,
+                        12.,
+                        if matched { p.ok } else { p.muted },
+                    ));
                     if let Some((_, h)) = found {
                         if h.tool == probe.tool && h.event.tool() {
                             let fields = rules::fields(h.event, &h.tool);
@@ -359,7 +379,11 @@ impl Desktop {
                         } else {
                             rules::action(d, handler)
                         };
-                        detail = detail.child(label(action, CAPTION, p.muted));
+                        detail =
+                            detail
+                                .child(label(action, CAPTION, p.muted).when(p.experimental, |s| {
+                                    s.bg(p.card).p_2().text_color(p.ink)
+                                }));
                     }
                     result = result.child(enter(
                         detail,
@@ -393,7 +417,7 @@ impl Desktop {
         if !probe.history.is_empty() {
             result = result
                 .child(divider(p))
-                .child(head("模拟记录 · 仅本次窗口", p));
+                .child(section_title("模拟记录 · 仅本次窗口", p));
             for summary in &probe.history {
                 result = result
                     .child(label(summary.clone(), CAPTION, p.ink))

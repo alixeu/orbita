@@ -26,7 +26,10 @@ fn delta<'a>(before: &'a str, after: &'a str) -> (&'a str, &'a str) {
 
 fn diff(before: &str, after: &str, p: Palette) -> Div {
     let (old, new) = delta(before, after);
-    let mut v = col().gap_1().flex_none();
+    let mut v = col()
+        .gap_1()
+        .flex_none()
+        .when(p.experimental, |v| v.bg(p.well).p_2());
     if before == after {
         return v.child(note("指令无变化", p));
     }
@@ -62,17 +65,20 @@ impl Desktop {
             Screen::Connect => {
                 let mut sources = row().gap_1().flex_wrap();
                 for from in targets.iter().filter(|id| !d.is_web(id)) {
-                    sources = sources.child(choice(
-                        format!("source-{from}"),
-                        format!("{} · @{from}", d.label(from)),
-                        from == current,
-                        C::Connect(from.clone()),
-                        p,
-                        cx,
-                    ));
+                    sources = sources.child(
+                        choice(
+                            format!("source-{from}"),
+                            format!("{} · @{from}", d.label(from)),
+                            from == current,
+                            C::Connect(from.clone()),
+                            p,
+                            cx,
+                        )
+                        .when(p.experimental, |v| v.child(portrait(d.face(from), 26.))),
+                    );
                 }
                 body = body
-                    .child(heading("发起角色", p))
+                    .child(section("发起角色", p))
                     .child(sources)
                     .child(note(
                         "委派说明写入来源角色的指令。可按需调用，也可以交给同角色的新会话。",
@@ -98,13 +104,13 @@ impl Desktop {
                         ));
                     }
                     body = body
-                        .child(block().child(heading("常用组合", p)).child(presets))
+                        .child(block().child(section("常用组合", p)).child(presets))
                         .child(divider(p));
                 }
                 body = body.child(
                     row()
                         .justify_between()
-                        .child(heading("接收角色", p))
+                        .child(section("接收角色", p))
                         .child(btn("new-connection", "＋ 新建协作角色", C::Custom, p, cx)),
                 );
             }
@@ -147,8 +153,19 @@ impl Desktop {
             let selected =
                 s.screen == Screen::Reviewers && s.reviewer.as_deref() == Some(id.as_str());
             let mut line = click(format!("pick-{id}"), p, cmd, cx)
+                .aria_selected(selected)
+                .aria_label(format!("{name}  @{id}"))
                 .bg(row_selection(p, selected))
-                .child(avatar(if pending { s.face } else { d.face(&id) }, 35.))
+                .when(p.experimental, |v| {
+                    v.bg(if selected { p.selected } else { p.card })
+                        .border_l_4()
+                        .border_color(if selected { p.ink } else { p.accent_fill })
+                })
+                .child(role_face(
+                    if pending { s.face } else { d.face(&id) },
+                    35.,
+                    p,
+                ))
                 .child(
                     col()
                         .flex_1()
@@ -171,7 +188,15 @@ impl Desktop {
                     line = line.child(label("已引用", CAPTION, p.muted));
                 }
             }
-            body = body.child(line.child(glyph("chevron-right", 14., p.faint)));
+            body = body.child(line.child(glyph(
+                if selected && p.experimental {
+                    "circle-check"
+                } else {
+                    "chevron-right"
+                },
+                14.,
+                p.faint,
+            )));
         }
         if count == 0 {
             body = body.child(note("没有匹配的角色。", p));
@@ -187,15 +212,29 @@ impl Desktop {
         let d = self.model.studio.design().unwrap();
         let web = edit::web(&s.role);
         let name = s.role["name"].as_str().unwrap_or(&id);
-        let mut form = col().gap(px(SECTION_GAP)).child(
+        let mut form = col().gap(px(SECTION_GAP)).child(if p.experimental {
+            row()
+                .flex_none()
+                .gap_2()
+                .child(portrait(d.face(&source), 44.))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(heading(d.label(&source).to_owned(), p).truncate())
+                        .child(label(format!("@{source}"), CAPTION, p.ok).truncate()),
+                )
+                .child(glyph("arrow-right", 20., p.ok))
+                .child(paper_title(name.to_owned(), 17., p).flex_1())
+        } else {
             row()
                 .gap_2()
                 .child(avatar(d.face(&source), 30.))
                 .child(heading(d.label(&source).to_owned(), p).truncate())
                 .child(glyph("arrow-right", 15., p.muted))
                 .child(avatar(s.face, 30.))
-                .child(heading(format!("{name}  @{id}"), p).truncate()),
-        );
+                .child(heading(format!("{name}  @{id}"), p).truncate())
+        });
         if s.new {
             form = form.child(note("采纳时会同时创建该角色并写入委派说明。", p));
         }
@@ -359,9 +398,11 @@ impl Desktop {
         let d = self.model.studio.design().unwrap();
         let s = &self.model.studio.inspector;
         let root = s.source == d.entry();
-        let mut form = col()
-            .gap_3()
-            .child(heading(format!("{} · 返回前", d.label(&s.source)), p));
+        let mut form = col().gap_3().child(if p.experimental {
+            role_strip(d.face(&s.source), d.label(&s.source), "返回前", p)
+        } else {
+            heading(format!("{} · 返回前", d.label(&s.source)), p)
+        });
         if root {
             form = form.child(
                 tabs(p)
@@ -395,8 +436,11 @@ impl Desktop {
         let reviewer = s.reviewer.as_deref();
         order = order.child(
             click("pick-reviewer", p, C::Reviewers, cx)
+                .when(p.experimental, |v| {
+                    v.bg(p.control).border_l_4().border_color(p.accent_fill)
+                })
                 .child(match reviewer {
-                    Some(id) => avatar(d.face(id), 34.),
+                    Some(id) => role_face(d.face(id), 34., p),
                     None => row()
                         .size(px(34.))
                         .flex_none()
@@ -432,6 +476,10 @@ impl Desktop {
             form = form
                 .child(
                     click("show-changes", p, C::Profiles, cx)
+                        .aria_expanded(s.profiles)
+                        .when(p.experimental, |v| {
+                            v.bg(if s.profiles { p.selected } else { p.card })
+                        })
                         .child(glyph(
                             if s.profiles {
                                 "chevron-down"

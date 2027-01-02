@@ -36,6 +36,8 @@ pub(super) struct Live {
     hover: Option<String>,
     center_inspected: bool,
     inspect: Option<String>,
+    // Presentation only. The evidence and saved location still name the receipt.
+    hook_origin: Option<String>,
     expanded_receipt: Option<String>,
     more: Option<FocusHandle>,
     more_button: Option<FocusHandle>,
@@ -44,6 +46,7 @@ pub(super) struct Live {
     geometry: timeline::Geometry,
     timeline_scroll: ScrollHandle,
     history_scroll: ScrollHandle,
+    pub(super) replay: Option<Replay>,
     time_zoom: usize,
     time_offset: f64,
     hook_menu: Option<String>,
@@ -58,6 +61,12 @@ pub(super) struct Live {
     pan: (f32, f32),
     drag: Option<Point<Pixels>>,
 }
+// Review a completed run without changing its saved location or executing it.
+pub(super) struct Replay {
+    id: String,
+    playing: bool,
+}
+
 const HEADER: f32 = 52.;
 
 fn tab(
@@ -74,6 +83,13 @@ fn tab(
 }
 
 impl Live {
+    fn time_selection(&self) -> Option<(&str, Option<&str>)> {
+        self.inspect
+            .as_deref()
+            .map(|id| (id, self.hook_origin.as_deref()))
+            .or_else(|| self.replay.as_ref().map(|r| (r.id.as_str(), None)))
+    }
+
     fn matches_run(
         &self,
         run: &orbita_app::engine::Run,
@@ -85,12 +101,14 @@ impl Live {
     }
 
     fn switch_view(&mut self, view: View) {
+        self.replay = None;
         self.more = None;
         self.hook_menu = None;
         self.hover = None;
         self.view = view;
         if !matches!(view, View::Graph | View::Time) {
             self.inspect = None;
+            self.hook_origin = None;
         }
     }
 
@@ -163,12 +181,18 @@ impl Live {
     }
 
     fn select_evidence(&mut self, id: String) {
+        self.replay = None;
         self.center_inspected = self.zoom > 0.;
         self.history_scroll = ScrollHandle::default();
-        self.inspect = Some(id);
+        if self.inspect.as_ref() != Some(&id) {
+            // A link in the evidence drawer may lead from a session to its
+            // receipt. Lanes validates membership before using this hint.
+            self.hook_origin = self.inspect.replace(id);
+        }
         self.hover = None;
     }
 }
+
 fn status(status: &str, p: Palette) -> (&'static str, &'static str, Hsla) {
     match status {
         "done" => ("已完成", "circle-check", p.ok),
@@ -438,6 +462,31 @@ fn hook_times(n: &Node, start: i64) -> String {
 }
 
 impl Desktop {
+    fn execution_title(&self, n: &Node, identity: &records::Identity) -> String {
+        if !self.palette.experimental || n.kind != "agent" {
+            return n.title.clone();
+        }
+        let role = self
+            .model
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.roles.iter().find(|r| r.id == n.role))
+            .map(|r| r.name.as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&n.role);
+        // Keep the individual review stage, even when all three use one reviewer.
+        let name = if role.is_empty() || (identity.engine_review() && !n.title.is_empty()) {
+            &n.title
+        } else {
+            role
+        };
+        if n.attempt > 1 || n.status == "failed" {
+            format!("{name} · 第 {} 次", n.attempt)
+        } else {
+            name.to_owned()
+        }
+    }
+
     fn remember_live_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self
             .live
@@ -451,6 +500,7 @@ impl Desktop {
 
     fn close_evidence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.live.inspect = None;
+        self.live.hook_origin = None;
         self.live.hover = None;
         self.remember_live_location(window, cx);
         cx.notify();
@@ -526,7 +576,7 @@ impl Desktop {
         let mut track = row()
             .relative()
             .flex_none()
-            .rounded(px(11.))
+            .when(!p.experimental, |s| s.rounded(px(11.)))
             .bg(p.control)
             .p(px(3.));
         // Secondary views live in the menu. Neither segment is active there.
@@ -554,13 +604,19 @@ impl Desktop {
                     .top(px(3.))
                     .w(px(width))
                     .h(px(28.))
-                    .rounded(px(8.))
-                    .bg(p.card)
-                    .border_1()
-                    .border_color(p.line)
-                    .shadow(vec![
-                        BoxShadow::new(px(0.), px(1.), p.shadow.opacity(0.5)).blur_radius(px(3.)),
-                    ]),
+                    .when(p.experimental, |s| {
+                        s.child(ink::ticket(p.accent_fill, rgb(ink::BLACK).into()))
+                    })
+                    .when(!p.experimental, |s| {
+                        s.rounded(px(8.))
+                            .bg(p.card)
+                            .border_1()
+                            .border_color(p.line)
+                            .shadow(vec![
+                                BoxShadow::new(px(0.), px(1.), p.shadow.opacity(0.5))
+                                    .blur_radius(px(3.)),
+                            ])
+                    }),
             );
         }
         for (view, title, icon) in [
@@ -696,14 +752,16 @@ impl Desktop {
             self.live.switch_view(view);
             if matches!(view, View::Graph | View::Time)
                 && let Some(id) = selected
-                && let Some(i) = nodes.iter().position(|node| node.id == id)
+                && nodes.iter().any(|node| node.id == id)
             {
                 self.live.select_evidence(id.to_owned());
                 self.live.center_inspected = true;
                 if view == View::Time {
                     let mut rows = lanes.rows.clone();
                     rows.sort_by_key(|&j| nodes[j].at);
-                    if let Some(index) = rows.iter().position(|&j| j == i) {
+                    if let Some(index) =
+                        lanes.selected_row(&rows, &nodes, self.live.time_selection())
+                    {
                         self.live.timeline_scroll.scroll_to_item(index + 1);
                     }
                 }
@@ -781,8 +839,8 @@ impl Desktop {
         let scale = f32::from(window.rem_size()) / BODY;
         let header = HEADER.max(42. * scale);
         let sidebar_width = self.sidebar_width(window);
-        let hidden = sidebar_width < 116.;
-        let inset = if window.is_fullscreen() {
+        let hidden = !p.experimental && sidebar_width < 116.;
+        let inset = if p.experimental || window.is_fullscreen() {
             12.
         } else {
             (84. - sidebar_width).max(12.)
@@ -930,11 +988,23 @@ impl Desktop {
                         )
                         .truncate(),
                     )
-                    .child(
+                    .child(if p.experimental {
+                        row()
+                            .relative()
+                            .px_3()
+                            .min_w_0()
+                            .child(ink::ticket(p.ink, p.accent_fill))
+                            .child(
+                                label(caption(subject, 96), 15., p.panel)
+                                    .font_weight(FontWeight::BOLD)
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                    } else {
                         label(caption(subject, 96), 15., p.ink)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .truncate(),
-                    ),
+                            .truncate()
+                    }),
             );
         let open_actions = |from_menu: bool| {
             let target =
@@ -1011,6 +1081,9 @@ impl Desktop {
         let mut menu = self.live.more.as_ref().map(|first| {
             let mut menu = col()
                 .id("live-menu")
+                .when(p.experimental, |s| {
+                    s.bg(p.panel).border_t_4().border_color(p.accent_fill)
+                })
                 .tab_group()
                 .aria_label("运行操作")
                 .min_h_0()
@@ -1029,6 +1102,14 @@ impl Desktop {
                     }
                     c.stop_propagation();
                 }));
+            if p.experimental {
+                menu = menu.child(
+                    label("运行视图", CAPTION, p.ok)
+                        .font_weight(FontWeight::BOLD)
+                        .px_2()
+                        .flex_none(),
+                );
+            }
             for (view, id, title, icon) in [
                 (
                     View::Sessions,
@@ -1059,6 +1140,14 @@ impl Desktop {
                 );
             }
             menu = menu.child(divider(p));
+            if p.experimental {
+                menu = menu.child(
+                    label("记录与操作", CAPTION, p.ok)
+                        .font_weight(FontWeight::BOLD)
+                        .px_2()
+                        .flex_none(),
+                );
+            }
             if let Some(index) = failure {
                 let id = nodes[index].id.clone();
                 let title = if run.action_failed() {
@@ -1334,22 +1423,29 @@ impl Desktop {
                             .w(px(tools_width))
                             .flex_none()
                             .p_1()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(p.line)
-                            .bg(p.overlay)
+                            .when(p.experimental, |s| {
+                                s.relative().px_3().child(ink::ticket(p.panel, p.ink))
+                            })
+                            .when(!p.experimental, |s| {
+                                s.rounded(px(12.))
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .bg(p.overlay)
+                                    .shadow(vec![
+                                        BoxShadow::new(px(0.), px(2.), p.shadow.opacity(0.6))
+                                            .blur_radius(px(9.)),
+                                    ])
+                            })
                             .occlude()
-                            .shadow(vec![
-                                BoxShadow::new(px(0.), px(2.), p.shadow.opacity(0.6))
-                                    .blur_radius(px(9.)),
-                            ])
                             .child(tools),
                     ),
                 );
                 graph.pb(px(50.)).into_any_element()
             }
         } else if self.live.view == View::Time {
-            menu = menu.map(|m| m.child(row().flex_none().child(self.timeline_controls(cx))));
+            if !p.experimental || !timeline::score_tools_fit(workspace, scale) {
+                menu = menu.map(|m| m.child(row().flex_none().child(self.timeline_controls(cx))));
+            }
             self.timeline(&lanes, &nodes, &facts, workspace, scale, cx)
         } else {
             self.trace_list(&nodes, &facts, cx)
@@ -1419,6 +1515,23 @@ impl Desktop {
                         .min_h_0()
                         .overflow_hidden()
                         .relative()
+                        .when(
+                            p.experimental
+                                && (!matches!(self.live.view, View::Time | View::Graph)
+                                    || lanes.rows.is_empty()),
+                            |s| {
+                                s.child(ink::stage(
+                                    match self.live.view {
+                                        View::Graph => "FLOW",
+                                        View::Hooks => "HOOK",
+                                        View::Sessions => "CAST",
+                                        View::Journal => "LOG",
+                                        View::Time => "TIME",
+                                    },
+                                    self.live.view == View::Time,
+                                ))
+                            },
+                        )
                         .child(body)
                         .children(overlay),
                     ("run-view", self.live.view as usize),
@@ -1453,6 +1566,19 @@ impl Desktop {
                                         .w_full()
                                         .overflow_y_scroll()
                                         .p_3()
+                                        .when(
+                                            p.experimental
+                                                && self.live.view == View::Graph
+                                                && nodes[i].kind == "agent",
+                                            |s| {
+                                                s.child(graph::detail_pass(
+                                                    self.model.recording_face(&nodes[i].role),
+                                                    self.execution_title(&nodes[i], &facts.ids[i]),
+                                                    status(&nodes[i].status, p).0,
+                                                    p,
+                                                ))
+                                            },
+                                        )
                                         .child(
                                             label(
                                                 self.session_summary(&nodes[i], &facts, i),
@@ -1495,6 +1621,7 @@ impl Desktop {
         let p = self.palette;
         let mut list = col()
             .id("live-journal")
+            .when(p.experimental, |s| s.mt(px(78.)).bg(p.panel.opacity(0.95)))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -1528,22 +1655,45 @@ impl Desktop {
                 .bg(row_selection(p, selected))
                 .hover(move |s| s.bg(if selected { p.selected } else { p.hover }))
                 .child(
-                    label(stamp(event.at.saturating_sub(start)), CAPTION, p.muted)
-                        .min_w(px(52.))
-                        .whitespace_nowrap()
-                        .flex_none(),
+                    label(
+                        stamp(event.at.saturating_sub(start)),
+                        CAPTION,
+                        if p.experimental { p.ok } else { p.muted },
+                    )
+                    .when(p.experimental, |s| s.font_weight(FontWeight::BLACK))
+                    .min_w(px(52.))
+                    .whitespace_nowrap()
+                    .flex_none(),
                 )
-                .child(label(event.kind.clone(), 12., p.ink).w(px(155.)).truncate())
-                .child(
-                    label(event.role.clone(), 12., p.muted)
-                        .w(px(90.))
-                        .truncate(),
-                )
+                .when(p.experimental, |s| {
+                    s.child(
+                        col()
+                            .w(relative(0.24))
+                            .min_w_0()
+                            .max_w(px(210.))
+                            .child(label(event.kind.clone(), CAPTION, p.muted).truncate())
+                            .when(!event.role.is_empty(), |s| {
+                                s.child(label(event.role.clone(), 11., p.ink).truncate())
+                            }),
+                    )
+                })
+                .when(!p.experimental, |s| {
+                    s.child(label(event.kind.clone(), 12., p.ink).w(px(155.)).truncate())
+                        .child(
+                            label(event.role.clone(), 12., p.muted)
+                                .w(px(90.))
+                                .truncate(),
+                        )
+                })
                 .child(
                     col()
                         .min_w_0()
                         .flex_1()
-                        .child(label(title, 13., p.ink).truncate())
+                        .child(
+                            label(title, 13., p.ink)
+                                .when(p.experimental, |s| s.font_weight(FontWeight::BOLD))
+                                .truncate(),
+                        )
                         .child(
                             label(journal_detail(&event.kind, &event.detail), 11., p.muted)
                                 .truncate(),
@@ -1587,6 +1737,7 @@ impl Desktop {
             } else {
                 "trace-list"
             })
+            .when(p.experimental, |s| s.mt(px(78.)).bg(p.panel.opacity(0.95)))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -1651,12 +1802,19 @@ impl Desktop {
                 let title = match n.kind.as_str() {
                     "tool" => format!("工具 · {}", n.title),
                     "event" => format!("事件 · {}", n.title),
-                    _ => n.title.clone(),
+                    _ => self.execution_title(n, &facts.ids[i]),
                 };
-                (title, format!("{role_name} · {number}"))
+                let subtitle = if p.experimental && n.kind == "agent" {
+                    format!("{number} · {}", n.title)
+                } else {
+                    format!("{role_name} · {number}")
+                };
+                (title, subtitle)
             };
-            let settled =
-                self.model.run.as_ref().is_some_and(|r| r.terminal) && n.status == "done" && !hook;
+            let settled = !p.experimental
+                && self.model.run.as_ref().is_some_and(|r| r.terminal)
+                && n.status == "done"
+                && !hook;
             let mut line = row()
                 .id(("trace-record", i))
                 .role(Role::Button)
@@ -1682,6 +1840,9 @@ impl Desktop {
                 .child(
                     row()
                         .w(px(210.))
+                        .when(p.experimental, |s| {
+                            s.min_w_0().w(relative(0.34)).max_w(px(280.))
+                        })
                         .pl(px(depth.min(2) as f32 * 14.))
                         .gap(px(6.))
                         .when(secondary, |s| {

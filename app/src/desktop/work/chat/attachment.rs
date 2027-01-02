@@ -29,8 +29,19 @@ impl Desktop {
             let row = menu_option(action_row(id), p)
                 .aria_label(title)
                 .gap_2()
-                .child(glyph(icon, 16., p.muted))
-                .child(label(title, BODY, p.ink));
+                .when(p.experimental, |r| r.py_2().gap_3())
+                .child(glyph(
+                    icon,
+                    16.,
+                    if p.experimental {
+                        rgb(MINT).into()
+                    } else {
+                        p.muted
+                    },
+                ))
+                .child(label(title, BODY, p.ink).when(p.experimental, |s| {
+                    s.min_w_0().flex_1().font_weight(FontWeight::BOLD)
+                }));
             if enabled {
                 row.on_click(cx.listener(move |this, _, w, c| {
                     this.close_composer_menu(w, c);
@@ -42,8 +53,19 @@ impl Desktop {
             .a11y_disabled(!enabled)
         };
         let menu = named_sheet(p, "composer-menu-frame")
-            .w(px(290.))
+            .w(px(if p.experimental { 330. } else { 290. }))
             .p_1()
+            .when(p.experimental, |menu| {
+                menu.bg(p.panel).child(
+                    work_stage("INPUT")
+                        .h(px(76.))
+                        .items_end()
+                        .justify_end()
+                        .pr_2()
+                        .pb_2()
+                        .child(work_ticket("附件与输入处理", BODY, p.ink, p)),
+                )
+            })
             .child(item(
                 "attach-file",
                 "file-text",

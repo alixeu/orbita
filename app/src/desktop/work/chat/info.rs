@@ -28,7 +28,12 @@ fn assistant_task(task: &serde_json::Value, p: Palette) -> Div {
     let mut item = col().w_full().flex_none().gap_1().py_1().child(
         row()
             .gap_2()
-            .child(section(member, p).flex_1().min_w_0())
+            .child(
+                section(member, p)
+                    .flex_1()
+                    .min_w_0()
+                    .when(p.experimental, |s| s.text_color(p.ok)),
+            )
             .child(
                 label(
                     state,
@@ -36,6 +41,7 @@ fn assistant_task(task: &serde_json::Value, p: Palette) -> Div {
                     match phase {
                         Some("failed") => p.danger,
                         Some("waiting") => p.warn,
+                        Some("running") if p.experimental => rgb(0x68f4ed).into(),
                         Some("running") => p.accent,
                         Some("completed") => p.ok,
                         _ => p.muted,
@@ -158,7 +164,12 @@ impl Desktop {
         for task in &thread.tasks {
             // A waiting assistant can have a session before its first message.
             // Use the runtime's delegation receipt, never the queue task ID.
-            let detail = assistant_task(task, p);
+            let detail = assistant_task(task, p).when(p.experimental, |item| {
+                item.border_l_4()
+                    .border_color(p.accent_fill)
+                    .pl_2()
+                    .bg(p.panel)
+            });
             let Some(id) = task["thread_id"].as_str() else {
                 details = details.child(detail);
                 continue;
@@ -219,7 +230,11 @@ impl Desktop {
         let metrics = col()
             .gap_1()
             .flex_none()
-            .child(section("模型与用量 · 最近一次运行", p))
+            .child(
+                section("模型与用量 · 最近一次运行", p).when(p.experimental, |s| {
+                    s.text_size(rems(15. / BODY)).line_height(rems(21. / BODY))
+                }),
+            )
             .child(
                 row()
                     .gap_2()
@@ -249,7 +264,8 @@ impl Desktop {
                                 .h_full()
                                 .w(relative(fraction.min(1.)))
                                 .rounded_full()
-                                .bg(p.accent_fill),
+                                .bg(p.accent_fill)
+                                .when(p.experimental, |bar| bar.bg(rgb(0x68f4ed))),
                         ),
                     )
                 })
@@ -290,11 +306,35 @@ impl Desktop {
                     .w(px(CHAT_WIDTH))
                     .max_w_full()
                     .h_full()
+                    .when(p.experimental, |panel| {
+                        panel.bg(p.panel).child(
+                            row()
+                                .relative()
+                                .flex_none()
+                                .h(px(54.))
+                                .px_4()
+                                .child(team::blades(p))
+                                .child(
+                                    row()
+                                        .relative()
+                                        .gap_3()
+                                        .px_4()
+                                        .py_1()
+                                        .child(ink::ticket(p.panel, p.ink))
+                                        .child(team::type_mark("SOURCE", 31., p.ink))
+                                        .child(
+                                            label("只读", BODY, p.ok)
+                                                .font_weight(FontWeight::BLACK),
+                                        ),
+                                ),
+                        )
+                    })
                     .child(
                         row()
                             .flex_none()
                             .px_5()
                             .pt_4()
+                            .when(p.experimental, |header| header.py_2().bg(p.card))
                             .gap_2()
                             .child(
                                 section(
@@ -345,8 +385,13 @@ impl Desktop {
                 row()
                     .gap_2()
                     .flex_none()
-                    .child(glyph("messages-square", 16., p.accent))
-                    .child(section("会话关系", p))
+                    .when(!p.experimental, |r| {
+                        r.child(glyph("messages-square", 16., p.accent))
+                            .child(section("会话关系", p))
+                    })
+                    .when(p.experimental, |r| {
+                        r.child(work_ticket("会话关系", 15., p.ink, p))
+                    })
                     .child(
                         label(thread.id.clone(), CAPTION, p.muted)
                             .id("chat-session-id")
@@ -420,6 +465,57 @@ impl Desktop {
                     ))
                 }),
         );
+        if p.experimental
+            && let Some(saved) = thread.team.as_ref()
+            && let Some((name, roles)) = self.saved_team()
+        {
+            let current = self.model.recipients_current();
+            info = info.child(
+                row()
+                    .flex_none()
+                    .child(work_ticket(name.to_owned(), 15., p.ink, p)),
+            );
+            for role in roles {
+                let Some(id) = role["id"].as_str() else {
+                    continue;
+                };
+                let face = self.model.library.team_face(&thread.id, saved, id);
+                let addressed = current
+                    && self
+                        .model
+                        .conversation
+                        .recipients
+                        .ids
+                        .iter()
+                        .any(|r| r == id);
+                let title = team::member_name(id, role["name"].as_str());
+                info = info.child(
+                    row().flex_none().gap_2().child(avatar(face, 38.)).child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                row()
+                                    .gap_1()
+                                    .child(section(title, p).flex_1().min_w_0())
+                                    .when(addressed, |s| {
+                                        s.child(
+                                            label("点名", CAPTION, p.panel)
+                                                .bg(p.ok)
+                                                .px_1()
+                                                .flex_none(),
+                                        )
+                                    })
+                                    .child(
+                                        label(team::recipient_access(role), CAPTION, p.ok)
+                                            .flex_none(),
+                                    ),
+                            )
+                            .child(label(self.recipient_model(role), CAPTION, p.muted)),
+                    ),
+                );
+            }
+        }
         layer.child(
             anchored()
                 .position(self.work.info_anchor)
@@ -428,6 +524,57 @@ impl Desktop {
                     named_sheet(p, "chat-info-frame")
                         .w(px(396.))
                         .max_h(px(490.))
+                        .when(p.experimental, |panel| {
+                            let mut header = row()
+                                .relative()
+                                .flex_none()
+                                .h(px(78.))
+                                .overflow_hidden()
+                                .px_3()
+                                .gap_2()
+                                .child(team::blades(p));
+                            let mut title = "会话详情".to_owned();
+                            if let Some(saved) = thread.team.as_ref()
+                                && let Some((name, roles)) = self.saved_team()
+                            {
+                                title = format!("{name} · {} 人", roles.len());
+                                let recipients = &self.model.conversation.recipients.ids;
+                                let direct =
+                                    self.model.recipients_current() && !recipients.is_empty();
+                                let faces = roles
+                                    .iter()
+                                    .filter_map(|r| r["id"].as_str())
+                                    .filter(|id| !direct || recipients.iter().any(|r| r == id))
+                                    .map(|id| self.model.library.team_face(&thread.id, saved, id));
+                                if let Some(face) = faces
+                                    .clone()
+                                    .find(|face| crate::avatars::CAST.contains(face))
+                                    .or_else(|| faces.into_iter().next())
+                                {
+                                    header = header.child(team::member_portrait(face, 74.));
+                                }
+                            }
+                            panel.bg(p.panel).child(
+                                header.child(
+                                    row()
+                                        .relative()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px_3()
+                                        .py_2()
+                                        .gap_2()
+                                        .child(team::cut_panel(p.panel, p.ink, 10.))
+                                        .child(team::type_mark("INFO", 32., p.ok))
+                                        .child(
+                                            label(title, 16., p.ink)
+                                                .font_weight(FontWeight::BLACK)
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate(),
+                                        ),
+                                ),
+                            )
+                        })
                         .child(info),
                     "chat-info-sheet",
                     Entrance::Popover,

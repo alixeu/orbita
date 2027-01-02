@@ -19,6 +19,24 @@ pub(super) const PAD_Y: f32 = 5.;
 const TEMPLATE_PAD_Y: f32 = 12.;
 const TEXTAREA_LINE: f32 = 19.;
 
+// Keep the component frame so its focus ring, selection and auto-grow measurements
+// stay attached to the native editor, including read-only copy surfaces.
+pub(super) fn standalone<T: Styled>(input: T, p: ui::Palette) -> T {
+    if !p.experimental {
+        return input;
+    }
+    #[cfg(target_os = "macos")]
+    let input = input.font_family("PingFang SC");
+    input
+        .min_w_0()
+        .rounded(px(0.))
+        .bg(p.bg)
+        .border_1()
+        .border_color(p.line)
+        .text_color(p.ink)
+        .text_size(rems(1.))
+}
+
 #[derive(Default)]
 pub(super) struct Inputs(HashMap<Key, Editor>);
 
@@ -484,6 +502,12 @@ impl Desktop {
                 container
                     .border_1()
                     .border_color(if focused { p.focus } else { p.line })
+                    .when(p.experimental, |s| {
+                        s.rounded(px(0.))
+                            .bg(p.bg)
+                            .border_b_2()
+                            .border_color(if focused { p.focus } else { p.line })
+                    })
                     .when(!disabled && !focused, |container| {
                         container.hover(move |s| s.border_color(p.focus.opacity(0.45)))
                     })

@@ -19,6 +19,7 @@ pub struct Organization {
 }
 
 pub struct Role {
+    pub id: String,
     pub name: String,
     pub department: String,
     pub description: String,
@@ -62,6 +63,7 @@ fn project(source: organization::Organization) -> Organization {
         .roles
         .iter()
         .map(|role| Role {
+            id: role["id"].as_str().unwrap().into(),
             name: role["name"].as_str().unwrap().into(),
             department: role["department"].as_str().unwrap().into(),
             description: role["description"].as_str().unwrap().into(),

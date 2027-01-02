@@ -14,10 +14,10 @@ impl Desktop {
         id: &str,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Vec<(&'static str, AnyElement)> {
         let p = self.palette;
         let r = role(&mut self.collection.working, id).clone();
-        col()
+        let brief = col()
             .flex_none()
             .min_w_0()
             .gap_4()
@@ -38,11 +38,26 @@ impl Desktop {
                 w,
                 cx,
                 |s, id, v| role(s, id).prompt = v,
-            )))
-            .child(self.model_fields(&r, w, cx))
-            .child(self.asset_role_tools(&r, w, cx))
-            .child(self.role_hooks(&r, cx))
-            .into_any_element()
+            )));
+        let model = self.model_fields(&r, w, cx);
+        let tools = self.asset_role_tools(&r, w, cx);
+        let hooks = self.role_hooks(&r, cx);
+        if !p.experimental {
+            return vec![(
+                "说明",
+                brief
+                    .child(model)
+                    .child(tools)
+                    .child(hooks)
+                    .into_any_element(),
+            )];
+        }
+        vec![
+            ("说明", brief.into_any_element()),
+            ("模型", model.into_any_element()),
+            ("能力", tools.into_any_element()),
+            ("Hook", hooks.into_any_element()),
+        ]
     }
 
     pub(crate) fn model_authorization(&self, cx: &mut Context<Self>) -> Div {
@@ -115,15 +130,21 @@ impl Desktop {
             let selected = editing.pending_model.as_ref() == Some(id);
             let target = id.clone();
             list = list.child(
-                ui::menu_option(ui::action_row(format!("request-{id}")), p)
-                    .aria_label(id.clone())
-                    .aria_selected(selected)
-                    .bg(ui::row_selection(p, selected))
-                    .child(label(id.clone(), BODY, p.ink).truncate())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.model.editing.pending_model = Some(target.clone());
-                        cx.notify();
-                    })),
+                ui::ticket_option(
+                    ui::action_row(format!("request-{id}")),
+                    p,
+                    selected,
+                    p.accent_fill,
+                    p.ink,
+                )
+                .aria_label(id.clone())
+                .aria_selected(selected)
+                .bg(ui::row_selection(p, selected))
+                .child(label(id.clone(), BODY, p.ink).truncate())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.model.editing.pending_model = Some(target.clone());
+                    cx.notify();
+                })),
             );
         }
         panel = panel.child(list);
@@ -242,21 +263,35 @@ impl Desktop {
                     let selected = r.model == *key;
                     let target = key.clone();
                     choices = choices.child(
-                        ui::menu_option(ui::action_row(format!("asset-model-{key}")), p)
-                            .aria_label(key.clone())
-                            .aria_selected(selected)
-                            .bg(ui::row_selection(p, selected))
-                            .child(
-                                label(key.clone(), BODY, if selected { p.accent } else { p.ink })
-                                    .truncate(),
+                        ui::ticket_option(
+                            ui::action_row(format!("asset-model-{key}")),
+                            p,
+                            selected,
+                            p.accent_fill,
+                            p.ink,
+                        )
+                        .aria_label(key.clone())
+                        .aria_selected(selected)
+                        .bg(ui::row_selection(p, selected))
+                        .child(
+                            label(
+                                key.clone(),
+                                BODY,
+                                if selected && !p.experimental {
+                                    p.accent
+                                } else {
+                                    p.ink
+                                },
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let c = &mut this.collection;
-                                role(&mut c.working, c.selected.as_deref().unwrap()).model =
-                                    target.clone();
-                                c.editor.models_open = false;
-                                cx.notify();
-                            })),
+                            .truncate(),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let c = &mut this.collection;
+                            role(&mut c.working, c.selected.as_deref().unwrap()).model =
+                                target.clone();
+                            c.editor.models_open = false;
+                            cx.notify();
+                        })),
                     );
                 }
                 model = model.child(choices);
@@ -272,20 +307,35 @@ impl Desktop {
             if !level.is_empty() && levels.is_some_and(|list| !list.iter().any(|l| l == level)) {
                 continue;
             }
+            let active = r.thinking == level;
+            let id = format!("asset-thinking-{level}");
+            let choice = if p.experimental {
+                ui::menu_option(ui::action_row(id), p)
+                    .relative()
+                    .w_auto()
+                    .min_w(px(44.))
+                    .justify_center()
+                    .child(ink::ticket(
+                        if active { p.ok } else { p.control },
+                        if active { p.ink } else { p.line },
+                    ))
+                    .child(
+                        label(title, BODY, if active { p.panel } else { p.ink })
+                            .font_weight(FontWeight::BLACK),
+                    )
+            } else {
+                button(id, title, p, active)
+            };
             effort = effort.child(
-                button(
-                    format!("asset-thinking-{level}"),
-                    title,
-                    p,
-                    r.thinking == level,
-                )
-                .aria_label(format!("思考强度 · {title}"))
-                .aria_selected(r.thinking == level)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let c = &mut this.collection;
-                    role(&mut c.working, c.selected.as_deref().unwrap()).thinking = level.into();
-                    cx.notify();
-                })),
+                choice
+                    .aria_label(format!("思考强度 · {title}"))
+                    .aria_selected(r.thinking == level)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let c = &mut this.collection;
+                        role(&mut c.working, c.selected.as_deref().unwrap()).thinking =
+                            level.into();
+                        cx.notify();
+                    })),
             );
         }
         model = model.child(section("思考强度", p).child(effort));
@@ -335,39 +385,77 @@ impl Desktop {
                     .roles
                     .iter()
                     .any(|other| other.id != r.id && other.hooks.contains(&target));
-            let text = format!(
-                "{}  {} · {}",
-                position.map_or_else(|| "＋".into(), |i| format!("✓ {}", i + 1)),
-                hook.label_in(&c.working),
-                match event.as_str() {
-                    "before_workflow" => "工作流开始前",
-                    "after_workflow" => "工作流结束后",
-                    "before_agent" => "角色开始前",
-                    "after_agent" => "角色结束后",
-                    "before_tool" => "调用工具前",
-                    "after_tool" => "调用工具后",
-                    _ => event,
-                }
-            );
+            let mark = position.map_or_else(|| "＋".into(), |i| format!("✓ {}", i + 1));
+            let caption = hook.label_in(&c.working);
+            let trigger = match event.as_str() {
+                "before_workflow" => "工作流开始前",
+                "after_workflow" => "工作流结束后",
+                "before_agent" => "角色开始前",
+                "after_agent" => "角色结束后",
+                "before_tool" => "调用工具前",
+                "after_tool" => "调用工具后",
+                _ => event,
+            };
+            let text = format!("{mark}  {caption} · {trigger}");
+            let active = position.is_some();
+            let selected = if active { p.panel } else { p.ink };
             list = list.child(
-                ui::menu_option(ui::action_row(format!("asset-hook-{target}")), p)
-                    .aria_label(text.clone())
-                    .aria_selected(position.is_some())
-                    .bg(ui::row_selection(p, position.is_some()))
-                    .child(label(text, BODY, p.ink))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let c = &mut this.collection;
-                        let hooks = &mut role(&mut c.working, c.selected.as_deref().unwrap()).hooks;
-                        if let Some(index) = position {
-                            hooks.remove(index);
-                            if discard_on_remove {
-                                c.working.hooks.retain(|h| h.id != target);
-                            }
-                        } else {
-                            hooks.push(target.clone());
+                ui::ticket_option(
+                    ui::action_row(format!("asset-hook-{target}")),
+                    p,
+                    active,
+                    p.ink,
+                    p.line,
+                )
+                .aria_label(text.clone())
+                .aria_selected(active)
+                .when(!p.experimental, |s| {
+                    s.bg(ui::row_selection(p, active))
+                        .child(label(text, BODY, p.ink))
+                })
+                .when(p.experimental, |s| {
+                    s.py_1()
+                        .px_4()
+                        .gap_2()
+                        .rounded(px(0.))
+                        .child(
+                            label(mark, BODY, selected)
+                                .font_weight(FontWeight::BLACK)
+                                .w(px(38.))
+                                .flex_none(),
+                        )
+                        .child(
+                            label(caption, 15., selected)
+                                .font_weight(FontWeight::BLACK)
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                        .child(
+                            row()
+                                .relative()
+                                .px_3()
+                                .py_1()
+                                .flex_none()
+                                .child(ink::ticket(if active { p.ok } else { p.control }, p.line))
+                                .child(
+                                    label(trigger.to_owned(), BODY, selected)
+                                        .font_weight(FontWeight::BOLD),
+                                ),
+                        )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let c = &mut this.collection;
+                    let hooks = &mut role(&mut c.working, c.selected.as_deref().unwrap()).hooks;
+                    if let Some(index) = position {
+                        hooks.remove(index);
+                        if discard_on_remove {
+                            c.working.hooks.retain(|h| h.id != target);
                         }
-                        cx.notify();
-                    })),
+                    } else {
+                        hooks.push(target.clone());
+                    }
+                    cx.notify();
+                })),
             );
             if new {
                 let note = if discard_on_remove && position.is_some() {

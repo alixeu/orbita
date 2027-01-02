@@ -195,6 +195,7 @@ pub(super) struct Node {
     pub subtitle: String,
     pub active: bool,
     pub face: Option<usize>,
+    pub number: Option<usize>,
     pub stamp: Option<(&'static str, Kind)>,
     pub entry: bool,
     pub self_call: bool,
@@ -331,6 +332,7 @@ impl Scene {
                         size: V::default(),
                     },
                     face: None,
+                    number: None,
                     stamp: None,
                     title: String::new(),
                     subtitle: String::new(),
@@ -343,6 +345,7 @@ impl Scene {
                 match &n.key {
                     Key::Role(id) => {
                         n.face = Some(d.face(id));
+                        n.number = ids.iter().position(|role| role == id).map(|i| i + 1);
                         n.entry = id == d.entry();
                         n.title = d.label(id).to_owned();
                         let targets = d.references(id);

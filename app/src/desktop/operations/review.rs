@@ -26,13 +26,31 @@ fn patch(p: Palette, id: String, diff: &str) -> AnyElement {
             .map(|i| {
                 let line = &lines[i];
                 let (color, background) = if line.starts_with("@@") {
-                    (p.ink, Some(p.well))
+                    if p.experimental {
+                        (p.panel, Some(p.ink))
+                    } else {
+                        (p.ink, Some(p.well))
+                    }
                 } else if i < first_hunk {
                     (p.muted, None)
                 } else if line.starts_with('+') {
-                    (p.ok, Some(colors.success.subtle.hsla()))
+                    (
+                        p.ok,
+                        Some(if p.experimental {
+                            p.panel.blend(p.ok.alpha(0.12))
+                        } else {
+                            colors.success.subtle.hsla()
+                        }),
+                    )
                 } else if line.starts_with('-') {
-                    (p.danger, Some(colors.danger.subtle.hsla()))
+                    (
+                        p.danger,
+                        Some(if p.experimental {
+                            p.panel.blend(p.accent_fill.alpha(0.22))
+                        } else {
+                            colors.danger.subtle.hsla()
+                        }),
+                    )
                 } else {
                     (p.ink, None)
                 };
@@ -47,7 +65,14 @@ fn patch(p: Palette, id: String, diff: &str) -> AnyElement {
                         label((i + 1).to_string(), CAPTION, p.muted)
                             .w(rems(3.5))
                             .flex_none()
-                            .text_right(),
+                            .text_right()
+                            .when(p.experimental, |s| {
+                                s.h_full()
+                                    .bg(p.card)
+                                    .pr_2()
+                                    .border_r_2()
+                                    .border_color(if background.is_some() { color } else { p.line })
+                            }),
                     )
                     .child(label(line.clone(), BODY, color).flex_none())
             })
@@ -79,7 +104,7 @@ impl Desktop {
     pub(super) fn review_page(&self, cx: &Context<Self>) -> Div {
         let m = &self.model;
         let p = self.palette;
-        let root = col().size_full();
+        let root = operations_stage(p, "DIFF", false);
         let mut tools = toolbar(p, "变更审查", Action::Go(Page::Run), cx);
         if m.library.project().is_none() {
             tools = tools.child(command(
@@ -98,9 +123,23 @@ impl Desktop {
                     .aria_label(title)
                     .aria_selected(selected)
                     .bg(row_selection(p, selected))
+                    .when(p.experimental && selected, |s| {
+                        s.relative()
+                            .child(ink::ticket(p.accent_fill, rgb(ink::BLACK).into()))
+                    })
                     .child(
-                        label(title, BODY, if selected { p.ink } else { p.muted })
-                            .font_weight(FontWeight::MEDIUM),
+                        label(
+                            title,
+                            BODY,
+                            if selected && p.experimental {
+                                rgb(ink::PAPER).into()
+                            } else if selected {
+                                p.ink
+                            } else {
+                                p.muted
+                            },
+                        )
+                        .font_weight(FontWeight::MEDIUM),
                     )
                     .on_click(Desktop::on_click(cx, Action::Inspect(task)))
             };
@@ -158,13 +197,18 @@ impl Desktop {
         let mut body = col().min_h_0().min_w_0().flex_1().overflow_hidden();
         let mut info = scroll(format!("review-info-{}-{}", review.branch, review.base))
             .gap(px(6.))
+            .when(p.experimental, |s| s.bg(p.panel))
             .py(px(12.))
             .child(
                 row()
                     .w_full()
                     .gap_2()
                     .flex_none()
-                    .child(glyph("git-branch", 16., p.muted))
+                    .child(glyph(
+                        "git-branch",
+                        16.,
+                        if p.experimental { p.ok } else { p.muted },
+                    ))
                     .child(
                         heading(p, review.branch.clone())
                             .flex_1()
@@ -222,7 +266,7 @@ impl Desktop {
             } else {
                 "选择文件查看差异"
             };
-            info = info.child(heading(p, message).mt(px(10.)).flex_none());
+            info = info.child(chapter(p, message).mt(px(10.)).flex_none());
         }
         if !review.evidence.is_empty() {
             info = info.child(source_text(p, "审查依据 · 原文", &review.evidence).mt(px(10.)));
@@ -234,15 +278,41 @@ impl Desktop {
                 .py(px(8.))
                 .gap_3()
                 .bg(p.well)
+                .when(p.experimental, |s| {
+                    s.relative()
+                        .pl_2()
+                        .child(ink::ticket(p.ink, p.accent_fill))
+                        .child(
+                            row()
+                                .relative()
+                                .flex_none()
+                                .px_3()
+                                .py_1()
+                                .child(ink::ticket(p.panel, p.accent_fill))
+                                .child(
+                                    label(
+                                        format!("{:02}/{:02}", i + 1, review.files.len()),
+                                        BODY,
+                                        p.ok,
+                                    )
+                                    .italic()
+                                    .font_weight(FontWeight::BLACK),
+                                ),
+                        )
+                })
                 .child(
-                    label(file.path.clone(), 13., p.ink)
-                        .min_w_0()
-                        .flex_1()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .truncate()
-                        .text_ellipsis_start()
-                        .id("diff-path")
-                        .tooltip(thread_tooltip(file.path.clone())),
+                    label(
+                        file.path.clone(),
+                        13.,
+                        if p.experimental { p.panel } else { p.ink },
+                    )
+                    .min_w_0()
+                    .flex_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .text_ellipsis_start()
+                    .id("diff-path")
+                    .tooltip(thread_tooltip(file.path.clone())),
                 );
             if matches!(scope, Scope::Live(_)) {
                 header = if review.selection(i).is_ok() {
@@ -255,13 +325,18 @@ impl Desktop {
                         cx,
                     ))
                 } else {
-                    header.child(label("此差异无法用于修复", 12., p.muted))
+                    header.child(label(
+                        "此差异无法用于修复",
+                        12.,
+                        if p.experimental { p.panel } else { p.muted },
+                    ))
                 };
             }
             let key = format!("diff-{}-{}-{}", review.branch, review.base, file.path);
             body = body
                 .child(info.flex_none().max_h(relative(0.34)))
                 .child(header)
+                .when(p.experimental, |s| s.bg(p.panel))
                 .child(detail(key.clone(), patch(p, key, &file.diff)));
         } else {
             body = body.child(info);

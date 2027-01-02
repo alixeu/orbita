@@ -1,4 +1,4 @@
-use super::{Desktop, ui::*};
+use super::{Desktop, board::lettering as ledger_type, ui::*};
 use crate::model::{
     Action, Key, Page,
     conversation::{self, Command as ChatAction, View},
@@ -99,8 +99,21 @@ impl Desktop {
             .px(px(PAGE_PAD))
             .py(px(12.))
             .gap_2()
-            .child(glyph(name, 16., p.muted))
-            .child(section(title, p))
+            .when(p.experimental, |s| {
+                s.child(
+                    row()
+                        .relative()
+                        .px_3()
+                        .h(px(30.))
+                        .gap_1()
+                        .child(ink::ticket(p.ink, p.accent_fill))
+                        .child(glyph(name, 16., p.panel))
+                        .child(section(title, p).text_color(p.panel)),
+                )
+            })
+            .when(!p.experimental, |s| {
+                s.child(glyph(name, 16., p.muted)).child(section(title, p))
+            })
             .child(
                 label(subtitle, CAPTION, p.muted)
                     .flex_1()
@@ -187,7 +200,86 @@ fn scroll(id: impl Into<SharedString>) -> Stateful<Div> {
 fn section(title: impl Into<SharedString>, p: Palette) -> Div {
     label(title, BODY, p.ink)
         .font_weight(FontWeight::SEMIBOLD)
+        .when(p.experimental, |s| s.font_weight(FontWeight::BLACK))
         .flex_shrink_0()
+}
+
+fn work_ticket(text: impl Into<SharedString>, size: f32, paper: Hsla, p: Palette) -> Div {
+    div()
+        .relative()
+        .max_w_full()
+        .flex_shrink_0()
+        .px_3()
+        .py_1()
+        .child(ink::ticket(paper, p.accent_fill))
+        .child(
+            label(text, size, p.panel)
+                .font_weight(FontWeight::BLACK)
+                .italic(),
+        )
+}
+
+// Keep the artwork behind the content and independent of its hit regions.
+fn ledger_art(p: Palette) -> Div {
+    ink::print(move |window, origin, w, h| {
+        let mut cut = |color, points: &[(f32, f32)]| {
+            let points = points
+                .iter()
+                .map(|(x, y)| (w * x, h * y))
+                .collect::<Vec<_>>();
+            ink::polygon(window, origin, color, &points);
+        };
+        cut(p.panel, &[(0., 0.), (1., 0.), (1., 1.), (0., 1.)]);
+        for i in 0..9 {
+            let x = 0.32 + i as f32 * 0.094;
+            cut(
+                p.ink,
+                &[
+                    (x, 0.),
+                    (x + 0.048, 0.),
+                    (x - 0.26, 0.54),
+                    (x + 0.12, 1.),
+                    (x + 0.045, 1.),
+                    (x - 0.34, 0.56),
+                ],
+            );
+        }
+        cut(
+            p.accent_fill,
+            &[(0., 0.), (0.53, 0.), (0.39, 0.38), (0.47, 0.34), (0., 1.)],
+        );
+        cut(p.accent_fill, &[(0.31, 1.), (1., 0.52), (1., 1.)]);
+        ink::screen(
+            window,
+            origin + point(px(w), px(h)),
+            -w * 0.54,
+            -h * 0.33,
+            p.panel,
+        );
+        ink::star(
+            window,
+            origin + point(px(w * 0.84), px(h * 0.19)),
+            w.min(h) * 0.13,
+            -1.2,
+            ink::BLACK,
+        );
+        ink::star(
+            window,
+            origin + point(px(w * 0.84), px(h * 0.19)),
+            w.min(h) * 0.095,
+            -1.2,
+            0x62efda,
+        );
+    })
+}
+
+fn work_stage(title: &'static str) -> Div {
+    col()
+        .relative()
+        .flex_none()
+        .overflow_hidden()
+        .child(ink::stage(title, true))
+        .child(ink::rule())
 }
 
 fn separator(p: Palette) -> Div {
@@ -221,4 +313,7 @@ fn choice(id: impl Into<SharedString>, selected: bool, p: Palette) -> Stateful<D
         .gap_2()
         .py(px(6.))
         .bg(row_selection(p, selected))
+        .when(p.experimental && selected, |s| {
+            s.border_l(px(4.)).border_color(p.accent_fill)
+        })
 }

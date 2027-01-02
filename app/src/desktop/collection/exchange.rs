@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::input::standalone;
 use gpui_component::input::{Textarea, TextareaState};
 use orbita_app::engine::collection::exchange::Bundle;
 
@@ -17,6 +18,27 @@ pub(super) enum Exchange {
 impl Exchange {
     pub(super) fn active(&self) -> bool {
         !matches!(self, Self::Closed)
+    }
+
+    pub(super) fn import_source(&self) -> Option<&Entity<TextareaState>> {
+        match self {
+            Self::Closed => None,
+            Self::Paste(input) => Some(input),
+            Self::Preview { source, .. } => source.as_ref(),
+        }
+    }
+
+    pub(super) fn importing(&self) -> bool {
+        self.import_source().is_some()
+    }
+
+    pub(super) fn invalidate_preview(&mut self) {
+        // A preview compares against one shelf revision. Keep the user's
+        // original input, but require a new comparison before any import.
+        *self = match self.import_source() {
+            Some(input) => Self::Paste(input.clone()),
+            None => Self::Closed,
+        };
     }
 }
 
@@ -136,6 +158,7 @@ impl Desktop {
                 c.exchange = Exchange::Closed;
                 c.search = None;
                 c.selected = Some(id);
+                self.remember_tab(window, cx);
                 self.model.notice = "已导入本机协作库。没有启动任务或启用输入框 Hook。".into();
                 window.focus(&self.focus, cx);
                 cx.notify();
@@ -161,7 +184,8 @@ impl Desktop {
             .min_h_0()
             .flex_1()
             .overflow_y_scroll()
-            .gap_2();
+            .when(p.experimental, |s| s.p_3().gap_3())
+            .when(!p.experimental, |s| s.gap_2());
         match &c.exchange {
             Exchange::Closed => {
                 return actions
@@ -203,12 +227,13 @@ impl Desktop {
                         BODY,
                         p.muted,
                     ))
-                    .child(
+                    .child(standalone(
                         Textarea::new(input)
                             .aria_label("协作库 JSON 副本")
                             .w_full()
                             .flex_none(),
-                    );
+                        p,
+                    ));
                 let input = input.clone();
                 actions = actions.child(button("bundle-check", "检查副本", p, true).on_click(
                     cx.listener(move |this, _, w, cx| {
@@ -253,7 +278,7 @@ impl Desktop {
                 content = content.child(heading(title, p)).child(label(hint, BODY, p.ink))
                     .child(label("副本不含会话历史、审批或快捷键。工具仍受运行权限限制。工作流 Hook 仅在使用该规则的工作流中执行。", CAPTION, p.warn))
                     .children(lines.into_iter().map(|line| label(line, BODY, p.ink).flex_none()))
-                    .child(Textarea::new(text).aria_label("副本完整 JSON").readonly(true).w_full().flex_none());
+                    .child(standalone(Textarea::new(text).aria_label("副本完整 JSON").readonly(true).w_full().flex_none(), p));
             }
         }
         let close = if matches!(c.exchange, Exchange::Preview { source: None, .. }) {
@@ -267,13 +292,25 @@ impl Desktop {
             .min_w_0()
             .gap_2()
             .child(content)
-            .child(actions.child(
-                button("bundle-close", close, p, false).on_click(cx.listener(|this, _, w, cx| {
-                    this.collection.exchange = Exchange::Closed;
-                    w.focus(&this.focus, cx);
-                    cx.notify();
-                })),
-            ))
+            .child(
+                actions
+                    .when(p.experimental, |s| {
+                        s.p_3()
+                            .justify_end()
+                            .gap_2()
+                            .border_t_2()
+                            .border_color(p.ink)
+                    })
+                    .child(
+                        button("bundle-close", close, p, false).on_click(cx.listener(
+                            |this, _, w, cx| {
+                                this.collection.exchange = Exchange::Closed;
+                                w.focus(&this.focus, cx);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
             .into_any_element()
     }
 }

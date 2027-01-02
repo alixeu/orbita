@@ -130,6 +130,14 @@ impl Desktop {
         let (title, subtitle) = if hook {
             let (stage, action) = hook_labels(n, role_name, identity);
             (action, stage)
+        } else if p.experimental && session {
+            let title = self.execution_title(n, identity);
+            let subtitle = if identity.engine_review() {
+                role_name.to_owned()
+            } else {
+                n.title.clone()
+            };
+            (title, subtitle)
         } else {
             (n.title.clone(), role_name.to_owned())
         };
@@ -154,6 +162,9 @@ impl Desktop {
             .child(
                 row()
                     .h(px(46.))
+                    .when(p.experimental, |s| {
+                        s.relative().child(ink::ticket(p.accent_fill, p.ink))
+                    })
                     .px(px(14.))
                     .gap_2()
                     .child(glyph(
@@ -164,7 +175,7 @@ impl Desktop {
                             _ => "list",
                         },
                         16.,
-                        p.accent,
+                        if p.experimental { p.ink } else { p.accent },
                     ))
                     .flex_none()
                     .border_b_1()
@@ -220,7 +231,7 @@ impl Desktop {
                     ),
                 ),
                 "agent" => (
-                    nodes[j].title.clone(),
+                    self.execution_title(&nodes[j], &facts.ids[j]),
                     format!("查看会话 · {} · {number}", nodes[j].title),
                 ),
                 _ => (
@@ -235,7 +246,13 @@ impl Desktop {
                         .role(Role::Button)
                         .aria_label(accessible)
                         .tab_index(0)
-                        .focus_visible(move |s| s.bg(p.selected))
+                        .when(p.experimental, |s| {
+                            s.px_1()
+                                .bg(if i == j { p.selected } else { p.panel })
+                                .border_b_2()
+                                .border_color(if i == j { p.accent_fill } else { p.line })
+                        })
+                        .focus_visible(move |s| s.bg(p.selected).border_color(p.focus))
                         .cursor_pointer()
                         .min_w_0()
                         .truncate()
@@ -248,12 +265,12 @@ impl Desktop {
         }
         let mut intro = col()
             .flex_none()
-            .child(crumbs)
+            .when(!p.experimental || trail.len() > 1, |s| s.child(crumbs))
             .child(
                 row()
                     .flex_none()
                     .gap_3()
-                    .child(self.trace_avatar(n, 36.))
+                    .child(self.trace_avatar(n, if p.experimental { 46. } else { 36. }))
                     .child(
                         col()
                             .flex_1()
@@ -264,7 +281,7 @@ impl Desktop {
                             .when(!subtitle.is_empty() && subtitle != title, |s| {
                                 s.child(label(subtitle, CAPTION, p.muted))
                             })
-                            .when(session && !settled, |s| {
+                            .when(session && (!settled || p.experimental), |s| {
                                 s.child(label(state, CAPTION, color))
                             }),
                     ),
@@ -472,11 +489,28 @@ impl Desktop {
                     .when(event.id == history.anchor, |s| {
                         s.border_l_2().border_color(p.accent)
                     })
-                    .child(label(
-                        format!("{}  {}", relative_time(event.at), event.title),
-                        12.,
-                        p.ink,
-                    ));
+                    .child(if p.experimental {
+                        row()
+                            .gap_2()
+                            .items_start()
+                            .child(
+                                label(relative_time(event.at), CAPTION, p.ok)
+                                    .font_weight(FontWeight::BLACK)
+                                    .flex_none(),
+                            )
+                            .child(
+                                label(event.title.clone(), BODY, p.ink)
+                                    .font_weight(FontWeight::BOLD)
+                                    .min_w_0()
+                                    .flex_1(),
+                            )
+                    } else {
+                        label(
+                            format!("{}  {}", relative_time(event.at), event.title),
+                            12.,
+                            p.ink,
+                        )
+                    });
                 let trigger = history.hooks.get(&event.id).unwrap_or(event);
                 if let Some(&j) = facts
                     .hook_events

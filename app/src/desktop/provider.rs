@@ -7,10 +7,13 @@ impl Desktop {
         let p = self.palette;
         let mut body = group();
         let mut actions = row().flex_none().flex_wrap().gap(px(8.)).child(
-            label("默认 Pi 配置", BODY, p.ink)
-                .font_weight(FontWeight::SEMIBOLD)
-                .flex_1()
-                .min_w(rems(7.)),
+            if p.experimental {
+                row().child(ink::chapter("默认 Pi 配置", p))
+            } else {
+                label("默认 Pi 配置", BODY, p.ink).font_weight(FontWeight::SEMIBOLD)
+            }
+            .flex_1()
+            .min_w(rems(7.)),
         );
         if let Some(pi) = bundled_pi() {
             let location = pi.display().to_string();
@@ -76,6 +79,9 @@ impl Desktop {
                     .max_h(rems(8.))
                     .bg(p.well)
                     .rounded(px(FIELD_RADIUS))
+                    .when(p.experimental, |s| {
+                        s.rounded_none().border_l_4().border_color(p.accent_fill)
+                    })
                     .px(px(10.))
                     .py(px(4.))
                     .flex_none()

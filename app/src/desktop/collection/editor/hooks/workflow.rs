@@ -8,6 +8,84 @@ fn update(shelf: &mut Shelf, id: &str, change: impl FnOnce(&mut String, &mut Val
     }
 }
 
+fn phase(name: &'static str, detail: impl Into<SharedString>, p: Palette) -> Div {
+    if !p.experimental {
+        return title(name, p);
+    }
+    row()
+        .min_w_0()
+        .flex_none()
+        .flex_wrap()
+        .gap_2()
+        .mt_1()
+        .child(
+            row()
+                .relative()
+                .px_4()
+                .py_1()
+                .child(ink::ticket(p.ok, p.ink))
+                .child(label(name, 16., p.panel).font_weight(FontWeight::BLACK)),
+        )
+        .child(
+            label(detail, BODY, p.muted)
+                .min_w_0()
+                .font_weight(FontWeight::BOLD),
+        )
+}
+
+fn warning(message: &'static str, size: f32, p: Palette) -> Div {
+    if !p.experimental {
+        return label(message, size, p.warn);
+    }
+    row()
+        .flex_none()
+        .min_w_0()
+        .gap_2()
+        .p_2()
+        .bg(p.soft)
+        .child(
+            row()
+                .relative()
+                .flex_none()
+                .justify_center()
+                .w(px(28.))
+                .h(px(28.))
+                .child(ink::ticket(p.warn, p.panel))
+                .child(label("!", 16., p.panel).font_weight(FontWeight::BLACK)),
+        )
+        .child(
+            label(message, BODY, p.warn)
+                .min_w_0()
+                .font_weight(FontWeight::BOLD),
+        )
+}
+
+fn readout(text: impl Into<SharedString>, color: Hsla, p: Palette) -> Div {
+    label(text, BODY, color).when(p.experimental, |s| {
+        s.min_w_0()
+            .bg(p.card)
+            .p_2()
+            .border_l_4()
+            .border_color(p.line)
+            .font_weight(FontWeight::MEDIUM)
+    })
+}
+
+fn writing_area(input: AnyElement, p: Palette) -> AnyElement {
+    if !p.experimental {
+        return input;
+    }
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .pl_1()
+        .border_l_4()
+        .border_color(p.accent_fill)
+        .child(input)
+        .into_any_element()
+}
+
 fn picker(
     key: String,
     caption: String,
@@ -23,21 +101,53 @@ fn picker(
     );
     let open = *state.read(cx);
     let mark = if open { "▾" } else { "▸" };
-    let header = button(
-        format!("hook-expand-{key}"),
-        format!("{mark} {caption}"),
-        p,
-        false,
-    )
+    let id = format!("hook-expand-{key}");
+    let header = if p.experimental {
+        let (fill, text) = if open {
+            (p.ok, p.panel)
+        } else {
+            (p.ink, p.panel)
+        };
+        menu_option(
+            action_row(id).relative().child(ink::ticket(fill, p.line)),
+            p,
+        )
+        .aria_label(caption.clone())
+        .min_h(px(34.))
+        .px(px(14.))
+        .py_1()
+        .gap_2()
+        .child(label(mark, 16., text).font_weight(FontWeight::BLACK))
+        .child(
+            label(caption, BODY, text)
+                .min_w_0()
+                .flex_1()
+                .font_weight(FontWeight::BLACK),
+        )
+        .child(
+            label(if open { "收起" } else { "展开" }, CAPTION, text)
+                .flex_none()
+                .font_weight(FontWeight::BOLD),
+        )
+    } else {
+        button(id, format!("{mark} {caption}"), p, false)
+    }
+    .aria_expanded(open)
     .on_click(move |_, _, cx| {
         state.update(cx, |open, cx| {
             *open = !*open;
             cx.notify();
         })
     });
-    stack()
-        .child(header)
-        .when(open, |panel| panel.child(choices))
+    stack().child(header).when(open, |panel| {
+        panel.child(choices.when(p.experimental, |s| {
+            s.min_w_0()
+                .p_2()
+                .bg(p.card)
+                .border_l_4()
+                .border_color(p.accent_fill)
+        }))
+    })
 }
 
 impl Desktop {
@@ -62,13 +172,15 @@ impl Desktop {
         } else {
             format!("已绑定到{}。在角色页取消勾选可停用。", attached.join("、"))
         };
-        let mut content = stack().child(label(
-            format!("{usage}只影响今后从角色生成的工作流。"),
-            BODY,
-            p.muted,
-        ));
+        let mut content = stack()
+            .when(p.experimental, |s| s.w_full().gap(px(6.)))
+            .child(readout(
+                format!("{usage}只影响今后从角色生成的工作流。"),
+                p.muted,
+                p,
+            ));
         let Some(stage) = Event::ALL.into_iter().find(|e| e.name() == event) else {
-            return content.child(label("无法识别触发时机，请检查原规则。", BODY, p.warn));
+            return content.child(warning("无法识别触发时机，请检查原规则。", BODY, p));
         };
         let mut roles = json!({});
         for r in &shelf.roles {
@@ -85,7 +197,17 @@ impl Desktop {
             Event::AfterAgent => "角色提交时",
             Event::AfterWorkflow => "工作流结束后",
         };
-        content = content.child(title("触发时机", p));
+        content = content.child(phase(
+            "触发时机",
+            if stage.tool() {
+                "工具事件"
+            } else if stage.global() {
+                "工作流事件"
+            } else {
+                "角色事件"
+            },
+            p,
+        ));
         let editable = rule["async"] == true
             && (!stage.tool() || rules::trigger_allowed(tool, stage))
             && (matches!(handler, rules::SEND | rules::LOCAL | "sample")
@@ -144,7 +266,9 @@ impl Desktop {
             } else {
                 when.into()
             };
-            content = content.child(label(trigger, BODY, p.ink));
+            content = content.child(label(trigger, BODY, p.ink).when(p.experimental, |s| {
+                s.font_weight(FontWeight::BLACK).bg(p.card).p_2()
+            }));
         }
         if let Some(target) = rule["target"].as_str() {
             let name = shelf
@@ -155,10 +279,10 @@ impl Desktop {
                 .unwrap_or_else(|| "角色不可用".into());
             content = content.child(label(format!("仅委派给{name}时触发"), BODY, p.muted));
             if tool != "delegate_task" {
-                content = content.child(label(
+                content = content.child(warning(
                     "委派对象限制仅适用于委派任务，请切回委派任务或取消限制。",
                     BODY,
-                    p.warn,
+                    p,
                 ));
             }
             if editable {
@@ -180,7 +304,7 @@ impl Desktop {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        content = content.child(title("匹配条件", p));
+        content = content.child(phase("匹配条件", format!("{} 条条件", conditions.len()), p));
         if conditions.is_empty() {
             content = content.child(label("每次触发都执行", BODY, p.muted));
         } else {
@@ -202,14 +326,19 @@ impl Desktop {
         }
         for (i, condition) in conditions.iter().enumerate() {
             if !editable {
-                content = content.child(label(
+                content = content.child(readout(
                     rules::condition_text(&design, &fields, condition),
-                    BODY,
                     p.ink,
+                    p,
                 ));
                 continue;
             }
-            let mut line = stack().p_2().rounded(px(8.)).bg(p.well);
+            let mut line = stack()
+                .p_2()
+                .when(!p.experimental, |s| s.rounded(px(8.)).bg(p.well))
+                .when(p.experimental, |s| {
+                    s.bg(p.card).border_l_4().border_color(p.ink).gap(px(5.))
+                });
             let remove = self.hook_choice(
                 &format!("remove-{i}"),
                 "移除条件",
@@ -226,7 +355,32 @@ impl Desktop {
                 },
             );
             if let Some(f) = fields.iter().find(|f| condition["field"] == f.key) {
-                line = line.child(title(&f.label, p));
+                line = line.child(if p.experimental {
+                    row()
+                        .min_w_0()
+                        .flex_none()
+                        .gap_2()
+                        .child(
+                            row()
+                                .relative()
+                                .flex_none()
+                                .px_3()
+                                .h(px(28.))
+                                .child(ink::ticket(p.accent_fill, p.panel))
+                                .child(
+                                    label(format!("{:02}", i + 1), BODY, p.ink)
+                                        .italic()
+                                        .font_weight(FontWeight::BLACK),
+                                ),
+                        )
+                        .child(
+                            label(f.label.clone(), 15., p.ink)
+                                .min_w_0()
+                                .font_weight(FontWeight::BLACK),
+                        )
+                } else {
+                    title(&f.label, p)
+                });
                 let mut ops = options();
                 for op in &f.ops {
                     let value = op.clone();
@@ -275,30 +429,33 @@ impl Desktop {
                     }
                     let number =
                         matches!(field.schema["type"].as_str(), Some("integer" | "number"));
-                    line = line.child(self.asset_text(
-                        &format!("matcher-{i}-{}", f.key),
-                        &text,
-                        "填写比较值",
-                        false,
-                        window,
-                        cx,
-                        move |s, id, text| {
-                            update(s, id, |_, rule| {
-                                let current = &mut rule["matcher"]["conditions"][i]["value"];
-                                *current = if mixed && current.is_number() {
-                                    field
-                                        .integer_alternative(&text)
-                                        .unwrap_or(Value::String(text))
-                                } else if number {
-                                    text.trim()
-                                        .parse()
-                                        .map(Value::Number)
-                                        .unwrap_or(Value::String(text))
-                                } else {
-                                    Value::String(text)
-                                };
-                            })
-                        },
+                    line = line.child(writing_area(
+                        self.asset_text(
+                            &format!("matcher-{i}-{}", f.key),
+                            &text,
+                            "填写比较值",
+                            false,
+                            window,
+                            cx,
+                            move |s, id, text| {
+                                update(s, id, |_, rule| {
+                                    let current = &mut rule["matcher"]["conditions"][i]["value"];
+                                    *current = if mixed && current.is_number() {
+                                        field
+                                            .integer_alternative(&text)
+                                            .unwrap_or(Value::String(text))
+                                    } else if number {
+                                        text.trim()
+                                            .parse()
+                                            .map(Value::Number)
+                                            .unwrap_or(Value::String(text))
+                                    } else {
+                                        Value::String(text)
+                                    };
+                                })
+                            },
+                        ),
+                        p,
                     ));
                 } else {
                     let mut values = options();
@@ -319,16 +476,16 @@ impl Desktop {
                     line = line.child(values);
                 }
                 if !f.supports(condition) {
-                    line = line.child(label("请检查比较值。", CAPTION, p.warn));
+                    line = line.child(warning("请检查比较值。", CAPTION, p));
                 }
             } else {
-                line = line.child(label(
+                line = line.child(warning(
                     "当前工具或时机无法读取此字段，请移除条件或切回原设置。",
                     BODY,
-                    p.warn,
+                    p,
                 ));
             }
-            content = content.child(line.child(remove));
+            content = content.child(line.child(remove.when(p.experimental, |s| s.self_start())));
         }
         if editable && stage.tool() && conditions.len() < 16 {
             content = content.child(title("添加条件", p));
@@ -373,19 +530,27 @@ impl Desktop {
                 }
             }
         }
-        content = content.child(title("执行动作", p));
+        content = content.child(phase(
+            "执行动作",
+            if rule["async"] == true {
+                "后台执行"
+            } else {
+                "等待完成"
+            },
+            p,
+        ));
         if editable {
             let Ok(catalog) = semantics::catalog() else {
-                return content.child(label("无法读取工具目录。", BODY, p.warn));
+                return content.child(warning("无法读取工具目录。", BODY, p));
             };
             let preset = semantics::local_notification();
             if handler == "sample"
                 || (handler.starts_with("agent:") && rule.get("prompt").is_none())
             {
-                content = content.child(label(
+                content = content.child(readout(
                     format!("当前动作 · {}", rules::action(&design, handler)),
-                    BODY,
                     p.ink,
+                    p,
                 ));
             }
             let mut actions = options();
@@ -486,14 +651,18 @@ impl Desktop {
                 content = content
                     .child(title("接收角色", p))
                     .child(recipients)
-                    .child(self.asset_text(
-                        "workflow-message",
-                        rule["message"].as_str().unwrap_or_default(),
-                        "填写消息",
-                        true,
-                        window,
-                        cx,
-                        |s, id, text| update(s, id, |_, rule| rule["message"] = json!(text)),
+                    .when(p.experimental, |s| s.child(title("消息正文", p)))
+                    .child(writing_area(
+                        self.asset_text(
+                            "workflow-message",
+                            rule["message"].as_str().unwrap_or_default(),
+                            "填写消息",
+                            true,
+                            window,
+                            cx,
+                            |s, id, text| update(s, id, |_, rule| rule["message"] = json!(text)),
+                        ),
+                        p,
                     ))
                     .child(title("随消息附带字段", p));
                 let selected = rule["fields"]
@@ -603,22 +772,18 @@ impl Desktop {
                 if rule["recipient"] == ""
                     || rule["message"].as_str().is_none_or(|m| m.trim().is_empty())
                 {
-                    return content.child(label(
+                    return content.child(warning(
                         "请选择接收角色并填写消息。入队后仍需等待对方处理。",
                         BODY,
-                        p.warn,
+                        p,
                     ));
                 }
             } else if handler == rules::LOCAL {
-                content = content.child(label(
-                    "内置脚本仅将本地标记和触发时机写入 notification-*.txt，执行状态可在回执中核对。不会弹出系统通知或向外发送消息。",
-                    BODY,
-                    p.muted,
-                ));
+                content = content.child(readout("内置脚本仅将本地标记和触发时机写入 notification-*.txt，执行状态可在回执中核对。不会弹出系统通知或向外发送消息。", p.muted, p));
             }
         } else {
             content = content
-                .child(label(rules::action(&design, handler), BODY, p.ink))
+                .child(readout(rules::action(&design, handler), p.ink, p))
                 .child(label(
                     if rule["async"] == true {
                         "沿用已有后台动作，不作为批准依据。"
@@ -639,17 +804,20 @@ impl Desktop {
                     },
                     p,
                 ))
-                .child(self.asset_text(
-                    "workflow-prompt",
-                    prompt,
-                    "写下希望解决的问题",
-                    true,
-                    window,
-                    cx,
-                    |s, id, text| update(s, id, |_, rule| rule["prompt"] = json!(text)),
+                .child(writing_area(
+                    self.asset_text(
+                        "workflow-prompt",
+                        prompt,
+                        "写下希望解决的问题",
+                        true,
+                        window,
+                        cx,
+                        |s, id, text| update(s, id, |_, rule| rule["prompt"] = json!(text)),
+                    ),
+                    p,
                 ));
             if prompt.trim().is_empty() {
-                return content.child(label("请填写处理要求。", CAPTION, p.warn));
+                return content.child(warning("请填写处理要求。", CAPTION, p));
             }
         }
         content.child(trial(&self.collection.working, id, stage, rule, p))
@@ -674,11 +842,20 @@ fn set_action(rule: &mut Value, handler: &str) {
 
 // Test one declaration in isolation, including real role IDs for delegation targets.
 fn trial(shelf: &Shelf, id: &str, event: Event, rule: &Value, p: Palette) -> Div {
-    let mut panel = stack()
-        .bg(p.well)
-        .rounded(px(8.))
-        .p_2()
-        .child(title("单条匹配试算 · 不调用模型或执行工具", p));
+    let mut panel = if p.experimental {
+        stack()
+            .bg(p.card)
+            .p_2()
+            .border_t_4()
+            .border_color(p.accent_fill)
+            .child(phase("单条匹配试算", "不调用模型或执行工具", p))
+    } else {
+        stack()
+            .bg(p.well)
+            .rounded(px(8.))
+            .p_2()
+            .child(title("单条匹配试算 · 不调用模型或执行工具", p))
+    };
     let mut def = json!({"roles":{}});
     for r in &shelf.roles {
         def["roles"][&r.id] = json!({});
@@ -737,13 +914,43 @@ fn trial(shelf: &Shelf, id: &str, event: Event, rule: &Value, p: Palette) -> Div
                 } else {
                     ("匹配，后台处理", p.accent)
                 };
-                panel = panel.child(label(format!("{name} → {outcome}"), BODY, color));
+                panel = panel.child(if p.experimental {
+                    let fill = if report["matched"] == true {
+                        p.ok
+                    } else {
+                        p.muted
+                    };
+                    row()
+                        .flex_none()
+                        .flex_wrap()
+                        .min_w_0()
+                        .gap_1()
+                        .justify_between()
+                        .child(
+                            label(name, BODY, p.ink)
+                                .min_w_0()
+                                .font_weight(FontWeight::BOLD),
+                        )
+                        .child(
+                            row()
+                                .relative()
+                                .flex_none()
+                                .px_3()
+                                .h(px(29.))
+                                .child(ink::ticket(fill, p.panel))
+                                .child(
+                                    label(outcome, BODY, p.panel).font_weight(FontWeight::BLACK),
+                                ),
+                        )
+                } else {
+                    label(format!("{name} → {outcome}"), BODY, color)
+                });
             }
             Err(_) => {
-                return panel.child(label(
+                return panel.child(warning(
                     "无法试算，请检查触发工具、条件、动作与角色绑定。",
                     BODY,
-                    p.warn,
+                    p,
                 ));
             }
         }

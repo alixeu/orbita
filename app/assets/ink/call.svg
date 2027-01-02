@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="128" viewBox="0 0 300 128">
+  <!-- Hand-cut display lettering for the conversation cover. -->
+  <g fill="#000" fill-rule="evenodd" transform="rotate(-7 150 64)">
+    <path d="M71 17 L62 48 50 42 Q31 40 29 71 Q25 99 60 78 L49 106 Q-8 128 4 65 Q14 5 71 17Z"/>
+    <path d="M88 21 L122 16 124 108 99 111 100 93 83 96 78 112 53 110Z M103 45 L89 78 102 76Z"/>
+    <path d="M144 10 L176 14 159 81 184 78 178 104 129 110Z"/>
+    <path d="M206 25 L236 18 214 82 240 82 233 110 183 106Z"/>
+    <path d="M258 4 L296 11 265 81 246 77Z M245 87 L271 91 264 117 238 112Z"/>
+  </g>
+</svg>

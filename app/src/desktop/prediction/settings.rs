@@ -1,9 +1,10 @@
 use super::super::ui::{
-    BODY, CAPTION, action_row, button, col, glyph, label, menu_option,
+    BODY, CAPTION, action_row, button, col, glyph, ink, label,
     motion::{Entrance, enter},
-    row, row_selection, sheet,
+    row, row_selection, sheet, ticket_option,
 };
 use super::{CancelOnDrop, Config, Desktop, Prediction};
+use crate::desktop::input::standalone;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use orbita_app::engine::{
@@ -192,12 +193,12 @@ impl Desktop {
                 .flex_none()
                 .gap_1()
                 .child(
-                    button("accept-prediction", "Tab 接受", p, false)
+                    button("accept-prediction", "Tab 接受", p, p.experimental)
                         .h(px(24.))
                         .px(px(6.))
                         .text_size(rems(CAPTION / BODY))
                         .bg(transparent_black())
-                        .text_color(p.muted)
+                        .text_color(if p.experimental { p.ink } else { p.muted })
                         .aria_label(format!("接受预测 · {preview}"))
                         .tooltip(move |w, c| {
                             gpui_component::tooltip::Tooltip::new(preview.clone()).build(w, c)
@@ -213,7 +214,7 @@ impl Desktop {
                         .px(px(6.))
                         .text_size(rems(CAPTION / BODY))
                         .bg(transparent_black())
-                        .text_color(p.muted)
+                        .text_color(if p.experimental { p.ok } else { p.muted })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, c| this.prediction_key(false, w, c)),
@@ -243,6 +244,34 @@ impl Desktop {
     pub(in crate::desktop) fn prediction_overlay(&self, cx: &mut Context<Self>) -> Option<Div> {
         let form = self.prediction.form.as_ref()?;
         let p = self.palette;
+        let section = |number: &'static str, title: &'static str| {
+            if p.experimental {
+                row()
+                    .gap_1()
+                    .child(
+                        row()
+                            .relative()
+                            .px_2()
+                            .py_1()
+                            .child(ink::ticket(p.accent_fill, p.ink))
+                            .child(
+                                label(number, BODY, p.ink)
+                                    .italic()
+                                    .font_weight(FontWeight::BLACK),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .relative()
+                            .px_3()
+                            .py_1()
+                            .child(ink::ticket(p.ink, p.panel))
+                            .child(label(title, BODY, p.panel).font_weight(FontWeight::BLACK)),
+                    )
+            } else {
+                label(title, BODY, p.ink).font_weight(FontWeight::MEDIUM)
+            }
+        };
         let control = |id, title| {
             button(id, title, p, false)
                 .h(px(26.))
@@ -252,12 +281,11 @@ impl Desktop {
         let catalog = form.catalog.as_ref();
         let model = form.model.read(cx).value();
         let selected = model.trim();
-        let mut effort =
-            row()
-                .flex_none()
-                .flex_wrap()
-                .gap_1()
-                .child(label("思考强度", CAPTION, p.muted));
+        let mut effort = row().flex_none().flex_wrap().gap_1().child(label(
+            "思考强度",
+            CAPTION,
+            if p.experimental { p.ok } else { p.muted },
+        ));
         let supported = levels(catalog, selected);
         let fixed = supported == ["off"];
         for level in supported {
@@ -279,7 +307,7 @@ impl Desktop {
                 .px_2()
                 .text_size(rems(CAPTION / BODY))
                 .aria_selected(active)
-                .rounded_full()
+                .when(!p.experimental, |s| s.rounded_full())
                 .overflow_hidden()
                 .when(!active, |b| b.bg(transparent_black()).text_color(p.muted))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -300,30 +328,62 @@ impl Desktop {
                 let active = selected == id;
                 let id = id.clone();
                 list = list.child(
-                    menu_option(action_row(format!("prediction-model-{index}")), p)
-                        .aria_label(id.clone())
-                        .bg(row_selection(p, active))
-                        .aria_selected(active)
-                        .child(
-                            label(id.clone(), CAPTION, p.ink)
-                                .flex_1()
-                                .min_w_0()
-                                .truncate(),
+                    ticket_option(
+                        action_row(format!("prediction-model-{index}")),
+                        p,
+                        active,
+                        p.ink,
+                        p.accent_fill,
+                    )
+                    .aria_label(id.clone())
+                    .when(p.experimental, |s| {
+                        let full_id = id.clone();
+                        s.tooltip(move |w, c| {
+                            gpui_component::tooltip::Tooltip::new(full_id.clone()).build(w, c)
+                        })
+                    })
+                    .bg(row_selection(p, active))
+                    .aria_selected(active)
+                    .when(p.experimental, |s| {
+                        s.gap_2().child(self.model_number(index, active))
+                    })
+                    .child(
+                        label(
+                            id.clone(),
+                            CAPTION,
+                            if active && p.experimental {
+                                p.panel
+                            } else {
+                                p.ink
+                            },
                         )
-                        .when(active, |item| item.child(glyph("check", 15., p.accent)))
-                        .on_click(cx.listener(move |this, _, w, c| {
-                            if let Some(form) = &mut this.prediction.form {
-                                form.model
-                                    .update(c, |state, c| state.set_value(id.clone(), w, c));
-                                let options = levels(form.catalog.as_ref(), &id);
-                                if !options.contains(&form.thinking.as_str())
-                                    && let Some(first) = options.first()
-                                {
-                                    form.thinking = (*first).into();
-                                }
-                                c.notify();
+                        .when(active && p.experimental, |s| {
+                            s.font_weight(FontWeight::BLACK)
+                        })
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                    )
+                    .when(active, |item| {
+                        item.child(glyph(
+                            "check",
+                            15.,
+                            if p.experimental { p.panel } else { p.accent },
+                        ))
+                    })
+                    .on_click(cx.listener(move |this, _, w, c| {
+                        if let Some(form) = &mut this.prediction.form {
+                            form.model
+                                .update(c, |state, c| state.set_value(id.clone(), w, c));
+                            let options = levels(form.catalog.as_ref(), &id);
+                            if !options.contains(&form.thinking.as_str())
+                                && let Some(first) = options.first()
+                            {
+                                form.thinking = (*first).into();
                             }
-                        })),
+                            c.notify();
+                        }
+                    })),
                 );
             }
             enter(
@@ -334,6 +394,7 @@ impl Desktop {
         });
         let fields = col()
             .id("prediction-form")
+            .when(p.experimental, |s| s.bg(p.bg))
             .w_full()
             .min_h_0()
             .flex_auto()
@@ -356,7 +417,7 @@ impl Desktop {
                             },
                         )
                         .aria_selected(form.enabled)
-                        .when(form.enabled, |b| b.bg(p.soft).text_color(p.accent))
+                        .when(form.enabled, |b| if p.experimental {b.bg(p.ink).text_color(p.panel)} else {b.bg(p.soft).text_color(p.accent)})
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(form) = &mut this.prediction.form {
                                 form.enabled = !form.enabled;
@@ -377,7 +438,7 @@ impl Desktop {
                 p.muted,
             ).flex_none())
             .child(row().flex_none().gap_2()
-                .child(label("预测模型", BODY, p.ink).font_weight(FontWeight::MEDIUM).flex_1())
+                .child(section("01","预测模型").flex_1())
                 .when(!selected.is_empty(), |row| row.child(
                     control("prediction-use-default", "沿用 Pi 默认模型").on_click(cx.listener(|this, _, w, c| {
                         if let Some(form) = &this.prediction.form {
@@ -385,7 +446,7 @@ impl Desktop {
                         }
                     }))
                 )))
-            .child(Input::new(&form.model).w_full().flex_none())
+            .child(standalone(Input::new(&form.model).w_full().flex_none(), p))
             .children(choices)
             .child(effort)
             .when(!selected.is_empty() && catalog.is_some_and(|models| !models.contains_key(selected)), |pane| {
@@ -394,14 +455,14 @@ impl Desktop {
             .when(selected.is_empty(), |pane| {
                 pane.child(label("留空时由 Pi 选择默认模型，并按模型能力调整思考强度。", CAPTION, p.muted).flex_none())
             })
-            .child(label("自定义提示词", BODY, p.ink).font_weight(FontWeight::MEDIUM).flex_none())
-            .child(Textarea::new(&form.prompt).w_full().flex_none())
+            .child(section("02","自定义提示词").flex_none())
+            .child(standalone(Textarea::new(&form.prompt).w_full().flex_none(), p))
             .child(
                 row()
                     .flex_none()
                     .gap_1()
                     .flex_wrap()
-                    .child(label("tips.md", BODY, p.ink).font_weight(FontWeight::MEDIUM))
+                    .child(section("03","tips.md"))
                     .child(
                         control("prediction-import", "导入 Markdown")
                             .on_click(cx.listener(|this, _, w, c| this.import_tips(None, w, c))),
@@ -445,8 +506,11 @@ impl Desktop {
                         .on_click(cx.listener(move |this, _, w, c| this.import_tips(Some(path.clone()), w, c)))))
             })
             .child(label("保存的是 Markdown 内容副本，原文件不会被修改。", CAPTION, p.muted).flex_none())
-            .child(Textarea::new(&form.tips).w_full().flex_none());
+            .child(standalone(Textarea::new(&form.tips).w_full().flex_none(), p));
         let footer = row()
+            .when(p.experimental, |s| {
+                s.bg(p.panel).border_t_2().border_color(p.ink).pt_3()
+            })
             .flex_none()
             .px_5()
             .pb_4()
@@ -530,10 +594,12 @@ impl Desktop {
                 .p_4()
                 .child(enter(
                     sheet(p)
-                        .w(px(560.))
+                        .w(px(if p.experimental { 640. } else { 560. }))
                         .max_w_full()
                         .max_h(px(576.))
-                        .child(
+                        .child(if p.experimental {
+                            self.model_banner("PREDICT", "输入预测")
+                        } else {
                             row()
                                 .gap_2()
                                 .px_5()
@@ -542,8 +608,8 @@ impl Desktop {
                                 .child(glyph("keyboard", 18., p.accent))
                                 .child(
                                     label("输入预测", 16., p.ink).font_weight(FontWeight::SEMIBOLD),
-                                ),
-                        )
+                                )
+                        })
                         .child(fields)
                         .when(!self.prediction.status.is_empty(), |s| {
                             s.child(

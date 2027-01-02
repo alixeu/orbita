@@ -296,6 +296,83 @@ pub(crate) fn decode_bgra(bytes: &[u8]) -> image::RgbaImage {
     pixels
 }
 
+pub(crate) const KURISU: usize = 40;
+pub(crate) const OKABE: usize = 41;
+pub(crate) const CAST: [usize; 8] = [244, 46, 150, 151, 247, 113, KURISU, OKABE];
+
+struct InkPortrait {
+    bust: Arc<RenderImage>,
+    face: Arc<RenderImage>,
+    silhouette: OnceLock<Arc<RenderImage>>,
+}
+
+fn ink(index: usize) -> Option<&'static InkPortrait> {
+    static CACHE: [OnceLock<InkPortrait>; CAST.len()] = [const { OnceLock::new() }; CAST.len()];
+    let slot = CAST.iter().position(|&id| id == index)?;
+    Some(CACHE[slot].get_or_init(|| {
+        // Top-left corner of each 66% square crop, in percent of the canvas.
+        let (bytes, x, y): (&[u8], u32, u32) = match index {
+            244 => (include_bytes!("../assets/ink/makima.png"), 23, 0),
+            46 => (include_bytes!("../assets/ink/ryo.png"), 20, 0),
+            150 => (include_bytes!("../assets/ink/loid.png"), 14, 0),
+            151 => (include_bytes!("../assets/ink/yor.png"), 17, 0),
+            247 => (include_bytes!("../assets/ink/aki.png"), 19, 5),
+            113 => (include_bytes!("../assets/ink/frieren.png"), 23, 0),
+            KURISU => (include_bytes!("../assets/ink/kurisu.png"), 25, 14),
+            OKABE => (include_bytes!("../assets/ink/okabe.png"), 19, 2),
+            _ => unreachable!("every cast member has ink art"),
+        };
+        let pixels = decode_bgra(bytes);
+        let ground = if index == OKABE {
+            [48, 32, 229, 255]
+        } else {
+            [216, 237, 248, 255]
+        };
+        let width = pixels.width();
+        let side = width * 66 / 100;
+        let crop = image::imageops::crop_imm(&pixels, width * x / 100, width * y / 100, side, side);
+        let mut face = image::RgbaImage::from_pixel(side, side, image::Rgba(ground));
+        image::imageops::overlay(&mut face, &*crop, 0, 0);
+        let tile =
+            image::imageops::resize(&face, TILE, TILE, image::imageops::FilterType::Triangle);
+        InkPortrait {
+            bust: Arc::new(RenderImage::new([image::Frame::new(pixels)])),
+            face: Arc::new(RenderImage::new([image::Frame::new(tile)])),
+            silhouette: OnceLock::new(),
+        }
+    }))
+}
+
+pub(crate) fn bust(okabe: bool) -> Arc<RenderImage> {
+    cast_bust(if okabe { OKABE } else { KURISU }).expect("cover has ink art")
+}
+
+pub(crate) fn silhouette(okabe: bool) -> Arc<RenderImage> {
+    cast_shadow(if okabe { OKABE } else { KURISU }).expect("cover has ink art")
+}
+
+pub(crate) fn cast_bust(index: usize) -> Option<Arc<RenderImage>> {
+    Some(ink(index)?.bust.clone())
+}
+
+pub(crate) fn cast_shadow(index: usize) -> Option<Arc<RenderImage>> {
+    let art = ink(index)?;
+    let shadow = art.silhouette.get_or_init(|| {
+        let size = art.bust.size(0);
+        let source = art.bust.as_bytes(0).expect("bust has one frame");
+        let mut pixels = image::RgbaImage::new(size.width.into(), size.height.into());
+        for (pixel, bgra) in pixels.pixels_mut().zip(source.as_chunks::<4>().0) {
+            pixel[3] = bgra[3];
+        }
+        Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+    });
+    Some(shadow.clone())
+}
+
+pub(crate) fn ink_portrait(index: usize) -> Option<Arc<RenderImage>> {
+    Some(ink(index)?.face.clone())
+}
+
 pub(crate) fn portrait(index: usize) -> Option<Arc<RenderImage>> {
     static PORTRAITS: OnceLock<Vec<Arc<RenderImage>>> = OnceLock::new();
     if index >= COUNT {

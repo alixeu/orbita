@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::input::standalone;
 use gpui_component::input::{Escape, Textarea, TextareaState};
 use std::path::PathBuf;
 
@@ -213,7 +214,12 @@ impl RenderOnce for Composer {
             .mt(px(12.))
             .pt(px(12.))
             .border_t_1()
-            .border_color(p.line);
+            .border_color(p.line)
+            .when(p.experimental, |s| {
+                s.border_t_0()
+                    .pt_0()
+                    .child(div().relative().h(px(7.)).child(ink::rule()))
+            });
         if !loaded {
             match &draft.history {
                 None => return body.child(label("正在核对会话记录…", 12., p.muted)),
@@ -248,6 +254,12 @@ impl RenderOnce for Composer {
             .child(
                 action_row("live-followup-input")
                     .w_full()
+                    .when(p.experimental, |s| {
+                        s.border_l_4()
+                            .border_color(if pending { p.disabled } else { p.accent_fill })
+                            .pl_1()
+                            .bg(p.panel)
+                    })
                     // Textarea unmarks composition before bubbling Escape. Observe
                     // it on the way in, leaving the editor first chance to act.
                     .capture_action({
@@ -271,7 +283,7 @@ impl RenderOnce for Composer {
                         }
                     })
                     .on_key_down(|_, _, cx| cx.stop_propagation())
-                    .child(Textarea::new(&draft.input).disabled(pending)),
+                    .child(standalone(Textarea::new(&draft.input).disabled(pending), p)),
             )
             .child(
                 row().justify_end().child(

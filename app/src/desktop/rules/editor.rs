@@ -134,7 +134,12 @@ impl Desktop {
                     .pl_2()
                     .rounded(px(CONTROL_RADIUS))
                     .bg(p.well)
-                    .child(label(format!("{:02}", i + 1), CAPTION, p.muted))
+                    .when(p.experimental, |s| s.rounded_none().py_1())
+                    .child(if p.experimental {
+                        ordinal(i, p)
+                    } else {
+                        label(format!("{:02}", i + 1), CAPTION, p.muted)
+                    })
                     .child(
                         label(title, BODY, if field.is_some() { p.ink } else { p.danger })
                             .flex_1()
@@ -150,7 +155,10 @@ impl Desktop {
             ));
         }
         if edit.conditions.is_empty() {
-            body = body.child(label("不加条件时，按来源与时机匹配。", CAPTION, p.muted));
+            body = body.child(
+                label("不加条件时，按来源与时机匹配。", CAPTION, p.muted)
+                    .when(p.experimental, |s| s.bg(p.panel).p_2()),
+            );
         }
         body = body.child(field_picker(&fields, p, |f| {
             chip(
@@ -163,7 +171,12 @@ impl Desktop {
             )
         }));
         if let Some(f) = fields.iter().find(|f| f.key == edit.field) {
-            let mut compare = section().child(wrap().children(f.ops.iter().map(|op| {
+            let mut compare = if p.experimental {
+                signal(p, p.accent_fill).child(head(f.field.label.clone(), p))
+            } else {
+                section()
+            }
+            .child(wrap().children(f.ops.iter().map(|op| {
                 chip(
                     cx,
                     p,
@@ -240,7 +253,11 @@ impl Desktop {
             .map(thinking_label)
             .unwrap_or("默认");
         let mut body = scroll("agent-settings-body")
-            .child(head(format!("{} · 模型", d.label(id)), p))
+            .child(if p.experimental {
+                strip(format!("{} · 模型", d.label(id)), p)
+            } else {
+                head(format!("{} · 模型", d.label(id)), p)
+            })
             .child(label(
                 "只用于这条规则的分叉提问。未指定的设置沿用提问对象的角色设置。",
                 12.,
@@ -329,7 +346,7 @@ impl Desktop {
                     ),
             )
             .child(choices)
-            .child(head("思考强度", p))
+            .child(section_title("思考强度", p))
             .child(levels);
         if let Some(t) = thinking.filter(|t| !options.iter().any(|v| v == t)) {
             body = body.child(label(
@@ -354,10 +371,10 @@ impl Desktop {
     ) -> Div {
         let p = self.palette;
         let h = &edit.hook;
-        let mut left = scroll("rule-sources");
+        let mut left = scroll("rule-sources").when(p.experimental, |v| v.bg(p.bg).px_3().gap_2());
         if let Some(f) = form {
             left = left
-                .child(head("Hook 名称 · 全局唯一", p))
+                .child(section_title("Hook 名称 · 全局唯一", p))
                 .child(self.field(rules::NAME, "填写规则名称", false, window, cx));
             let mut list = col().gap_1().flex_none().child(
                 row()
@@ -374,15 +391,39 @@ impl Desktop {
                 let selected = f.selected == i;
                 let mut line = row().gap_1().child(act(
                     cx,
-                    menu_option(row().id(("source", i)), p)
+                    ticket_option(row().id(("source", i)), p, selected, p.accent_fill, p.ink)
                         .flex_1()
                         .gap(px(8.))
                         .py(px(6.))
                         .aria_selected(selected)
                         .bg(row_selection(p, selected))
-                        .when(selected, |row| row.child(motion::SelectionMark(p.accent)))
-                        .child(label(format!("{:02}", i + 1), CAPTION, p.muted))
-                        .child(label(summary, BODY, p.ink).flex_1().min_w_0()),
+                        .when(p.experimental && !selected, |s| s.bg(p.control))
+                        .when(
+                            p.experimental
+                                && !s.hook.event.global()
+                                && d.role(&s.hook.role).is_object(),
+                            |v| v.child(avatar(d.face(&s.hook.role), 26.)),
+                        )
+                        .when(selected && !p.experimental, |row| {
+                            row.child(motion::SelectionMark(p.accent))
+                        })
+                        .child(label(
+                            format!("{:02}", i + 1),
+                            CAPTION,
+                            if selected && p.experimental {
+                                p.ink
+                            } else {
+                                p.muted
+                            },
+                        ))
+                        .child(
+                            label(summary, BODY, p.ink)
+                                .flex_1()
+                                .min_w_0()
+                                .when(p.experimental && selected, |v| {
+                                    v.font_weight(FontWeight::BOLD)
+                                }),
+                        ),
                     Cmd::SelectSource(i),
                 ));
                 if selected && f.sources.len() > 1 {
@@ -397,17 +438,8 @@ impl Desktop {
             left = left.child(list).child(divider(p));
         }
         let mut trigger = section()
-            .child(head("01　触发时机", p))
-            .child(wrap().children(Event::ALL.into_iter().map(|event| {
-                chip(
-                    cx,
-                    p,
-                    event.name(),
-                    event_name(event),
-                    h.event == event,
-                    Cmd::Event(event),
-                )
-            })));
+            .child(section_title("01　触发时机", p))
+            .child(events(h.event, None, p, cx));
         if !h.event.global() {
             trigger = trigger
                 .child(head("来源角色", p))
@@ -426,6 +458,7 @@ impl Desktop {
         }
         let (siblings, at) = edit.order(d);
         let mut order = row()
+            .when(p.experimental, |s| s.bg(p.panel).px_2().min_h(px(32.)))
             .gap_2()
             .child(head("事件内顺序", p))
             .child(div().flex_1());
@@ -457,7 +490,9 @@ impl Desktop {
             ));
         }
         left = left.child(trigger);
-        let mut condition = section().child(divider(p)).child(head("02　匹配条件", p));
+        let mut condition = section()
+            .when(!p.experimental, |s| s.child(divider(p)))
+            .child(section_title("02　匹配条件", p));
         if h.event.tool() || !edit.conditions.is_empty() {
             condition = condition.child(self.condition_editor(d, edit, window, cx));
         } else {
@@ -490,17 +525,39 @@ impl Desktop {
             }
             _ => rules::action(d, &h.handler),
         };
+        let path = if p.experimental {
+            signal(p, p.ok)
+                .bg(p.bg)
+                .child(
+                    row()
+                        .gap_2()
+                        .child(glyph("zap", 16., p.accent))
+                        .child(label(summary, BODY, p.ink).flex_1().min_w_0()),
+                )
+                .child(
+                    row()
+                        .gap_2()
+                        .child(glyph("arrow-down", 16., p.ok))
+                        .child(head(action, p).flex_1().min_w_0())
+                        .child(
+                            label(execution_mode(h.asynchronous), CAPTION, p.ok)
+                                .flex_none()
+                                .font_weight(FontWeight::BOLD),
+                        ),
+                )
+        } else {
+            section()
+                .bg(p.well)
+                .rounded(px(FIELD_RADIUS))
+                .p_3()
+                .child(head("当前来源", p))
+                .child(label(format!("{summary} → {action}"), BODY, p.ink))
+        };
         let mut right = scroll("rule-handler")
+            .when(p.experimental, |v| v.px_3().gap_2())
             .border_l_1()
             .border_color(p.line)
-            .child(
-                section()
-                    .bg(p.well)
-                    .rounded(px(FIELD_RADIUS))
-                    .p_3()
-                    .child(head("当前来源", p))
-                    .child(label(format!("{summary} → {action}"), BODY, p.ink)),
-            );
+            .child(path);
         if let Some(f) = form
             && f.sources.len() > 1
         {
@@ -528,7 +585,7 @@ impl Desktop {
                 modes.retain(|m| choices.contains(m));
             }
         }
-        let mut actions = section().child(head("03　执行动作", p));
+        let mut actions = section().child(section_title("03　执行动作", p));
         let agent = h.handler.strip_prefix("agent:");
         let automatic = h.asynchronous
             && (agent.is_some() || matches!(h.handler.as_str(), rules::SEND | rules::LOCAL));
@@ -583,7 +640,10 @@ impl Desktop {
             }
         } else {
             // A saved check keeps its wait contract, including when retargeting a reviewer.
-            actions = actions.child(head(rules::action(d, &h.handler), p));
+            actions = actions.child(
+                head(rules::action(d, &h.handler), p)
+                    .when(p.experimental, |s| s.bg(p.panel).p_2().text_color(p.ok)),
+            );
         }
         if agent.is_some() && !targets.is_empty() {
             actions = actions
@@ -608,7 +668,7 @@ impl Desktop {
                             Cmd::Handler(format!("agent:{id}"))
                         },
                     )
-                    .child(avatar(d.face(id), 18.))
+                    .child(avatar(d.face(id), if p.experimental { 26. } else { 18. }))
                 })));
         }
         if blocked_question {
@@ -628,7 +688,10 @@ impl Desktop {
             }
         } else if h.handler == rules::LOCAL {
             actions = actions
-                .child(head("写入本地通知记录", p))
+                .child(
+                    head("写入本地通知记录", p)
+                        .when(p.experimental, |s| s.bg(p.panel).p_2().text_color(p.ok)),
+                )
                 .child(label(
                     "内置 Bash 脚本只写入本地文件。预览匹配时不会运行脚本。",
                     12.,
@@ -652,7 +715,7 @@ impl Desktop {
                             edit.recipient == id,
                             Cmd::Recipient(id.clone()),
                         )
-                        .child(avatar(d.face(&id), 18.))
+                        .child(avatar(d.face(&id), if p.experimental { 26. } else { 18. }))
                     })),
                 )
                 .child(head("消息内容", p))
@@ -665,7 +728,11 @@ impl Desktop {
                 }
             }
             actions = actions
-                .child(head("附带信息", p))
+                .child(if p.experimental {
+                    strip(format!("附带信息 · 已选 {}", edit.attachments.len()), p)
+                } else {
+                    head("附带信息", p)
+                })
                 .child(label(
                     "选择要随消息发送的信息。调用时缺失的内容会省略。",
                     CAPTION,
@@ -748,7 +815,7 @@ impl Desktop {
                     button("agent-settings", "设置分叉模型与思考强度", p, false),
                     Cmd::AgentSettings,
                 ))
-                .child(head("沿用触发上下文，单次提问", p))
+                .child(section_title("沿用触发上下文，单次提问", p))
                 .child(self.field(
                     rules::SAMPLE,
                     if edit.inherits_agent() {
@@ -761,13 +828,9 @@ impl Desktop {
                     cx,
                 ));
         } else if h.handler == "sample" {
-            actions = actions.child(head("采样指令", p)).child(self.field(
-                rules::SAMPLE,
-                "填写检查要求",
-                true,
-                window,
-                cx,
-            ));
+            actions = actions
+                .child(section_title("采样指令", p))
+                .child(self.field(rules::SAMPLE, "填写检查要求", true, window, cx));
         }
         let execution = if automatic && (agent.is_none() || can_fork) {
             "命中后在后台执行一次，不会再次触发规则。交付检查仍须通过。"
@@ -777,9 +840,14 @@ impl Desktop {
             "当前步骤须等待处理结果。"
         };
         if !blocked_question {
-            actions = actions.child(label(execution, CAPTION, p.muted));
+            actions = actions.child(
+                label(execution, CAPTION, p.muted).when(p.experimental, |s| {
+                    s.bg(p.panel).p_2().border_l_2().border_color(p.ok)
+                }),
+            );
         }
         let toggle = menu_option(action_row("expand-data"), p)
+            .when(p.experimental, |s| s.bg(p.control).rounded_none())
             .aria_expanded(self.rules.data_expanded)
             .gap(px(6.))
             .child(glyph(

@@ -1,3 +1,4 @@
+pub(super) mod ink;
 pub(super) mod motion;
 use crate::avatars;
 use gpui::{base::A11yDisabledExt, prelude::*, *};
@@ -16,7 +17,7 @@ pub(crate) const CAPTION: f32 = 12.;
 pub(crate) const CONTROL_RADIUS: f32 = 9.;
 pub(crate) const FIELD_RADIUS: f32 = 10.;
 
-// Only glyphs absent from Kit’s Lucide catalog live in the app bundle.
+// Only custom artwork and glyphs absent from Kit’s catalog live in the app bundle.
 static ICONS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
     let paths: BTreeMap<&str, String> =
         serde_json::from_str(include_str!("../../assets/icons/lucide.json"))
@@ -28,6 +29,10 @@ static ICONS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
     icons.insert(
         "icons/orbita-hook.svg".into(),
         include_str!("../../assets/icons/orbita-hook.svg").into(),
+    );
+    icons.insert(
+        "ink/call.svg".into(),
+        include_str!("../../assets/ink/call.svg").into(),
     );
     icons
 });
@@ -55,6 +60,7 @@ impl AssetSource for Assets {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
+    pub experimental: bool,
     pub dark: bool,
     pub glass: bool,
     native_sheet: bool,
@@ -136,7 +142,8 @@ pub(crate) fn palette(cx: &App) -> Palette {
     } else {
         c.media_scrim
     };
-    Palette {
+    let base = Palette {
+        experimental: false,
         dark,
         glass,
         native_sheet,
@@ -172,6 +179,11 @@ pub(crate) fn palette(cx: &App) -> Palette {
         focus_width: geometry.focus_ring_width,
         focus_offset: geometry.focus_ring_offset,
         shadow: c.shadow.hsla(),
+    };
+    if ink::enabled(cx) {
+        ink::palette(base, high)
+    } else {
+        base
     }
 }
 
@@ -203,11 +215,18 @@ pub(crate) fn label(text: impl Into<SharedString>, size: f32, color: Hsla) -> Di
 }
 
 pub(crate) fn heading(text: impl Into<SharedString>, p: Palette) -> Div {
-    label(text, TITLE, p.ink).font_weight(FontWeight::SEMIBOLD)
+    label(text, TITLE, p.ink).font_weight(if p.experimental {
+        FontWeight::BLACK
+    } else {
+        FontWeight::SEMIBOLD
+    })
 }
 
 pub(crate) fn field(p: Palette) -> Div {
-    div().min_w_0().rounded(px(FIELD_RADIUS)).bg(p.well)
+    div()
+        .min_w_0()
+        .rounded(px(if p.experimental { 2. } else { FIELD_RADIUS }))
+        .bg(p.well)
 }
 
 pub(crate) fn divider(p: Palette) -> Div {
@@ -271,18 +290,45 @@ pub(super) fn named_sheet(p: Palette, id: &'static str) -> Surface {
             BoxShadow::new(px(0.), px(1.), p.highlight).inset(),
             BoxShadow::new(px(0.), px(-1.), p.shadow.opacity(0.3)).inset(),
         ])
+        .when(p.experimental, |s| {
+            s.bg(p.overlay).border_color(p.ink).shadow(vec![
+                BoxShadow::new(px(5.), px(5.), p.accent_fill),
+                BoxShadow::new(px(9.), px(9.), p.shadow),
+            ])
+        })
 }
 
 pub(crate) fn avatar(index: usize, size: f32) -> AnyElement {
-    let Some(portrait) = avatars::portrait(index) else {
-        return div().size(px(size)).flex_none().into_any_element();
-    };
-    img(portrait)
-        .size(px(size))
-        .flex_none()
-        .rounded_full()
-        .object_fit(ObjectFit::Cover)
-        .into_any_element()
+    Avatar { index, size }.into_any_element()
+}
+
+#[derive(gpui::IntoElement)]
+struct Avatar {
+    index: usize,
+    size: f32,
+}
+
+impl RenderOnce for Avatar {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let experimental = ink::enabled(cx);
+        let portrait = if experimental {
+            avatars::ink_portrait(self.index).or_else(|| avatars::portrait(self.index))
+        } else {
+            avatars::portrait(self.index)
+        };
+        let Some(portrait) = portrait else {
+            return div().size(px(self.size)).flex_none().into_any_element();
+        };
+        img(portrait)
+            .size(px(self.size))
+            .flex_none()
+            .rounded_full()
+            .when(experimental, |s| {
+                s.rounded(px(2.)).border_1().border_color(rgb(ink::PAPER))
+            })
+            .object_fit(ObjectFit::Cover)
+            .into_any_element()
+    }
 }
 
 pub(crate) fn glyph(name: &str, size: f32, color: Hsla) -> AnyElement {
@@ -319,9 +365,25 @@ pub(super) fn menu_option(element: Stateful<Div>, p: Palette) -> Stateful<Div> {
         .min_w_0()
         .flex_none()
         .min_h(px(p.row_height))
-        .rounded(px(CONTROL_RADIUS))
+        .rounded(px(if p.experimental { 2. } else { CONTROL_RADIUS }))
         .px(px(10.))
         .active(move |s| s.bg(p.selected))
+}
+
+// Selected tickets sit underneath the control's hover and press layer.
+pub(super) fn ticket_option(
+    element: Stateful<Div>,
+    p: Palette,
+    selected: bool,
+    fill: Hsla,
+    shadow: Hsla,
+) -> Stateful<Div> {
+    menu_option(
+        element.when(p.experimental && selected, |s| {
+            s.relative().child(ink::ticket(fill, shadow))
+        }),
+        p,
+    )
 }
 
 pub(crate) fn button(
@@ -345,13 +407,17 @@ pub(super) fn button_enabled(
         .flex_none()
         .justify_center()
         .h(px(p.control_height))
-        .rounded(px(CONTROL_RADIUS))
+        .rounded(px(if p.experimental { 2. } else { CONTROL_RADIUS }))
         .px(px(10.))
         .gap(px(5.))
         .whitespace_nowrap()
         .text_size(text_length(BODY))
         .line_height(text_length(18.))
-        .font_weight(FontWeight::MEDIUM);
+        .font_weight(if p.experimental {
+            FontWeight::BOLD
+        } else {
+            FontWeight::MEDIUM
+        });
     if !enabled {
         // Keep the outer builder available to callers. Only the label exposes
         // a button node, with Kit's disabled flag and no focus stop.
@@ -368,7 +434,14 @@ pub(super) fn button_enabled(
             .child(label);
     }
     let button = interactive(button, p).aria_label(text.clone());
-    let button = if primary {
+    let button = if primary && p.experimental {
+        motion::feedback(
+            button.relative().child(ink::ticket(p.accent_fill, p.ink)),
+            p.primary_tint.alpha(0.12),
+            p.primary_tint.alpha(0.23),
+        )
+        .text_color(p.on_accent)
+    } else if primary {
         // Darken behind a light label and brighten behind a dark one.
         // Prism's accent hover can otherwise erase the resting contrast.
         let hover = p.primary_tint.alpha(0.08);
@@ -402,6 +475,7 @@ pub(crate) fn icon_button(id: impl Into<SharedString>, name: &str, p: Palette) -
         .flex_none()
         .justify_center()
         .rounded_full()
+        .when(p.experimental, |s| s.rounded(px(2.)))
         .active(move |s| s.bg(p.selected))
         .child(glyph(name, 16., p.ink))
 }

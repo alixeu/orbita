@@ -3,6 +3,21 @@ use super::*;
 use crate::model::{editing, studio::rules};
 use orbita_app::engine::workflows::{Event, Hook};
 
+fn chapter(number: u8, title: &'static str, p: Palette) -> Div {
+    if !p.experimental {
+        return heading(title, 16., p);
+    }
+    row()
+        .flex_none()
+        .gap_2()
+        .child(
+            label(format!("{number:02}"), 23., p.accent_fill)
+                .font_weight(FontWeight::BLACK)
+                .italic(),
+        )
+        .child(label(title, 17., p.ink).font_weight(FontWeight::BLACK))
+}
+
 impl Desktop {
     pub(super) fn manuscript(
         &mut self,
@@ -18,7 +33,13 @@ impl Desktop {
             .map(|field| self.inline_form(d, field, window, cx));
         let compact = self.content_height(window) < 676. || self.content_width(window) < 900.;
         let gutter = if compact { SECTION_GAP } else { PAGE_PAD };
-        let face_size = if compact { 26. } else { 30. };
+        let face_size = if p.experimental {
+            38.
+        } else if compact {
+            26.
+        } else {
+            30.
+        };
         let mut text = scroll("manuscript")
             .gap(px(if compact { 6. } else { 10. }))
             .pt(px(gutter))
@@ -26,7 +47,22 @@ impl Desktop {
         let mut title = row()
             .gap_1()
             .flex_none()
-            .child(heading(d.name().to_owned(), TITLE, p).min_w_0().truncate())
+            .when(p.experimental, |s| {
+                s.child(
+                    div()
+                        .flex_none()
+                        .w(px(8.))
+                        .h(px(26.))
+                        .mr_1()
+                        .bg(p.accent_fill),
+                )
+            })
+            .child(
+                heading(d.name().to_owned(), TITLE, p)
+                    .when(p.experimental, |s| s.font_weight(FontWeight::BLACK))
+                    .min_w_0()
+                    .truncate(),
+            )
             .child(edit(
                 cx,
                 icon_button("paper-title", "pencil", p).aria_label("重命名工作流"),
@@ -45,7 +81,7 @@ impl Desktop {
                 Action::Editing(editing::Command::History),
             ));
         }
-        text = text.child(title).child(heading("调用说明", 16., p));
+        text = text.child(title).child(chapter(1, "调用说明", p));
         let ids = d.ids();
         for id in ids
             .iter()
@@ -65,6 +101,12 @@ impl Desktop {
                         .max_w_full()
                         .py_1()
                         .aria_label(format!("编辑角色 {} @{id}", d.label(id)))
+                        .when(p.experimental && id == d.entry(), |s| {
+                            s.relative()
+                                .rounded(px(0.))
+                                .px_4()
+                                .child(ink::ticket(p.selected, p.accent_fill))
+                        })
                         .child(avatar(d.face(id), face_size))
                         .child(heading(d.label(id).to_owned(), 15., p).min_w_0().truncate())
                         .child(
@@ -75,7 +117,11 @@ impl Desktop {
                                     format!("@{id}")
                                 },
                                 CAPTION,
-                                if id == d.entry() { p.accent } else { p.muted },
+                                if id == d.entry() {
+                                    if p.experimental { p.ink } else { p.accent }
+                                } else {
+                                    p.muted
+                                },
                             )
                             .min_w_0()
                             .truncate(),
@@ -204,7 +250,7 @@ impl Desktop {
         let relations = row()
             .flex_none()
             .gap_2()
-            .child(heading("调用条件", 16., p))
+            .child(chapter(2, "调用条件", p))
             .child(grow())
             .child(edit(
                 cx,
@@ -283,7 +329,7 @@ impl Desktop {
                 row()
                     .flex_none()
                     .gap_2()
-                    .child(heading("自动操作", 16., p))
+                    .child(chapter(3, "自动操作", p))
                     .child(grow())
                     .child(edit(
                         cx,
@@ -381,7 +427,7 @@ impl Desktop {
                 row()
                     .flex_none()
                     .gap_2()
-                    .child(heading("执行约束", 16., p))
+                    .child(chapter(4, "执行约束", p))
                     .child(grow())
                     .child(edit(
                         cx,
@@ -453,16 +499,30 @@ impl Desktop {
         if matches!(&inline, Some(Inline::Constraint(_, i)) if *i == count) {
             text = text.children(editor.take());
         }
-        col().flex_1().min_h_0().min_w_0().items_center().child(
-            col()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .max_w(px(834.))
-                .px(px(gutter))
-                .children(editor)
-                .child(text),
-        )
+        col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .items_center()
+            .when(p.experimental, |s| {
+                let height = if compact { 60. } else { 94. };
+                s.relative()
+                    .child(ink::cover_band("DRAFT", height))
+                    .pt(px(height))
+            })
+            .child(
+                col()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .max_w(px(834.))
+                    .when(p.experimental, |s| {
+                        s.bg(p.panel).border_t_2().border_color(p.ink)
+                    })
+                    .px(px(gutter))
+                    .children(editor)
+                    .child(text),
+            )
     }
 
     fn inline_form(
@@ -501,8 +561,15 @@ impl Desktop {
             .rounded(px(12.))
             .border_1()
             .border_color(p.line)
-            .bg(p.panel);
+            .bg(p.panel)
+            .when(p.experimental, |s| {
+                s.rounded(px(0.))
+                    .border_color(p.ink)
+                    .border_l(px(5.))
+                    .bg(p.card)
+            });
         let mut actions = row()
+            .when(p.experimental, |s| s.flex_wrap())
             .gap_1()
             .flex_none()
             .child(heading(title, BODY, p).min_w_0().truncate())
@@ -534,6 +601,7 @@ impl Desktop {
                 options = options.child(edit(
                     cx,
                     paragraph(format!("assign-{id}"), p)
+                        .when(p.experimental, |s| s.bg(p.panel))
                         .max_w_full()
                         .child(avatar(d.face(&id), 24.))
                         .child(label(name, BODY, p.ink).min_w_0()),
@@ -724,7 +792,11 @@ struct DragLabel(Palette);
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         col()
-            .rounded(px(CONTROL_RADIUS))
+            .rounded(px(if self.0.experimental {
+                0.
+            } else {
+                CONTROL_RADIUS
+            }))
             .bg(self.0.overlay)
             .p_2()
             .child(label("调整顺序", 13., self.0.ink))
@@ -742,25 +814,33 @@ fn timing(e: Event) -> &'static str {
     }
 }
 fn paragraph(id: impl Into<SharedString>, p: Palette) -> Stateful<Div> {
-    row()
-        .id(id.into())
-        .flex_none()
+    let item = action_row(id);
+    let item = if p.experimental {
+        ink_text_action(item, p)
+    } else {
+        item.rounded(px(CONTROL_RADIUS))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover))
+            .focus_visible(move |s| s.bg(p.selected))
+    };
+    paragraph_layout(item)
+}
+
+fn paragraph_layout(item: Stateful<Div>) -> Stateful<Div> {
+    item.flex_none()
         .min_w_0()
         .px(px(8.))
         .py(px(7.))
         .gap(px(10.))
-        .rounded(px(CONTROL_RADIUS))
-        .cursor_pointer()
-        .hover(move |s| s.bg(p.hover))
-        .focus_visible(move |s| s.bg(p.selected))
 }
 fn delivery(d: &Design, p: Palette, cx: &Context<Desktop>) -> Stateful<Div> {
     if d.raw["outcome"] == "reply" {
-        return paragraph("delivery", p).cursor_default().child(label(
-            "直接回复，无需独立复核。",
-            BODY,
-            p.muted,
-        ));
+        let note = if p.experimental {
+            paragraph_layout(action_row("delivery"))
+        } else {
+            paragraph("delivery", p).cursor_default()
+        };
+        return note.child(label("直接回复，无需独立复核。", BODY, p.muted));
     }
     let review = d
         .validate()

@@ -34,31 +34,37 @@ impl Desktop {
         let s = &self.model.studio.inspector;
         let web = edit::web(&s.role);
         let id = self.model.value(ID).trim().to_owned();
-        let mut form = col()
-            .gap(px(SECTION_GAP))
-            .child(
-                row()
-                    .gap(px(SECTION_GAP))
-                    .child(
-                        click("edit-avatar", p, C::Faces, cx)
-                            .aria_label("更换角色头像")
-                            .child(avatar(s.face, 54.))
-                            .child(glyph("pencil", 13., p.muted)),
-                    )
-                    .child(
-                        col()
-                            .gap_1()
-                            .flex_1()
-                            .min_w_0()
-                            .child(name)
-                            .when(s.new, |v| v.child(note(format!("@{id}"), p).truncate())),
-                    ),
-            )
-            .child(desc);
+        let fields = col()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .when(p.experimental, |v| v.child(heading("角色名称", p)))
+            .child(name)
+            .when(s.new && !p.experimental, |v| {
+                v.child(note(format!("@{id}"), p).truncate())
+            });
+        let identity = row().gap(px(SECTION_GAP));
+        let mut form = col().gap(px(SECTION_GAP));
+        if p.experimental {
+            form = form.child(fields.flex_none()).child(desc);
+        } else {
+            let change = click("edit-avatar", p, C::Faces, cx).aria_label("更换角色头像");
+            form = form
+                .child(
+                    identity
+                        .child(
+                            change
+                                .child(avatar(s.face, 54.))
+                                .child(glyph("pencil", 13., p.muted)),
+                        )
+                        .child(fields),
+                )
+                .child(desc);
+        }
         if !web {
             form = form.child(self_calls(&s.role, p, cx));
         }
-        let mut title = row().gap_2().child(heading("角色提示词", p).flex_1());
+        let mut title = row().gap_2().child(section("角色提示词", p).flex_1());
         if s.localized() {
             title = title.child(btn("prompt-original", "显示原文", C::Original, p, cx));
         }
@@ -72,9 +78,8 @@ impl Desktop {
                 },
             )),
         );
-        form = form
-            .child(divider(p))
-            .child(col().gap_1().child(title).child(prompt).child(note(
+        form = form.when(!p.experimental, |v| v.child(divider(p))).child(
+            col().gap_1().child(title).child(prompt).child(note(
                 if web {
                     "公开检索回合不发起委派。"
                 } else if s.role["tools"].is_object()
@@ -85,7 +90,8 @@ impl Desktop {
                     "用 @ 引用角色，说明何时委派。"
                 },
                 p,
-            )));
+            )),
+        );
         let references = studio::reference_spans(self.model.value(PROMPT));
         if !references.is_empty() {
             let d = self.model.studio.design().unwrap();
@@ -116,6 +122,9 @@ impl Desktop {
         form = form.child(
             click("show-prompt", p, C::Full, cx)
                 .aria_expanded(s.full)
+                .when(p.experimental, |v| {
+                    v.bg(if s.full { p.selected } else { p.card })
+                })
                 .child(glyph(
                     if s.full {
                         "chevron-down"
@@ -129,7 +138,9 @@ impl Desktop {
         );
         if s.full {
             form = form.child(enter(
-                label(self.model.inspector_prompt(), BODY, p.ink),
+                label(self.model.inspector_prompt(), BODY, p.ink).when(p.experimental, |v| {
+                    v.bg(p.well).border_l_2().border_color(p.accent_fill).p_3()
+                }),
                 "role-prompt-preview",
                 Entrance::Row,
             ));
@@ -142,6 +153,11 @@ impl Desktop {
                 .w_full()
                 .aria_label(format!("{summary} · 设置模型、思考强度、能力与入口"))
                 .aria_expanded(s.advanced)
+                .when(p.experimental, |v| {
+                    v.bg(if s.advanced { p.selected } else { p.control })
+                        .border_l_4()
+                        .border_color(p.accent_fill)
+                })
                 .child(glyph("settings", 15., p.muted))
                 .child(heading(summary, p).flex_1().min_w_0())
                 .child(note("能力与入口", p).flex_none())
@@ -213,7 +229,7 @@ impl Desktop {
                     cx,
                 ));
             }
-            more = more.child(heading("思考强度", p)).child(options);
+            more = more.child(section("思考强度", p)).child(options);
             if level.is_none()
                 && let Some(warning) = self
                     .model
@@ -294,7 +310,7 @@ impl Desktop {
 
     fn role_tools(&self, cx: &Context<Self>) -> Div {
         let p = self.palette;
-        let mut form = block().child(heading("可选能力", p));
+        let mut form = block().child(section("可选能力", p));
         if self.model.studio.design().unwrap().raw["outcome"] == "reply" {
             return form.child(note("仅回复不使用工具。", p));
         }
@@ -327,6 +343,9 @@ impl Desktop {
             choices = choices.child(
                 button(format!("tool-{name}"), name, p, selected)
                     .aria_selected(selected)
+                    .when(p.experimental && selected, |v| {
+                        v.child(glyph("circle-check", 15., p.on_accent))
+                    })
                     .on_click(apply(Some(next))),
             );
         }
@@ -340,7 +359,7 @@ impl Desktop {
             form = form.child(note(format!("无法读取协作库 · {error}"), p));
         } else if !self.collection.shelf.tools.is_empty() {
             form = form
-                .child(heading("复用协作库指引", p))
+                .child(section("复用协作库指引", p))
                 .child(note("选择后启用该工具，并替换它在本角色中的指引。", p));
             for item in &self.collection.shelf.tools {
                 let mut next = tools.clone();
@@ -350,6 +369,20 @@ impl Desktop {
                     menu_option(action_row(format!("reuse-tool-{}", item.id)), p)
                         .aria_label(format!("复用 {title}"))
                         .aria_selected(&next == tools)
+                        .when(p.experimental, |v| {
+                            v.py_2()
+                                .gap_2()
+                                .bg(if &next == tools { p.selected } else { p.card })
+                                .child(glyph(
+                                    if &next == tools {
+                                        "circle-check"
+                                    } else {
+                                        "plus"
+                                    },
+                                    16.,
+                                    p.ink,
+                                ))
+                        })
                         .child(
                             col()
                                 .min_w_0()
@@ -400,12 +433,12 @@ impl Desktop {
                         p,
                         cx,
                     )
-                    .child(avatar(d.face(from), 18.)),
+                    .child(role_face(d.face(from), 18., p)),
                 );
             }
             if any {
                 form = form
-                    .child(heading("由哪些角色优先委派给我", p))
+                    .child(section("由哪些角色优先委派给我", p))
                     .child(incoming);
             }
         }
@@ -431,7 +464,7 @@ impl Desktop {
         if edit::web(&s.role) {
             return form.child(note("公开检索回合只处理独立公开问题，不发起委派。", p));
         }
-        form = form.child(divider(p)).child(heading("我委派给谁", p));
+        form = form.child(divider(p)).child(section("我委派给谁", p));
         if s.new && !current.is_empty() && !targets.iter().any(|id| id == current) {
             targets.push(current.into());
         }
@@ -463,7 +496,7 @@ impl Desktop {
                 .gap_2()
                 .flex_1()
                 .min_w_0()
-                .child(avatar(if same { s.face } else { d.face(&id) }, 29.))
+                .child(role_face(if same { s.face } else { d.face(&id) }, 29., p))
                 .child(
                     col()
                         .flex_1()
@@ -483,6 +516,7 @@ impl Desktop {
                             cx,
                         )
                         .aria_label(format!("{target} · 编辑关系"))
+                        .when(p.experimental, |v| v.bg(p.card))
                         .flex_1()
                         .min_w_0()
                         .child(line)
@@ -518,7 +552,7 @@ impl Desktop {
         if !s.calls.is_empty() {
             form = form
                 .child(divider(p))
-                .child(heading("提示词中的委派说明", p));
+                .child(section("提示词中的委派说明", p));
             for (i, call) in s.calls.iter().enumerate() {
                 form = form.child(
                     row()
@@ -592,25 +626,68 @@ impl Desktop {
         let p = self.palette;
         let mut grid = row().flex_wrap().gap(px(8.));
         let mut count = 0;
-        for i in 0..avatars::COUNT {
+        let featured = avatars::CAST;
+        let first = featured.into_iter().filter(|_| p.experimental);
+        for i in
+            first.chain((0..avatars::COUNT).filter(|i| !p.experimental || !featured.contains(i)))
+        {
             let name = avatars::name(i);
             if !matches(self.model.value(QUERY), name) {
                 continue;
             }
             count += 1;
-            grid = grid.child(
-                click(format!("face-{i}"), p, C::Face(i), cx)
-                    .flex_col()
-                    .w(px(94.))
-                    .py(px(8.))
-                    .bg(row_selection(p, i == self.model.studio.inspector.face))
-                    .child(avatar(i, 54.))
-                    .child(label(name, CAPTION, p.ink).max_w_full().truncate()),
-            );
+            let selected = i == self.model.studio.inspector.face;
+            let tile = click(format!("face-{i}"), p, C::Face(i), cx)
+                .aria_label(name)
+                .aria_selected(selected)
+                .flex_col()
+                .w(px(94.))
+                .py(px(8.))
+                .bg(row_selection(p, selected));
+            grid = grid.child(if p.experimental {
+                tile.relative()
+                    .w(px(110.))
+                    .px(px(5.))
+                    .gap_1()
+                    .rounded_none()
+                    .border_2()
+                    .border_color(if selected { p.ink } else { p.line })
+                    .bg(if selected { p.accent_fill } else { p.panel })
+                    .child(portrait(i, 88.))
+                    .child(
+                        label(name, CAPTION, p.ink)
+                            .font_weight(FontWeight::BOLD)
+                            .max_w_full()
+                            .truncate(),
+                    )
+                    .when(selected, |v| {
+                        v.child(
+                            row()
+                                .absolute()
+                                .right_0()
+                                .top_0()
+                                .bg(p.ink)
+                                .p_1()
+                                .child(glyph("circle-check", 18., p.panel)),
+                        )
+                    })
+            } else {
+                tile.child(avatar(i, 54.))
+                    .child(label(name, CAPTION, p.ink).max_w_full().truncate())
+            });
         }
         col()
             .gap(px(SECTION_GAP))
-            .child(btn("face-random", "随机选择", C::Random, p, cx))
+            .child(if p.experimental {
+                row()
+                    .gap_2()
+                    .child(section("角色头像", p).flex_1())
+                    .child(note(format!("{count} 个"), p))
+                    .child(btn("face-random", "随机选择", C::Random, p, cx))
+                    .into_any_element()
+            } else {
+                btn("face-random", "随机选择", C::Random, p, cx).into_any_element()
+            })
             .when(count == 0, |v| v.child(note("未找到匹配的头像。", p)))
             .child(grid)
     }

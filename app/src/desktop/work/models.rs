@@ -2,6 +2,88 @@ use super::*;
 use gpui::base::A11yDisabledExt;
 
 impl Desktop {
+    // Keep the print behind the heading so the trailing controls remain interactive.
+    pub(in crate::desktop) fn model_banner(&self, word: &'static str, title: &'static str) -> Div {
+        let p = self.palette;
+        row()
+            .relative()
+            .flex_none()
+            .gap_3()
+            .px_3()
+            .h(px(56.))
+            .bg(p.panel)
+            .child(ink::print(move |window, origin, w, h| {
+                for i in 0..6 {
+                    let x = w - 54. - i as f32 * 24.;
+                    ink::polygon(
+                        window,
+                        origin,
+                        p.ink,
+                        &[
+                            (x, 0.),
+                            (x + 12., 0.),
+                            (x - 11., h * 0.55),
+                            (x + 3., h),
+                            (x - 10., h),
+                            (x - 25., h * 0.55),
+                        ],
+                    );
+                }
+                ink::polygon(
+                    window,
+                    origin,
+                    p.accent_fill,
+                    &[
+                        (0., 0.),
+                        (w - 154., 0.),
+                        (w - 212., h * 0.62),
+                        (w - 182., h * 0.52),
+                        (w - 250., h),
+                        (0., h),
+                    ],
+                );
+                ink::screen(window, origin, w * 0.65, h, p.panel.opacity(0.28));
+                ink::polygon(
+                    window,
+                    origin,
+                    p.panel,
+                    &[(0., 0.), (w * 0.33, 0.), (w * 0.27, h), (0., h)],
+                );
+            }))
+            .child(
+                div()
+                    .text_size(px(31.))
+                    .font_weight(FontWeight::BLACK)
+                    .italic()
+                    .text_color(p.ink)
+                    .child(word),
+            )
+            .child(work_ticket(title, 16., p.ink, p))
+            .child(div().flex_1())
+    }
+
+    pub(in crate::desktop) fn model_number(&self, index: usize, selected: bool) -> Div {
+        let p = self.palette;
+        row()
+            .flex_none()
+            .relative()
+            .px_2()
+            .py_1()
+            .child(ink::ticket(
+                if selected { p.accent_fill } else { p.panel },
+                if selected { p.panel } else { p.line },
+            ))
+            .child(
+                label(
+                    format!("{:02}", index + 1),
+                    BODY,
+                    if selected { p.ink } else { p.ok },
+                )
+                .italic()
+                .font_weight(FontWeight::BLACK),
+            )
+    }
+
     pub(in crate::desktop) fn composer_model_label(&self) -> String {
         let talk = self.model.talk.as_ref();
         let selected = self.model.conversation.model.as_deref();
@@ -31,6 +113,7 @@ impl Desktop {
             .inset_0()
             .when(enabled, |d| d.on_click(Desktop::on_click(cx, back.clone())));
         let close = icon_button("close-chat-models", "x", p)
+            .when(p.experimental, |s| s.bg(p.panel))
             .aria_label("关闭模型选择")
             .when(enabled, |b| b.on_click(Desktop::on_click(cx, back)))
             .when(!enabled, |b| {
@@ -46,33 +129,47 @@ impl Desktop {
         );
         let action = Action::Conversation;
         let panel = sheet(p)
-            .w(px(560.))
+            .w(px(if p.experimental { 640. } else { 560. }))
             .max_w_full()
             .max_h(px(490.).min(window.viewport_size().height - px(48.)))
             .p_4()
             .gap_2()
             .child(
-                row()
-                    .flex_none()
-                    .gap_2()
-                    .child(glyph("cpu", 17., p.accent))
-                    .child(
-                        label("模型与思考强度", 16., p.ink)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex_1(),
-                    )
-                    .child(close),
+                if p.experimental {
+                    self.model_banner("MODEL", "模型与思考强度")
+                } else {
+                    row()
+                        .flex_none()
+                        .gap_2()
+                        .child(glyph("cpu", 17., p.accent))
+                        .child(
+                            label("模型与思考强度", 16., p.ink)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex_1(),
+                        )
+                }
+                .child(close),
             )
             .child(
                 row()
                     .flex_none()
                     .gap_2()
+                    .when(p.experimental, |s| {
+                        s.child(work_ticket("当前选择", 12., p.ok, p))
+                    })
                     .child(
                         label(
-                            format!("当前选择 · {}", self.chat_model()),
+                            if p.experimental {
+                                self.chat_model()
+                            } else {
+                                format!("当前选择 · {}", self.chat_model())
+                            },
                             CAPTION,
                             p.muted,
                         )
+                        .when(p.experimental, |s| {
+                            s.text_color(p.ink).font_weight(FontWeight::BOLD)
+                        })
                         .flex_1()
                         .min_w_0()
                         .truncate(),
@@ -183,8 +280,29 @@ impl Desktop {
         if matches.peek().is_none() {
             return body.child(label("没有匹配的模型。", BODY, p.muted));
         }
-        for (i, (id, levels)) in matches {
+        let mut previous_provider = None;
+        for (position, (i, (id, levels))) in matches.enumerate() {
             let selected = current == Some(id);
+            if p.experimental && !selected {
+                let provider = id.split_once('/').map(|(name, _)| name);
+                if provider != previous_provider
+                    && let Some(name) = provider
+                {
+                    body = body.child(
+                        row()
+                            .flex_none()
+                            .gap_2()
+                            .child(
+                                label(name.to_owned(), CAPTION, p.ok)
+                                    .font_weight(FontWeight::BOLD)
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(div().flex_1().h(px(1.)).bg(p.line)),
+                    );
+                }
+                previous_provider = provider;
+            }
             let off_only = matches!(levels.as_slice(), [level] if level == "off");
             let enabled = self.model.busy().is_none();
             let pick = match &state.thinking {
@@ -193,29 +311,52 @@ impl Desktop {
                 }
                 _ => ChatAction::Select(Some(id.clone())),
             };
+            let paper = p.experimental && selected;
+            let meta = if paper { p.panel } else { p.muted };
             let model = choice(format!("profile-{i}"), false, p)
+                .when(paper, |s| {
+                    s.relative().child(ink::ticket(p.ink, p.accent_fill))
+                })
+                .when(p.experimental, |s| {
+                    s.child(self.model_number(position, selected))
+                })
                 .aria_label(id.clone())
                 .aria_selected(selected)
                 .py_1()
                 .child(
-                    label(id.clone(), BODY, p.ink)
-                        .font_weight(FontWeight::MEDIUM)
+                    label(id.clone(), BODY, if paper { p.panel } else { p.ink })
+                        .font_weight(if p.experimental {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
                         .flex_1()
                         .min_w_0(),
                 )
                 .when(
                     !off_only && state.thinking.is_some() && matches!(pick, ChatAction::Select(_)),
-                    |item| item.child(label("使用默认强度", CAPTION, p.muted)),
+                    |item| item.child(label("使用默认强度", CAPTION, meta)),
                 )
                 .when(off_only, |item| {
-                    item.child(label("此模型仅支持关闭思考", CAPTION, p.muted))
+                    item.child(label("此模型仅支持关闭思考", CAPTION, meta))
                 })
-                .when(selected, |item| item.child(glyph("check", 15., p.accent)));
+                .when(selected, |item| {
+                    item.child(glyph("check", 15., if paper { p.panel } else { p.accent }))
+                });
             let mut entry = col()
                 .w_full()
                 .flex_none()
                 .gap_1()
-                .when(selected, |item| item.bg(p.soft).rounded(px(10.)))
+                .when(selected && !p.experimental, |item| {
+                    item.bg(p.soft).rounded(px(10.))
+                })
+                .when(p.experimental, |item| {
+                    item.rounded_none()
+                        .bg(if selected { p.panel } else { p.bg })
+                        .border_l(px(if selected { 6. } else { 2. }))
+                        .border_color(if selected { p.accent_fill } else { p.line })
+                        .py_1()
+                })
                 .child(
                     if enabled {
                         model.on_click(Desktop::on_click(cx, action(pick)))
@@ -265,7 +406,11 @@ impl Desktop {
                 let mut options = row().flex_wrap().gap_1().px_2().pb_1().child(label(
                     "思考强度",
                     CAPTION,
-                    p.muted,
+                    if p.experimental && selected {
+                        p.ok
+                    } else {
+                        p.muted
+                    },
                 ));
                 let efforts = std::iter::once(None).chain(levels.iter().map(Some));
                 for (j, level) in efforts.enumerate() {
@@ -290,8 +435,9 @@ impl Desktop {
                         self.work_button(key, title.to_owned(), active, action(command), cx)
                             .aria_label(format!("{id} · 思考强度 {title}"))
                             .aria_selected(active)
-                            .rounded_full()
-                            .overflow_hidden()
+                            .when(!p.experimental, |item| {
+                                item.rounded_full().overflow_hidden()
+                            })
                             .h(px(24.))
                             .px_2()
                             .text_size(rems(CAPTION / BODY))

@@ -113,20 +113,70 @@ impl Desktop {
                 }
             },
         ));
+        let p = self.palette;
         Button::new("saved-team-goal")
             .ghost()
             .small()
-            .label("用已有团队起草 ▾")
+            .when(!p.experimental, |s| s.label("用已有团队起草 ▾"))
+            .when(p.experimental, |s| {
+                s.rounded(px(2.))
+                    .bg(p.panel)
+                    .accessibility_label("用已有团队起草 ▾")
+                    .child(
+                        row()
+                            .relative()
+                            .px_2()
+                            .py_1()
+                            .child(ink::ticket(p.ink, p.accent_fill))
+                            .child(
+                                label("用已有团队起草 ▾", CAPTION, p.panel)
+                                    .font_weight(FontWeight::BLACK),
+                            ),
+                    )
+            })
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu.scrollable(true);
                 for (title, id) in &choices {
                     for (kind, code) in [("含代码", true), ("仅文档", false)] {
                         let select = select.clone();
                         let choice = (id.clone(), code);
-                        menu = menu.item(
-                            PopupMenuItem::new(format!("{kind} · {title}"))
-                                .on_click(move |_, w, cx| select(&choice, w, cx)),
-                        );
+                        let name = format!("{kind} · {title}");
+                        let item = if p.experimental {
+                            let title = title.clone();
+                            PopupMenuItem::element(move |_, _| {
+                                row()
+                                    .min_w_0()
+                                    .w_full()
+                                    .border_l_2()
+                                    .border_color(p.accent_fill)
+                                    .pl_1()
+                                    .gap_2()
+                                    .child(
+                                        row()
+                                            .relative()
+                                            .flex_none()
+                                            .px_2()
+                                            .py_1()
+                                            .child(ink::ticket(
+                                                if code { p.accent_fill } else { p.ink },
+                                                p.panel,
+                                            ))
+                                            .child(
+                                                label(
+                                                    kind,
+                                                    CAPTION,
+                                                    if code { p.ink } else { p.panel },
+                                                )
+                                                .font_weight(FontWeight::BOLD),
+                                            ),
+                                    )
+                                    .child(label(title.clone(), BODY, p.ink).min_w_0().truncate())
+                            })
+                            .accessibility_label(name)
+                        } else {
+                            PopupMenuItem::new(name)
+                        };
+                        menu = menu.item(item.on_click(move |_, w, cx| select(&choice, w, cx)));
                     }
                 }
                 menu
@@ -215,43 +265,42 @@ impl Desktop {
         }
         for (key, title, reply, append) in options {
             let (name, members) = (name.clone(), members.clone());
-            buttons = buttons.child(button(key, title, p, false).on_click(cx.listener(
-                move |this, _, w, cx| {
-                    let shelf = &this.collection.shelf;
-                    let definition = if reply {
-                        shelf
-                            .chat_snapshot(&name, &members)
-                            .map(|mut snapshot| snapshot["definition"].take())
-                    } else if append {
-                        if let Err(error) = this.check_dependencies(&dependencies(shelf, &members))
-                        {
-                            return this.error(error, w, cx);
-                        }
-                        shelf.fragment(&name, &members)
-                    } else {
-                        shelf.definition(&name, &members)
-                    };
-                    let mut raw = match definition {
-                        Ok(raw) => raw,
-                        Err(error) => {
-                            return this.error(
-                                error.context("请核对提示词和 Hook 引用的角色是否都已加入团队。"),
-                                w,
-                                cx,
-                            );
-                        }
-                    };
-                    if reply {
-                        raw["outcome"] = json!("reply");
-                        raw["roles"][&members[0]]["tools"] = json!({});
+            let action = button(key, title, p, false)
+                .when(p.experimental, |s| s.border_l_4().border_color(p.ink));
+            buttons = buttons.child(action.on_click(cx.listener(move |this, _, w, cx| {
+                let shelf = &this.collection.shelf;
+                let definition = if reply {
+                    shelf
+                        .chat_snapshot(&name, &members)
+                        .map(|mut snapshot| snapshot["definition"].take())
+                } else if append {
+                    if let Err(error) = this.check_dependencies(&dependencies(shelf, &members)) {
+                        return this.error(error, w, cx);
                     }
-                    this.dispatch(Action::Studio(Command::LibraryDraft { raw, append }), w, cx);
-                    if this.model.page == crate::model::Page::Studio {
-                        this.board = Default::default();
-                        this.board.focus_role(members[0].clone());
+                    shelf.fragment(&name, &members)
+                } else {
+                    shelf.definition(&name, &members)
+                };
+                let mut raw = match definition {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        return this.error(
+                            error.context("请核对提示词和 Hook 引用的角色是否都已加入团队。"),
+                            w,
+                            cx,
+                        );
                     }
-                },
-            )));
+                };
+                if reply {
+                    raw["outcome"] = json!("reply");
+                    raw["roles"][&members[0]]["tools"] = json!({});
+                }
+                this.dispatch(Action::Studio(Command::LibraryDraft { raw, append }), w, cx);
+                if this.model.page == crate::model::Page::Studio {
+                    this.board = Default::default();
+                    this.board.focus_role(members[0].clone());
+                }
+            })));
         }
         let mut section = col().min_w_0().gap_2().child(buttons).child(label(
             if tab == Tab::Teams {

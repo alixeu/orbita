@@ -31,7 +31,7 @@ fn time(at: i64) -> String {
 
 fn confirm(p: Palette, id: &str, text: &str, action: TaskOperation, cx: &Context<Desktop>) -> Div {
     row().child(
-        button(id.to_owned(), text.to_owned(), p, false).on_click(
+        button(id.to_owned(), text.to_owned(), p, p.experimental).on_click(
             cx.listener(move |this, _, w, cx| this.confirm_controls(Some(action), w, cx)),
         ),
     )
@@ -81,8 +81,8 @@ impl Desktop {
         let available = self.model.channel_available(kind) && self.model.busy().is_none();
         let control = action_row(format!("channel-{}", kind.name()));
         let control = if available {
-            menu_option(control, p)
-                .bg(row_selection(p, selected))
+            ticket_option(control, p, selected, p.selected, p.accent_fill)
+                .bg(row_selection(p, selected && !p.experimental))
                 .on_click(Desktop::on_click(cx, Action::Channel(kind)))
         } else {
             control.flex_none().px(px(ITEM_PAD)).role(Role::Button)
@@ -113,7 +113,11 @@ impl Desktop {
                 label(kind.label(), BODY, p.ink)
                     .w(rems(9.))
                     .flex_none()
-                    .font_weight(FontWeight::MEDIUM),
+                    .font_weight(if p.experimental && selected {
+                        FontWeight::BLACK
+                    } else {
+                        FontWeight::MEDIUM
+                    }),
             )
             .child(label(meta, CAPTION, p.muted).flex_1().min_w_0())
             .child(label(status, CAPTION, color).flex_none());
@@ -122,7 +126,7 @@ impl Desktop {
 
     pub(super) fn recovery_section(&self, p: Palette, cx: &Context<Self>) -> Div {
         let m = &self.model;
-        let body = group().child(heading(p, "恢复检查与工作树"));
+        let body = group().child(chapter(p, "恢复检查与工作树"));
         if m.run.is_none() {
             return body.child(label(
                 "打开任务后可检查本地工作树与发布回执。",
@@ -249,12 +253,12 @@ impl Desktop {
             .map(|(status, n)| format!("{} {n}", status_name(*status)))
             .collect::<Vec<_>>()
             .join(" · ");
-        let mut body = group().child(heading(p, "GitHub Editor · 项目队列"));
+        let mut body = group().child(chapter(p, "GitHub Editor · 项目队列"));
         if !counts.is_empty() {
             body = body.child(label(counts, BODY, p.muted));
         }
         if let Some(task) = &state.task {
-            body = body.child(heading(p, "当前任务 · 发布回执").mt(px(SECTION_GAP)));
+            body = body.child(chapter(p, "当前任务 · 发布回执").mt(px(SECTION_GAP)));
             if task.receipts.is_empty() {
                 body = body.child(label(
                     "暂无发布回执。排队或登记不代表已发布。",
@@ -277,7 +281,31 @@ impl Desktop {
                     row()
                         .flex_none()
                         .gap(px(12.))
-                        .child(label(scope, CAPTION, p.muted).w(rems(6.)).flex_none())
+                        .when(p.experimental, |s| {
+                            s.bg(p.panel)
+                                .py_2()
+                                .pr_2()
+                                .border_b_1()
+                                .border_color(p.line)
+                        })
+                        .child(if p.experimental {
+                            row()
+                                .relative()
+                                .w(rems(6.))
+                                .justify_center()
+                                .flex_none()
+                                .py_1()
+                                .child(ink::ticket(
+                                    if r.current { p.ink } else { p.control },
+                                    if r.current { p.accent_fill } else { p.line },
+                                ))
+                                .child(
+                                    label(scope, CAPTION, if r.current { p.panel } else { p.ink })
+                                        .font_weight(FontWeight::BLACK),
+                                )
+                        } else {
+                            label(scope, CAPTION, p.muted).w(rems(6.)).flex_none()
+                        })
                         .child(
                             label(
                                 format!(

@@ -18,6 +18,54 @@ fn purpose(name: &str) -> &'static str {
         _ => "使用前请确认工具的访问范围",
     }
 }
+// Keep the access warning beside the actual tool, even when a saved configuration has a custom name.
+fn tool_line(name: &'static str, selected: bool, p: ui::Palette) -> Div {
+    row()
+        .relative()
+        .min_w_0()
+        .w_full()
+        .flex_none()
+        .gap_3()
+        .py_1()
+        .pr_4()
+        .child(ink::print(move |w, o, x, y| {
+            if selected {
+                ink::polygon(
+                    w,
+                    o,
+                    p.ink,
+                    &[(0., 2.), (x, 0.), (x - 13., y), (0., y - 1.)],
+                );
+            }
+            ink::polygon(
+                w,
+                o,
+                if selected { p.ok } else { p.card },
+                &[(0., 0.), (150., 1.), (137., y), (2., y)],
+            );
+        }))
+        .child(
+            label(
+                format!("{} {name}", if selected { "✓" } else { "＋" }),
+                15.,
+                if selected { p.panel } else { p.ink },
+            )
+            .w(px(142.))
+            .pl_2()
+            .flex_none()
+            .font_weight(FontWeight::BLACK),
+        )
+        .child(
+            label(
+                purpose(name),
+                BODY,
+                if selected { p.panel } else { p.muted },
+            )
+            .flex_1()
+            .min_w_0(),
+        )
+}
+
 fn tool<'a>(s: &'a mut Shelf, id: &str) -> &'a mut Tool {
     s.tools.iter_mut().find(|t| t.id == id).unwrap()
 }
@@ -28,7 +76,7 @@ impl Desktop {
         id: &str,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Vec<(&'static str, AnyElement)> {
         let p = self.palette;
         let t = tool(&mut self.collection.working, id).clone();
         let mut form = section("选择实际工具", p).child(label(
@@ -44,7 +92,12 @@ impl Desktop {
                     .aria_selected(selected)
                     .bg(ui::row_selection(p, selected))
                     .py_2()
-                    .child(
+                    .when(p.experimental, |s| {
+                        s.rounded(px(0.)).py_0().px_0().bg(p.panel)
+                    })
+                    .child(if p.experimental {
+                        tool_line(name, selected, p)
+                    } else {
                         col()
                             .min_w_0()
                             .child(label(
@@ -52,8 +105,8 @@ impl Desktop {
                                 BODY,
                                 if selected { p.accent } else { p.ink },
                             ))
-                            .child(label(purpose(name), CAPTION, p.muted)),
-                    )
+                            .child(label(purpose(name), CAPTION, p.muted))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let c = &mut this.collection;
                         tool(&mut c.working, c.selected.as_deref().unwrap()).tool = name.into();
@@ -77,7 +130,7 @@ impl Desktop {
                 users.join("、")
             )
         };
-        form.child(section("使用指引", p).child(self.asset_text(
+        let guidance = section("使用指引", p).child(self.asset_text(
             "guidance",
             &t.guidance,
             "何时使用、带哪些资料、如何处理结果（可选）",
@@ -85,9 +138,19 @@ impl Desktop {
             w,
             cx,
             |s, id, v| tool(s, id).guidance = v,
-        )))
-        .child(section("引用角色", p).child(label(usage, CAPTION, p.muted)))
-        .into_any_element()
+        ));
+        let references = section("引用角色", p).child(label(usage, CAPTION, p.muted));
+        if !p.experimental {
+            return vec![(
+                "工具",
+                form.child(guidance).child(references).into_any_element(),
+            )];
+        }
+        vec![
+            ("工具", form.gap_1().into_any_element()),
+            ("指引", guidance.into_any_element()),
+            ("引用", references.into_any_element()),
+        ]
     }
 
     pub(super) fn asset_role_tools(
@@ -126,15 +189,26 @@ impl Desktop {
                 .p_2()
                 .rounded_md()
                 .bg(ui::row_selection(p, selected.is_some()))
-                .child(label(
-                    format!(
-                        "{} {name} · {}",
-                        if selected.is_some() { "✓" } else { "○" },
-                        purpose(name)
-                    ),
-                    BODY,
-                    p.ink,
-                ));
+                .when(p.experimental, |s| {
+                    s.rounded(px(0.))
+                        .border_l_4()
+                        .border_color(if selected.is_some() { p.ok } else { p.line })
+                        .bg(p.panel)
+                        .gap_2()
+                })
+                .child(if p.experimental {
+                    tool_line(name, selected.is_some(), p)
+                } else {
+                    label(
+                        format!(
+                            "{} {name} · {}",
+                            if selected.is_some() { "✓" } else { "○" },
+                            purpose(name)
+                        ),
+                        BODY,
+                        p.ink,
+                    )
+                });
             for option in options {
                 let target = option.id.clone();
                 let active = r.tools.contains(&target);
@@ -145,27 +219,42 @@ impl Desktop {
                     option.label_in(&c.working)
                 );
                 group = group.child(
-                    ui::menu_option(ui::action_row(format!("reuse-{target}")), p)
-                        .aria_label(format!("{name} · {caption}"))
-                        .aria_selected(active)
-                        .child(label(caption, BODY, p.accent).min_w_0())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let c = &mut this.collection;
-                            let tools =
-                                &mut role(&mut c.working, c.selected.as_deref().unwrap()).tools;
-                            if let Some(old) = &old {
-                                tools.retain(|id| id != old);
-                            }
-                            if !active {
-                                tools.push(target.clone());
-                            }
-                            if is_new && let Some(old) = &old {
-                                c.working.tools.retain(|t| &t.id != old);
-                                c.editor.fields.remove(&format!("tool-name-{old}"));
-                                c.editor.fields.remove(&format!("tool-guidance-{old}"));
-                            }
-                            cx.notify();
-                        })),
+                    ui::ticket_option(
+                        ui::action_row(format!("reuse-{target}")),
+                        p,
+                        active,
+                        p.accent_fill,
+                        p.ink,
+                    )
+                    .when(p.experimental, |s| {
+                        s.px_4()
+                            .py_1()
+                            .rounded(px(0.))
+                            .when(!active, |s| s.bg(p.control))
+                    })
+                    .aria_label(format!("{name} · {caption}"))
+                    .aria_selected(active)
+                    .child(
+                        label(caption, BODY, if p.experimental { p.ink } else { p.accent })
+                            .min_w_0()
+                            .when(p.experimental, |s| s.flex_1().font_weight(FontWeight::BOLD)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let c = &mut this.collection;
+                        let tools = &mut role(&mut c.working, c.selected.as_deref().unwrap()).tools;
+                        if let Some(old) = &old {
+                            tools.retain(|id| id != old);
+                        }
+                        if !active {
+                            tools.push(target.clone());
+                        }
+                        if is_new && let Some(old) = &old {
+                            c.working.tools.retain(|t| &t.id != old);
+                            c.editor.fields.remove(&format!("tool-name-{old}"));
+                            c.editor.fields.remove(&format!("tool-guidance-{old}"));
+                        }
+                        cx.notify();
+                    })),
                 );
                 if !option.guidance.is_empty() && !(active && is_new) {
                     group = group.child(label(option.guidance.clone(), CAPTION, p.muted));
@@ -207,6 +296,9 @@ impl Desktop {
                 group = group.child(
                     row().child(
                         button(format!("custom-{name}"), caption, p, false)
+                            .when(p.experimental, |s| {
+                                s.rounded(px(0.)).border_b_2().border_color(p.accent_fill)
+                            })
                             .aria_label(format!("{name} · {caption}"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let c = &mut this.collection;

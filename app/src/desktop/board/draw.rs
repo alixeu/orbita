@@ -27,12 +27,20 @@ fn stroke(w: &mut Window, points: &[V], color: Hsla, width: f32, dash: Option<(f
         w.paint_path(path, color);
     }
 }
-fn arrow(w: &mut Window, a: V, b: V, ink: Hsla, z: f32) {
+fn arrow(w: &mut Window, a: V, b: V, ink: Hsla, z: f32, p: Palette) {
     let d = b - a;
     if d.length() < 1. {
         return;
     }
     let unit = d * (z / d.length());
+    if p.experimental {
+        let side = V(-unit.1, unit.0) * 6.;
+        let base = b - unit * 11.;
+        let points = [base + side, b, base - side];
+        stroke(w, &points, p.panel, 7. * z, None);
+        stroke(w, &points, ink, 3.5 * z, None);
+        return;
+    }
     let side = V(-unit.1, unit.0) * 4.;
     let back = b - unit * 8.;
     stroke(w, &[back + side, b, back - side], ink, 1.8 * z, None);
@@ -48,26 +56,31 @@ impl Drawing {
         let origin = vec2(b.origin);
         let z = self.scale.clamp(0.72, 1.55);
         for (mut pts, kind, both, hot) in self.paths {
-            let ink = if hot {
-                kind.color(p).opacity(1. - self.emphasis * 0.52)
-            } else {
-                kind.color(p).opacity(0.64)
-            };
             for pt in &mut pts {
                 *pt = *pt + origin;
             }
-            let end = pts.len() - 1;
+            let (opacity, width) = match (p.experimental, hot) {
+                (true, true) => (1., 3.5),
+                (true, false) => (0.85, 2.5),
+                (false, true) => (1. - self.emphasis * 0.52, 2. - self.emphasis * 0.65),
+                (false, false) => (0.64, 1.4),
+            };
+            let ink = kind.color(p).opacity(opacity);
+            if p.experimental {
+                stroke(w, &pts, p.panel, 7. * z, None);
+            }
             stroke(
                 w,
                 &pts,
                 ink,
-                z * if hot { 2. - self.emphasis * 0.65 } else { 1.4 },
+                width * z,
                 kind.dash().map(|(a, b)| (a * z, b * z)),
             );
+            let end = pts.len() - 1;
             if both {
-                arrow(w, pts[1], pts[0], ink, z);
+                arrow(w, pts[1], pts[0], ink, z, p);
             }
-            arrow(w, pts[end - 1], pts[end], ink, z);
+            arrow(w, pts[end - 1], pts[end], ink, z, p);
         }
     }
 }
@@ -106,7 +119,7 @@ pub(super) fn badge(icon: &str, ink: Hsla, side: f32) -> Div {
 
 pub(super) fn card(
     n: &Node,
-    index: usize,
+    (index, scale): (usize, f32),
     selection: Option<f32>,
     all: bool,
     target: bool,
@@ -122,69 +135,6 @@ pub(super) fn card(
         center,
         size: V(w, h),
     } = n.rect;
-    let z = h / if role {
-        if main {
-            158.
-        } else if all {
-            76.
-        } else {
-            111.
-        }
-    } else if main {
-        116.
-    } else if n.key == Key::Workflow {
-        48.
-    } else if all {
-        68.
-    } else {
-        74.
-    };
-    let frame = if target || selected { p.accent } else { p.line };
-    let mut shadows = vec![
-        BoxShadow::new(
-            px(0.),
-            px(if selected { 4. } else { 2. }),
-            p.shadow.opacity(if selected { 0.7 } else { 0.38 }),
-        )
-        .blur_radius(px(if selected { 12. } else { 6. })),
-    ];
-    if let Some(emphasis) = selection {
-        shadows.push(
-            BoxShadow::new(px(0.), px(0.), p.accent.opacity(0.14 + 0.1 * emphasis))
-                .spread_radius(px((3. + emphasis * 4.) * z.min(1.))),
-        );
-    }
-    let surface = if target {
-        p.card.blend(p.soft)
-    } else if p.glass {
-        p.card
-            .blend(p.accent.opacity(if selected { 0.10 } else { 0.045 }))
-    } else {
-        p.card
-    };
-    // Reserve two title lines and one caption line even at compact fit.
-    let text_scale = z.max(0.9).min(z * 1.25);
-    let title_size = (if main { BODY + 2. } else { BODY }) * text_scale;
-    let title = label(n.title.clone(), title_size, p.ink)
-        .font_weight(FontWeight::SEMIBOLD)
-        .line_height(rems(title_size * 1.25 / BODY))
-        .w_full()
-        .when(vertical, |t| t.text_center())
-        .text_ellipsis()
-        .line_clamp(2);
-    let caption = label(n.subtitle.clone(), CAPTION * text_scale, p.muted)
-        .line_height(rems(CAPTION * text_scale * 1.25 / BODY))
-        .truncate()
-        .max_w_full();
-    let show_entry = all && n.entry;
-    let caption = if show_entry {
-        row()
-            .gap(px(5. * z))
-            .child(label("入口", CAPTION * text_scale, p.accent).flex_none())
-            .child(caption.flex_1().min_w_0())
-    } else {
-        caption
-    };
     let name = match &n.key {
         Key::Role(id) => {
             let kind = if n.entry { "入口角色" } else { "角色" };
@@ -218,79 +168,179 @@ pub(super) fn card(
         .top(px(center.1 - h * 0.5))
         .w(px(w))
         .h(px(h))
-        .justify_center()
-        .gap(px(if vertical { 4. * z } else { 8. * z }))
-        .px(px(if vertical { 9. * z } else { 10. * z }))
-        .rounded(px(FIELD_RADIUS * (1.5 * z).min(2.)))
-        .border(px(if selected || target {
-            (p.focus_width * z).clamp(1., p.focus_width)
-        } else {
-            1.
-        }))
-        .border_color(frame)
-        .shadow(shadows)
-        .bg(surface)
         .cursor_pointer()
-        .when(inactive && !target, |s| s.border_dashed().bg(p.panel))
-        .hover(move |style| style.border_color(p.accent))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |s, e, w, cx| {
                 s.board.begin(Grab::Move(key.clone()), e, w, cx);
             }),
         );
-    if let Some(face) = n.face {
-        let side = (if main {
-            60.
-        } else if all {
-            42.
-        } else {
-            36.
-        }) * z;
-        card = card.child(if main {
-            let ring = 4. * z;
-            row()
-                .size(px(side + ring * 2.))
-                .flex_none()
-                .justify_center()
-                .rounded_full()
-                .border(px(z))
-                .border_color(p.accent.opacity(0.65))
-                .bg(p.soft)
-                .child(avatar(face, side))
-                .into_any_element()
-        } else {
-            avatar(face, side)
-        });
-    } else if let Some((icon, kind)) = n.stamp {
-        let ink = kind.color(p);
+    let z = if p.experimental {
         card = card.child(
-            badge(icon, ink, (if main { 30. } else { 28. }) * z)
-                .rounded(px(CONTROL_RADIUS * z))
-                .bg(ink.opacity(0.075)),
+            print::content(n, selected, target, all, scale, p)
+                .when(inactive && !target, |s| s.opacity(0.7))
+                .group_hover(group.clone(), |s| s.bg(p.hover))
+                .when(w >= 300. * scale, |s| {
+                    s.child(
+                        row()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .justify_center()
+                            .size(px(26. * scale))
+                            .opacity(0.)
+                            .group_hover(group.clone(), |s| s.opacity(1.))
+                            .child(ink::ticket(p.ok, p.panel))
+                            .child(glyph(
+                                if main { "pencil" } else { "arrow-up-right" },
+                                16. * scale,
+                                p.panel,
+                            )),
+                    )
+                }),
         );
-    }
-    if vertical {
-        card = card.child(title).child(caption);
+        scale
     } else {
-        card = card.child(
-            col()
-                .flex_1()
-                .min_w_0()
-                .gap(px(3. * z))
-                .child(title)
-                .when(show_entry || !n.subtitle.is_empty(), |s| s.child(caption)),
-        );
-    }
-    if all && n.limit > 0 {
-        card = card.child(
-            div()
-                .absolute()
-                .right(px(6. * z))
-                .bottom(px(5. * z))
-                .child(glyph("rotate-cw", 13. * z, p.accent)),
-        );
-    }
+        let z = h / if role {
+            if main {
+                158.
+            } else if all {
+                76.
+            } else {
+                111.
+            }
+        } else if main {
+            116.
+        } else if n.key == Key::Workflow {
+            48.
+        } else if all {
+            68.
+        } else {
+            74.
+        };
+        let frame = if target || selected { p.accent } else { p.line };
+        let shadows = {
+            let mut shadows = vec![
+                BoxShadow::new(
+                    px(0.),
+                    px(if selected { 4. } else { 2. }),
+                    p.shadow.opacity(if selected { 0.7 } else { 0.38 }),
+                )
+                .blur_radius(px(if selected { 12. } else { 6. })),
+            ];
+            if let Some(emphasis) = selection {
+                shadows.push(
+                    BoxShadow::new(px(0.), px(0.), p.accent.opacity(0.14 + 0.1 * emphasis))
+                        .spread_radius(px((3. + emphasis * 4.) * z.min(1.))),
+                );
+            }
+            shadows
+        };
+        let surface = if target {
+            p.card.blend(p.soft)
+        } else if p.glass {
+            p.card
+                .blend(p.accent.opacity(if selected { 0.10 } else { 0.045 }))
+        } else {
+            p.card
+        };
+        // Reserve two title lines and one caption line even at compact fit.
+        let text_scale = z.max(0.9).min(z * 1.25);
+        let title_size = (if main { BODY + 2. } else { BODY }) * text_scale;
+        let foreground = p.ink;
+        let accent = p.accent;
+        let title = label(n.title.clone(), title_size, foreground)
+            .font_weight(FontWeight::SEMIBOLD)
+            .line_height(rems(title_size * 1.25 / BODY))
+            .w_full()
+            .when(vertical, |t| t.text_center())
+            .text_ellipsis()
+            .line_clamp(2);
+        let caption = label(n.subtitle.clone(), CAPTION * text_scale, p.muted)
+            .line_height(rems(CAPTION * text_scale * 1.25 / BODY))
+            .truncate()
+            .max_w_full();
+        let show_entry = all && n.entry;
+        let caption = if show_entry {
+            row()
+                .gap(px(5. * z))
+                .child(label("入口", CAPTION * text_scale, accent).flex_none())
+                .child(caption.flex_1().min_w_0())
+        } else {
+            caption
+        };
+
+        card = card
+            .justify_center()
+            .gap(px(if vertical { 4. * z } else { 8. * z }))
+            .px(px(if vertical { 9. * z } else { 10. * z }))
+            .rounded(px(FIELD_RADIUS * (1.5 * z).min(2.)))
+            .border(px(if selected || target {
+                (p.focus_width * z).clamp(1., p.focus_width)
+            } else {
+                1.
+            }))
+            .border_color(frame)
+            .shadow(shadows)
+            .bg(surface)
+            .when(inactive && !target, |s| s.border_dashed().bg(p.panel))
+            .hover(move |style| style.border_color(p.accent));
+        if let Some(face) = n.face {
+            let side = (if main {
+                60.
+            } else if all {
+                42.
+            } else {
+                36.
+            }) * z;
+            card = card.child(if main {
+                let ring = 4. * z;
+                let frame = row()
+                    .size(px(side + ring * 2.))
+                    .flex_none()
+                    .justify_center();
+                frame
+                    .rounded_full()
+                    .border(px(z))
+                    .border_color(p.accent.opacity(0.65))
+                    .bg(p.soft)
+                    .child(avatar(face, side))
+                    .into_any_element()
+            } else {
+                avatar(face, side)
+            });
+        } else if let Some((icon, kind)) = n.stamp {
+            let ink = kind.color(p);
+            card = card.child(
+                badge(icon, ink, (if main { 30. } else { 28. }) * z)
+                    .rounded(px(CONTROL_RADIUS * z))
+                    .bg(ink.opacity(0.075)),
+            );
+        }
+        if vertical {
+            card = card.child(title).child(caption);
+        } else {
+            card = card.child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3. * z))
+                    .child(title)
+                    .when(show_entry || !n.subtitle.is_empty(), |s| s.child(caption)),
+            );
+        }
+        if all && n.limit > 0 {
+            card = card.child(
+                div()
+                    .absolute()
+                    .right(px(6. * z))
+                    .bottom(px(5. * z))
+                    .child(glyph("rotate-cw", 13. * z, accent)),
+            );
+        }
+
+        z
+    };
     if let Some(id) = n.key.role().filter(|_| n.can_connect) {
         let id = id.to_string();
         let side = (25. * z).clamp(19., 32.);
@@ -302,13 +352,32 @@ pub(super) fn card(
                 .right(px(-side * 0.43))
                 .top(px((h - side) * 0.5))
                 .size(px(side))
-                .rounded_full()
-                .bg(p.accent_fill)
+                .when(!p.experimental, |s| s.rounded_full())
+                .when(p.experimental, |s| {
+                    s.border_2()
+                        .border_color(p.panel)
+                        .shadow(vec![BoxShadow::new(px(2.), px(2.), p.panel)])
+                })
+                .bg(if p.experimental { p.ok } else { p.accent_fill })
                 .justify_center()
                 .cursor_crosshair()
-                .opacity(0.)
+                .opacity(if p.experimental && (selected || w > 260. * z) {
+                    1.
+                } else {
+                    0.
+                })
                 .group_hover(group, |style| style.opacity(1.))
-                .child(glyph("plus", side * 0.7, p.on_accent))
+                .when(p.experimental, |s| {
+                    s.hover(|s| s.bg(p.ink)).tooltip(|w, cx| {
+                        gpui_component::tooltip::Tooltip::new("点击设置委派，或拖到目标角色")
+                            .build(w, cx)
+                    })
+                })
+                .child(glyph(
+                    "plus",
+                    side * 0.7,
+                    if p.experimental { p.panel } else { p.on_accent },
+                ))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |s, e, w, cx| {

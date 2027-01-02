@@ -1,13 +1,15 @@
 mod mini;
+pub(super) mod roster;
 use super::{
     Action, Desktop, Page,
     ui::{
-        BODY, CAPTION, Palette, action_row, avatar, button, col, glyph, icon_button, label,
+        BODY, CAPTION, Palette, action_row, avatar, button, col, glyph, icon_button, ink, label,
         menu_option,
         motion::{self, Entrance},
         palette, row,
     },
 };
+use crate::model::preferences::Preference;
 use crate::{
     library::Library,
     model::conversation::{Command, View},
@@ -116,6 +118,11 @@ pub(super) struct Sidebar {
 }
 
 impl Sidebar {
+    pub(super) fn chat_age(&self, id: &str) -> Option<String> {
+        let at = self.activity.as_ref()?.times.as_ref().ok()?.get(id)?;
+        activity_age(*at, orbita::now(), false)
+    }
+
     pub(super) fn sync_workflows(&mut self, library: &Library) {
         if self.scope.as_deref() != Some(library.root()) {
             *self = Self {
@@ -191,11 +198,100 @@ pub(super) fn project_label(path: &Path, projects: &[PathBuf]) -> String {
     path.display().to_string()
 }
 
-fn section(title: impl Into<SharedString>, p: Palette) -> Div {
+pub(super) fn masthead() -> Div {
+    let paper = rgb(ink::PAPER);
+    let black = rgb(ink::BLACK);
+    let red = rgb(ink::RED);
+    // Fixed display type keeps the cutouts within the 179px compact rail.
+    row()
+        .relative()
+        .h(px(46.))
+        .flex_none()
+        .justify_center()
+        .w(px(188.))
+        .child(ink::ticket(red.into(), paper.into()))
+        .children(
+            [
+                ("O", 36., 37., -3., paper, black),
+                ("R", 30., 33., 2., black, paper),
+                ("B", 31., 35., -2., paper, black),
+                ("I", 17., 31., 4., red, paper),
+                ("T", 29., 35., -3., black, paper),
+                ("A", 33., 36., 1., paper, black),
+            ]
+            .into_iter()
+            .map(|(letter, width, size, offset, fill, color)| {
+                row()
+                    .relative()
+                    .top(px(offset))
+                    .w(px(width))
+                    .h(px(size + 2.))
+                    .flex_none()
+                    .justify_center()
+                    .bg(fill)
+                    .border_1()
+                    .border_color(black)
+                    .text_size(px(size))
+                    .line_height(px(size))
+                    .font_weight(FontWeight::BLACK)
+                    .text_color(color)
+                    .when(matches!(letter, "R" | "I" | "A"), |s| s.italic())
+                    .child(letter)
+            }),
+        )
+}
+
+fn nav_ticket(active: bool, p: Palette) -> Div {
+    let (face, shadow) = if active {
+        (p.panel, p.ink)
+    } else {
+        (p.ink, p.panel)
+    };
+    ink::ticket(face, shadow).group_hover("control", |s| s.opacity(0.84))
+}
+
+fn index_band(row: Div, title: &'static str, count: usize, p: Palette) -> Div {
+    row.flex_none()
+        .min_h(px(34.))
+        .relative()
+        .bg(p.panel)
+        .child(ink::print(move |w, o, width, h| {
+            ink::polygon(
+                w,
+                o,
+                p.ink,
+                &[(0., h - 3.), (width, h - 1.), (width, h), (0., h)],
+            );
+            ink::polygon(w, o, p.ok, &[(0., 4.), (6., 3.), (0., h - 6.)]);
+        }))
+        .child(heading(title, p))
+        .child(
+            label(format!("{count:02}"), BODY, p.ok)
+                .font_weight(FontWeight::BLACK)
+                .italic()
+                .ml_1()
+                .min_w_0()
+                .flex_1()
+                .truncate(),
+        )
+}
+
+fn heading(title: impl Into<SharedString>, p: Palette) -> Div {
     label(title, CAPTION, p.muted)
         .font_weight(FontWeight::SEMIBOLD)
+        .when(p.experimental, |s| {
+            s.pl(px(8.))
+                .text_size(rems(1.08))
+                .line_height(rems(1.45))
+                .text_color(p.ink)
+                .font_weight(FontWeight::BLACK)
+        })
+}
+
+fn section(title: impl Into<SharedString>, p: Palette) -> Div {
+    heading(title, p)
         .mt(px(10.))
-        .px(px(10.))
+        .when(!p.experimental, |s| s.px(px(10.)))
         .truncate()
         .flex_none()
 }
@@ -214,8 +310,23 @@ fn item(id: String, text: String, icon: Option<&str>, active: bool, p: Palette) 
         })
         .aria_selected(active)
         .gap_2()
+        .when(p.experimental && active, |s| {
+            s.relative().rounded(px(0.)).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .w(px(3.))
+                    .h(px(18.))
+                    .bg(p.accent_fill),
+            )
+        })
         .when_some(icon, |el, icon| {
-            el.child(glyph(icon, 14., if active { p.accent } else { p.muted }))
+            let tint = match (p.experimental, active) {
+                (true, true) => p.ink,
+                (false, true) => p.accent,
+                _ => p.muted,
+            };
+            el.child(glyph(icon, 14., tint))
         })
         .when(active, |s| s.bg(p.selected).font_weight(FontWeight::MEDIUM))
         .child(label(text, BODY, p.ink).min_w_0().flex_1().truncate())
@@ -231,7 +342,11 @@ impl Desktop {
         }
     }
 
-    fn return_to_messages(&mut self, w: &mut Window, c: &mut Context<Self>) {
+    pub(super) fn return_to_messages(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if let Some(chat) = &self.model.talk {
+            self.dispatch(Action::Conversation(Command::Open(chat.id.clone())), w, c);
+            return;
+        }
         self.flush_inputs(c);
         if !matches!(self.model.conversation.view, View::Messages)
             && let Err(error) = self.model.perform(Action::Conversation(Command::Back))
@@ -292,19 +407,37 @@ impl Desktop {
         f32::from(window.viewport_size().width) - self.sidebar_width(window)
     }
 
+    pub(super) fn sidebar_open(&self) -> bool {
+        if self.palette.experimental {
+            self.model.preference(Preference::ExperimentalRail) == 1
+        } else {
+            !self.model.library.sidebar_hidden()
+        }
+    }
+
     pub(super) fn toggle_sidebar(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        if let Err(e) = self.model.library.toggle_sidebar() {
+        if self.palette.experimental {
+            if let Err(e) = self.model.set_preference(
+                Preference::ExperimentalRail,
+                usize::from(!self.sidebar_open()),
+            ) {
+                self.error(e, w, c);
+                return;
+            }
+        } else if let Err(e) = self.model.library.toggle_sidebar() {
             self.error(e, w, c);
             return;
         }
-        if self.model.library.sidebar_hidden() && self.sidebar_input_focused(w, c) {
+        if !self.sidebar_open() && self.sidebar_input_focused(w, c) {
             w.focus(&self.focus, c);
         }
         c.notify();
     }
 
     pub(super) fn sidebar_toggle(&self, c: &Context<Self>) -> Stateful<Div> {
-        let name = if self.model.library.sidebar_hidden() {
+        let name = if self.palette.experimental {
+            "项目与历史"
+        } else if !self.sidebar_open() {
             "显示侧边栏"
         } else {
             "隐藏侧边栏"
@@ -316,7 +449,14 @@ impl Desktop {
         });
         icon_button("side-toggle", "panel-left", self.palette)
             .aria_label(name)
-            .aria_expanded(!self.model.library.sidebar_hidden())
+            .aria_expanded(self.sidebar_open())
+            .when(self.palette.experimental, |s| {
+                s.w_auto()
+                    .px_2()
+                    .gap_1()
+                    .when(self.sidebar_open(), |s| s.bg(self.palette.selected))
+                    .child(label("项目", BODY, self.palette.ink).font_weight(FontWeight::BOLD))
+            })
             .on_a11y_action(AccessibleAction::Click, move |_, w, c| activate((), w, c))
             .tooltip(move |w, c| gpui_component::tooltip::Tooltip::new(name).build(w, c))
             .on_click(c.listener(|this, _, w, c| this.toggle_sidebar(w, c)))
@@ -469,7 +609,7 @@ impl Desktop {
         self.sidebar.filter = None;
         self.perform(Action::Preflight, w, c);
     }
-    fn sidebar_history(&mut self, only: bool, w: &mut Window, c: &mut Context<Self>) {
+    pub(super) fn sidebar_history(&mut self, only: bool, w: &mut Window, c: &mut Context<Self>) {
         // Go schedules the first page immediately, so set its filter before dispatch.
         let previous = self.model.tracking.attention_only;
         if self.model.busy().is_none() {
@@ -483,7 +623,10 @@ impl Desktop {
 
     fn load_chat_activity(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let library = &self.model.library;
-        let Some(project) = library.project().filter(|path| !library.folded(path)) else {
+        let Some(project) = library
+            .project()
+            .filter(|path| self.session_index_open() || !library.folded(path))
+        else {
             self.sidebar.activity = None;
             return;
         };
@@ -562,7 +705,7 @@ impl Desktop {
         {
             return;
         }
-        if self.model.library.sidebar_hidden() && self.search.is_none() {
+        if !self.sidebar_open() && self.search.is_none() {
             self.sidebar.history = None;
             return;
         }
@@ -601,11 +744,14 @@ impl Desktop {
         let p = self.palette;
         self.sidebar_projects(w, c);
         let width = self.sidebar_width(w);
-        if width == 0. {
+        if width > 0. || self.session_index_open() {
+            self.load_chat_activity(w, c);
+        } else {
             self.sidebar.activity = None;
+        }
+        if width == 0. {
             return None;
         }
-        self.load_chat_activity(w, c);
         let search = self.sidebar.filter.get_or_insert_with(|| {
             let field = c.new(|cx| {
                 InputState::new(w, cx)
@@ -627,17 +773,74 @@ impl Desktop {
         let search = super::shell::search_field(search, "搜索项目、工作流与会话", p);
         let matches = |s: &str| query.is_empty() || s.to_lowercase().contains(&query);
         let selected_page = (!self.model.settings_open).then_some(self.model.page);
-        let nav = |id: &'static str, icon: &str, title: &'static str, active: bool| {
+        let close_filter = p.experimental && self.sidebar.filtering;
+        let search_toggle = || {
+            let filter_focus = filter_focus.clone();
+            let hint = if close_filter {
+                "关闭侧边栏搜索"
+            } else {
+                "搜索侧边栏"
+            };
+            icon_button("side-search", if close_filter { "x" } else { "search" }, p)
+                .aria_label(hint)
+                .aria_expanded(self.sidebar.filtering)
+                .tooltip(move |w, c| gpui_component::tooltip::Tooltip::new(hint).build(w, c))
+                .on_click(c.listener(move |this, _, w, c| {
+                    this.sidebar.filtering = !this.sidebar.filtering;
+                    if this.sidebar.filtering {
+                        w.focus(&filter_focus, c);
+                    } else {
+                        this.sidebar.filter = None;
+                        this.sidebar.list_scroll.set_offset(Default::default());
+                        this.sidebar.template_scroll.set_offset(Default::default());
+                        w.focus(&this.focus, c);
+                    }
+                    c.notify();
+                }))
+        };
+        let activity_color = p.ok;
+        let nav = |id: &'static str,
+                   icon: &str,
+                   title: &'static str,
+                   active: bool,
+                   shortcut: &'static str| {
+            let text = if p.experimental && !active {
+                p.panel
+            } else {
+                p.ink
+            };
             menu_option(action_row(id), p)
                 .aria_label(title)
                 .aria_selected(active)
                 .gap(px(9.))
                 .h(px(32.))
-                .when(active, |s| {
+                .when(p.experimental, |s| {
+                    s.relative()
+                        .rounded(px(0.))
+                        .gap(px(5.))
+                        .px(px(11.))
+                        .font_weight(FontWeight::BLACK)
+                        .child(nav_ticket(active, p))
+                })
+                .when(active && !p.experimental, |s| {
                     s.bg(p.selected).font_weight(FontWeight::SEMIBOLD)
                 })
-                .child(glyph(icon, 16., if active { p.accent } else { p.ink }))
-                .child(label(title, BODY, p.ink))
+                .child(glyph(
+                    icon,
+                    16.,
+                    if active && !p.experimental {
+                        p.accent
+                    } else {
+                        text
+                    },
+                ))
+                .child(label(title, BODY, text))
+                .child(div().flex_1())
+                .child(label(
+                    shortcut,
+                    CAPTION,
+                    if p.experimental { text } else { p.muted },
+                ))
         };
         let mut rail = self
             .sidebar_surface()
@@ -658,11 +861,25 @@ impl Desktop {
             .border_color(p.line)
             .px(px(10.))
             .pb(px(10.))
+            .when(p.experimental, |s| {
+                s.relative()
+                    .px(px(6.))
+                    .border_color(p.panel)
+                    .child(div().absolute().inset_0().bg(p.panel))
+            })
             .child(
                 self.title_region("rail-title", self.header_height(w), c)
                     .pl(px(if w.is_fullscreen() { 2. } else { 80. }))
                     .justify_end()
-                    .when(width >= 116., |s| {
+                    .when(p.experimental, |s| {
+                        s.bg(p.panel)
+                            .mx(px(-6.))
+                            .pr(px(8.))
+                            .border_b_2()
+                            .border_color(p.ink)
+                            .child(heading("项目与历史", p).min_w_0().truncate())
+                    })
+                    .when(width >= 116. && !p.experimental, |s| {
                         s.when(w.is_fullscreen() || width == Self::rail_width(w), |s| {
                             s.child(orbita_logo())
                         })
@@ -677,7 +894,15 @@ impl Desktop {
                         .min_w_0()
                         .flex_none()
                         .mb(px(6.))
-                        .child(search),
+                        .when(close_filter, |s| {
+                            s.flex()
+                                .items_center()
+                                .mt_1()
+                                .border_b_2()
+                                .border_color(p.ok)
+                        })
+                        .child(search.when(close_filter, |s| s.flex_1().min_w_0()))
+                        .when(close_filter, |s| s.child(search_toggle())),
                 )
             })
             .child(
@@ -688,11 +913,10 @@ impl Desktop {
                     selected_page == Some(Page::Chat)
                         && self.model.talk.is_none()
                         && matches!(self.model.conversation.view, View::Messages | View::Status),
+                    "⌘N",
                 )
-                .child(div().flex_1())
-                .child(label("⌘N", CAPTION, p.muted))
-                .border_1()
-                .border_color(p.line)
+                .when(!p.experimental, |s| s.border_1().border_color(p.line))
+                .when(p.experimental, |s| s.mt(px(6.)))
                 .h(px(36.))
                 .on_click(Desktop::on_click(c, Action::NewChat)),
             );
@@ -701,9 +925,8 @@ impl Desktop {
             "settings",
             "设置",
             self.model.settings_open,
+            "⌘,",
         )
-        .child(div().flex_1())
-        .child(label("⌘,", CAPTION, p.muted))
         .on_click(c.listener(|this, _, w, c| this.toggle_settings(w, c)));
         let projects = self.model.library.projects();
         if let Some(topic) = &self.sidebar.composer {
@@ -714,7 +937,10 @@ impl Desktop {
                 .gap(px(6.))
                 .p(px(8.))
                 .bg(p.well)
-                .rounded(px(10.))
+                .rounded(px(if p.experimental { 0. } else { 10. }))
+                .when(p.experimental, |s| {
+                    s.border_l_2().border_color(p.accent_fill)
+                })
                 .child(
                     label(topic.template.title.clone(), BODY, p.ink)
                         .font_weight(FontWeight::SEMIBOLD)
@@ -779,7 +1005,10 @@ impl Desktop {
                             }
                             c.stop_propagation();
                         }))
-                        .child(Textarea::new(&input).aria_label("新主题").w_full()),
+                        .child(super::input::standalone(
+                            Textarea::new(&input).aria_label("新主题").w_full(),
+                            p,
+                        )),
                 )
                 .child(
                     row()
@@ -851,13 +1080,20 @@ impl Desktop {
                     .gap_1()
                     .rounded(px(10.))
                     .bg(p.well.opacity(0.58))
+                    .when(p.experimental, |s| s.bg(p.panel).rounded(px(0.)))
                     .child(heading)
                     .child(label(entry.title.clone(), BODY, p.ink).truncate())
                     .child(
                         label(
                             orbita::pi::sessions::display_text(&entry.status),
                             CAPTION,
-                            if entry.active() { p.accent } else { p.muted },
+                            if entry.active() && p.experimental {
+                                activity_color
+                            } else if entry.active() {
+                                p.accent
+                            } else {
+                                p.muted
+                            },
                         )
                         .w_full(),
                     ),
@@ -868,6 +1104,7 @@ impl Desktop {
                 row()
                     .flex_none()
                     .pl(px(10.))
+                    .when(p.experimental, |s| s.bg(p.panel))
                     .child(label("选择目标项目", BODY, p.accent).flex_1())
                     .child(
                         icon_button("side-close", "x", p)
@@ -891,6 +1128,7 @@ impl Desktop {
                         false,
                         p,
                     )
+                    .when(p.experimental, |s| s.bg(p.panel).rounded(px(0.)))
                     .track_focus(&self.sidebar.target_focus[i])
                     .on_key_down(c.listener(move |this, event: &KeyDownEvent, w, c| {
                         let targets = &this.sidebar.target_focus;
@@ -926,38 +1164,20 @@ impl Desktop {
         }
         list = list.child(
             row()
-                .flex_none()
+                .when(p.experimental, |s| index_band(s, "项目", projects.len(), p))
+                .when(!p.experimental, |s| {
+                    s.flex_none().pl(px(10.)).child(heading("项目", p).flex_1())
+                })
                 .mt(px(8.))
-                .pl(px(10.))
-                .child(
-                    label("项目", CAPTION, p.muted)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex_1(),
-                )
-                .child(
-                    icon_button("side-search", "search", p)
-                        .aria_label("搜索侧边栏")
-                        .aria_expanded(self.sidebar.filtering)
-                        .tooltip(|w, c| {
-                            gpui_component::tooltip::Tooltip::new("搜索侧边栏").build(w, c)
-                        })
-                        .on_click(c.listener(move |this, _, w, c| {
-                            this.sidebar.filtering = !this.sidebar.filtering;
-                            if this.sidebar.filtering {
-                                w.focus(&filter_focus, c);
-                            } else {
-                                this.sidebar.filter = None;
-                                this.sidebar.list_scroll.set_offset(Default::default());
-                                this.sidebar.template_scroll.set_offset(Default::default());
-                                w.focus(&this.focus, c);
-                            }
-                            c.notify();
-                        })),
-                )
+                .when(!close_filter, |s| s.child(search_toggle()))
                 .child(
                     icon_button("side-library", "library-big", p)
                         .aria_label("协作库")
-                        .aria_selected(selected_page == Some(Page::Library))
+                        .aria_selected(
+                            selected_page == Some(Page::Library)
+                                && (!p.experimental
+                                    || self.collection.tab != super::collection::Tab::Workflows),
+                        )
                         .tooltip(|w, c| gpui_component::tooltip::Tooltip::new("协作库").build(w, c))
                         .on_click(Desktop::on_click(c, Action::Collection)),
                 )
@@ -990,6 +1210,26 @@ impl Desktop {
                     .id(("side-drop", i))
                     .flex_none()
                     .rounded_md()
+                    .when(p.experimental, |s| {
+                        s.rounded(px(0.)).bg(p.panel).when(active, |s| {
+                            s.relative().flex_wrap().justify_end().child(ink::print(
+                                move |w, o, width, h| {
+                                    ink::polygon(
+                                        w,
+                                        o,
+                                        p.accent_fill,
+                                        &[
+                                            (0., 0.),
+                                            (width, 2.),
+                                            (width - 14., h - 33.),
+                                            (30., h - 28.),
+                                            (0., h),
+                                        ],
+                                    );
+                                },
+                            ))
+                        })
+                    })
                     .drag_over::<Template>(move |s, _, _, _| s.bg(p.selected))
                     .on_drop(c.listener(move |this, template: &Template, w, c| {
                         this.compose_topic(template.clone(), target.clone(), w, c)
@@ -1018,22 +1258,26 @@ impl Desktop {
                         })),
                     )
                     .child(
-                        item(
-                            format!("side-project-{i}"),
-                            title,
-                            Some(if active && !folded {
-                                "folder-open"
-                            } else {
-                                "folder"
-                            }),
-                            active,
-                            p,
-                        )
-                        .w_auto()
-                        .flex_1()
-                        .px_1()
-                        .when(active, |s| {
-                            s.bg(transparent_black()).font_weight(FontWeight::SEMIBOLD)
+                        (if p.experimental {
+                            roster::project(i, title, active, p)
+                        } else {
+                            item(
+                                format!("side-project-{i}"),
+                                title,
+                                Some(if active && !folded {
+                                    "folder-open"
+                                } else {
+                                    "folder"
+                                }),
+                                active,
+                                p,
+                            )
+                            .w_auto()
+                            .flex_1()
+                            .px_1()
+                            .when(active, |s| {
+                                s.bg(transparent_black()).font_weight(FontWeight::SEMIBOLD)
+                            })
                         })
                         .on_click(c.listener(move |this, _, w, c| {
                             this.open_sidebar_project(open.clone(), w, c)
@@ -1042,6 +1286,12 @@ impl Desktop {
                     .when(active, |el| {
                         el.child(
                             icon_button("side-history", "history", p)
+                                .when(p.experimental, |s| {
+                                    s.w_auto().gap_1().px_1().child(
+                                        label("运行历史", CAPTION, activity_color)
+                                            .font_weight(FontWeight::BOLD),
+                                    )
+                                })
                                 .aria_label("运行历史")
                                 .aria_selected(
                                     !self.model.settings_open
@@ -1128,12 +1378,14 @@ impl Desktop {
                     continue;
                 }
                 if first_chat {
-                    children = children.child(
+                    children = children.child(if p.experimental {
+                        index_band(row(), "会话", self.model.library.recent().len(), p)
+                    } else {
                         section("会话", p)
                             .border_t_1()
                             .border_color(p.line)
-                            .pt(px(8.)),
-                    );
+                            .pt(px(8.))
+                    });
                     first_chat = false;
                 }
                 let current_chat = self.model.talk.as_ref().is_some_and(|t| &t.id == id);
@@ -1155,37 +1407,50 @@ impl Desktop {
                         .flex_none()
                         .group("side-chat")
                         .rounded(px(super::ui::CONTROL_RADIUS))
-                        .when(selected, |s| s.bg(p.selected))
+                        .when(selected && !p.experimental, |s| s.bg(p.selected))
+                        .when(p.experimental, |s| {
+                            s.rounded(px(0.))
+                                .bg(if selected { p.accent_fill } else { p.card })
+                        })
                         .when(!selected, |s| s.hover(move |s| s.bg(p.hover)))
                         .child(
-                            item(format!("side-chat-{j}"), title.clone(), None, selected, p)
-                                .min_h(px(30.))
-                                .when_some(age, |row, age| {
-                                    row.child(label(age, CAPTION, p.muted).flex_none())
-                                })
-                                .when(sending, |row| {
-                                    row.child(label("工作中", CAPTION, p.accent).flex_none())
-                                })
-                                .when(pending, |row| mark_attention(row, &title, p))
-                                .bg(transparent_black())
-                                .w_auto()
-                                .flex_1()
-                                .on_click(c.listener(move |this, _, w, c| {
+                            (if p.experimental {
+                                let status = if sending {
+                                    Some("工作中".to_owned())
+                                } else if pending {
+                                    Some("待答复".to_owned())
+                                } else {
+                                    age
+                                };
+                                roster::chat(j, &title, selected, status, p)
+                            } else {
+                                item(format!("side-chat-{j}"), title.clone(), None, selected, p)
+                                    .min_h(px(30.))
+                                    .when_some(age, |row, age| {
+                                        row.child(label(age, CAPTION, p.muted).flex_none())
+                                    })
+                                    .when(sending, |row| {
+                                        row.child(label("工作中", CAPTION, p.accent).flex_none())
+                                    })
+                            })
+                            .when(pending, |row| mark_attention(row, &title, p))
+                            .bg(transparent_black())
+                            .w_auto()
+                            .flex_1()
+                            .on_click(c.listener(
+                                move |this, _, w, c| {
                                     if this.model.library.project() != Some(project.as_path())
                                         || !this.model.library.recent().contains(&id)
                                     {
                                         return;
                                     }
-                                    if this.model.talk.as_ref().is_some_and(|chat| chat.id == id) {
-                                        this.return_to_messages(w, c);
-                                    } else {
-                                        this.dispatch(
-                                            Action::Conversation(Command::Open(id.clone())),
-                                            w,
-                                            c,
-                                        );
-                                    }
-                                })),
+                                    this.dispatch(
+                                        Action::Conversation(Command::Open(id.clone())),
+                                        w,
+                                        c,
+                                    );
+                                },
+                            )),
                         )
                         .child(
                             icon_button(format!("chat-row-info-{j}"), "info", p)
@@ -1193,7 +1458,7 @@ impl Desktop {
                                 .tooltip(|w, c| {
                                     gpui_component::tooltip::Tooltip::new("会话信息").build(w, c)
                                 })
-                                .opacity(0.)
+                                .when(!p.experimental, |s| s.opacity(0.))
                                 .group_hover("side-chat", |s| s.opacity(1.))
                                 .focus(|s| s.opacity(1.))
                                 .on_click(c.listener(move |this, event, w, c| {
@@ -1231,8 +1496,15 @@ impl Desktop {
             ));
         }
         Some(
-            rail.child(list)
-                .child(div().flex_none().mt_2().child(settings)),
+            rail.child(list).child(
+                div()
+                    .flex_none()
+                    .mt_2()
+                    .when(p.experimental, |s| {
+                        s.pl(px(8.)).border_t_1().border_color(p.line).pt_1()
+                    })
+                    .child(settings),
+            ),
         )
     }
 
@@ -1331,7 +1603,12 @@ impl Desktop {
         let p = self.palette;
         let choices = self.model.library.choices();
         let mut groups = self.project_topic_rows(project, &choices, query, c);
-        let mut list = col().w_full().min_w_0().gap(px(2.)).flex_none();
+        let mut list = col()
+            .w_full()
+            .min_w_0()
+            .gap(px(2.))
+            .flex_none()
+            .when(p.experimental, |s| s.bg(p.panel));
         if !groups.is_empty() {
             list = list.child(section("运行主题", p));
         }
@@ -1353,7 +1630,13 @@ impl Desktop {
         let mut list = col()
             .id("side-workflows")
             .w_full()
-            .max_h(relative(0.48))
+            .max_h(relative(if !p.experimental {
+                0.48
+            } else if self.sidebar.composer.is_some() || self.sidebar.picker.is_some() {
+                0.26
+            } else {
+                0.34
+            }))
             .min_h_0()
             .track_scroll(&self.sidebar.template_scroll)
             .overflow_y_scroll()
@@ -1362,7 +1645,12 @@ impl Desktop {
                 row()
                     .w_full()
                     .justify_between()
-                    .child(section("全局工作流", p).flex_1())
+                    .when(p.experimental, |s| {
+                        index_band(s, "全局工作流", choices.len(), p)
+                    })
+                    .when(!p.experimental, |s| {
+                        s.child(section("全局工作流", p).flex_1())
+                    })
                     .child(
                         icon_button("side-create-workflow", "square-pen", p)
                             .aria_label("新建工作流")
@@ -1390,6 +1678,11 @@ impl Desktop {
                 && self.model.page == Page::Studio
                 && self.model.studio.draft.is_some()
                 && self.model.studio.key() == Some(key);
+            let title_color = match (p.experimental, selected) {
+                (true, false) => p.panel,
+                (false, true) => p.accent,
+                _ => p.ink,
+            };
             let draft = self
                 .model
                 .studio
@@ -1415,13 +1708,16 @@ impl Desktop {
                     .w_full()
                     .flex_none()
                     .min_w_0()
+                    .when(p.experimental, |s| {
+                        s.pl(px(if i % 2 == 0 { 0. } else { 8. }))
+                    })
                     .child(
                         menu_option(action_row(format!("side-template-{i}")), p)
                             .aria_label(format!("编辑工作流 {title}"))
                             .aria_selected(selected)
                             .flex_col()
                             .px_0()
-                            .rounded(px(12.))
+                            .rounded(px(if p.experimental { 0. } else { 12. }))
                             .when(selected, |row| row.bg(p.selected))
                             .tooltip({
                                 let title = title.to_owned();
@@ -1434,10 +1730,17 @@ impl Desktop {
                                     .w_full()
                                     .min_w_0()
                                     .flex_none()
-                                    .rounded(px(12.))
+                                    .rounded(px(if p.experimental { 0. } else { 12. }))
                                     .border_1()
                                     .border_color(if selected { p.accent } else { p.line })
                                     .bg(p.well.opacity(0.78))
+                                    .when(p.experimental, |s| {
+                                        s.bg(p.panel).border_color(if selected {
+                                            p.accent_fill
+                                        } else {
+                                            p.ink
+                                        })
+                                    })
                                     .child(graph),
                             )
                             .child(
@@ -1447,22 +1750,45 @@ impl Desktop {
                                     .pl(px(9.))
                                     .gap(px(8.))
                                     .pr(px(28.))
-                                    .child(
-                                        div()
-                                            .size(px(7.))
-                                            .flex_none()
-                                            .rounded_full()
-                                            .bg(if selected { p.accent } else { p.muted }),
-                                    )
-                                    .child(
-                                        label(
-                                            title.to_owned(),
-                                            BODY,
-                                            if selected { p.accent } else { p.ink },
+                                    .when(p.experimental, |s| {
+                                        s.relative()
+                                            .h(px(37.))
+                                            .gap(px(6.))
+                                            .pr(px(35.))
+                                            .child(nav_ticket(selected, p))
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .font_weight(FontWeight::BLACK)
+                                                    .italic()
+                                                    .text_size(px(24.))
+                                                    .line_height(px(28.))
+                                                    .text_color(if selected {
+                                                        p.ink
+                                                    } else {
+                                                        p.accent_fill
+                                                    })
+                                                    .child(format!("{:02}", i + 1)),
+                                            )
+                                    })
+                                    .when(!p.experimental, |s| {
+                                        s.child(
+                                            div()
+                                                .size(px(7.))
+                                                .flex_none()
+                                                .rounded_full()
+                                                .bg(if selected { title_color } else { p.muted }),
                                         )
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .min_w_0()
-                                        .truncate(),
+                                    })
+                                    .child(
+                                        label(title.to_owned(), BODY, title_color)
+                                            .font_weight(if p.experimental {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .min_w_0()
+                                            .truncate(),
                                     ),
                             )
                             .on_drag(template.clone(), |t, _, _, cx| cx.new(|_| t.clone()))
@@ -1482,6 +1808,9 @@ impl Desktop {
                             .absolute()
                             .bottom(px(2.))
                             .right(px(2.))
+                            .when(p.experimental, |s| {
+                                s.bg(p.panel).rounded(px(0.)).bottom(px(5.)).right(px(5.))
+                            })
                             .occlude()
                             .aria_label(format!("使用 {title} 新建主题"))
                             .tooltip(|w, c| {
@@ -1531,7 +1860,11 @@ impl Desktop {
             } else {
                 "未找到工作流"
             };
-            list = list.child(label(message, CAPTION, p.muted).px_2());
+            list = list.child(
+                label(message, CAPTION, p.muted)
+                    .px_2()
+                    .when(p.experimental, |s| s.bg(p.panel).py_1()),
+            );
         }
         list
     }

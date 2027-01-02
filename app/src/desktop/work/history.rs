@@ -54,7 +54,13 @@ impl Desktop {
                     cx,
                 )
                 .aria_selected(selected)
-                .when(selected, |tab| {
+                .when(p.experimental && selected, |tab| {
+                    tab.bg(p.accent_fill)
+                        .text_color(p.ink)
+                        .border_b_2()
+                        .border_color(p.ok)
+                })
+                .when(selected && !p.experimental, |tab| {
                     tab.bg(p.soft)
                         .text_color(p.accent)
                         .child(glyph("check", 14., p.accent))
@@ -80,34 +86,95 @@ impl Desktop {
         ))
         .py(px(8.))
         .px(px(10.))
-        .gap(px(3.));
+        .gap(px(3.))
+        .when(p.experimental && m.history_items().is_empty(), |s| s.p_0());
+        if p.experimental && !m.history_items().is_empty() {
+            filters = filters
+                .child(div().flex_1())
+                .child(ledger_type("RUN LOG", 22., p.ink));
+        }
         let active = m.run.as_ref().map(|r| &r.id);
         if m.history_items().is_empty() {
-            list = list.child(if project.is_none() {
-                empty(
+            let (icon, title, hint, action) = if project.is_none() {
+                (
                     "folder-open",
                     "选择一个项目",
                     "任务记录按项目目录分别保存。",
-                    p,
+                    Some(("选择目录", Action::ChooseFolder)),
                 )
             } else if m.loading_history() {
-                empty("loader-circle", "正在读取任务记录", "", p)
+                ("loader-circle", "正在读取任务记录", "", None)
             } else if !tracking.history_loaded {
-                empty("history", "未能读取运行历史", "请刷新后再试。", p)
+                (
+                    "history",
+                    "未能读取运行历史",
+                    "请刷新后再试。",
+                    Some(("刷新", Action::Go(Page::History))),
+                )
             } else if tracking.attention_only {
-                empty(
+                (
                     "check",
                     "当前项目暂无需关注的任务",
                     "选择「全部」查看其他运行记录。",
-                    p,
+                    Some(("全部", Action::Tracking(Track::AttentionOnly(false)))),
                 )
             } else {
-                empty(
+                (
                     "history",
                     "暂无任务记录",
                     "可以从已保存的工作流新建任务。",
-                    p,
+                    Some(("新建任务", Action::Prepare(false))),
                 )
+            };
+            list = list.child(if p.experimental {
+                let size = if wide { 86. } else { 58. };
+                col()
+                    .relative()
+                    .flex_grow(1.)
+                    .flex_shrink_0()
+                    .justify_center()
+                    .px_4()
+                    .py_6()
+                    .child(ledger_art(p))
+                    .child(div().absolute().inset_0().overflow_hidden().child(
+                        gpui::container_query(|bounds, _, _| {
+                            let w = f32::from(bounds.width);
+                            let h = f32::from(bounds.height);
+                            let side = (w * 0.69).min(h * 1.28);
+                            div()
+                                .relative()
+                                .size_full()
+                                .children(crate::desktop::board::cutout(
+                                    150,
+                                    side,
+                                    w * 0.8 - side * 0.52,
+                                    (h - side) * 0.25,
+                                ))
+                        }),
+                    ))
+                    .child(
+                        col()
+                            .relative()
+                            .flex_none()
+                            .w(relative(0.60))
+                            .items_start()
+                            .px_4()
+                            .py_4()
+                            .child(ink::ticket(p.panel, p.ink))
+                            .child(ledger_type("RUN LOG", size, p.ink).max_w_full())
+                            .child(work_ticket(title, if wide { 24. } else { 19. }, p.ok, p))
+                            .when(!hint.is_empty(), |s| {
+                                s.child(label(hint, BODY, p.ink).mt_2())
+                            })
+                            .when_some(action, |s, (caption, action)| {
+                                s.child(
+                                    self.work_button("history-start", caption, true, action, cx)
+                                        .mt_3(),
+                                )
+                            }),
+                    )
+            } else {
+                empty(icon, title, hint, p)
             });
         }
         for (index, run) in m.history_items().iter().enumerate() {
@@ -174,8 +241,12 @@ impl Desktop {
                     row()
                         .gap_2()
                         .child(
-                            label(title.clone(), 14., p.ink)
-                                .font_weight(FontWeight::MEDIUM)
+                            label(title.clone(), if p.experimental { 16. } else { 14. }, p.ink)
+                                .font_weight(if p.experimental {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
                                 .flex_1()
                                 .min_w_0()
                                 .line_clamp(2),
@@ -191,7 +262,17 @@ impl Desktop {
                         .when(run.is_subtask, |r| {
                             r.child(glyph("git-branch", 13., p.muted))
                         })
-                        .child(label(number, CAPTION, p.muted).min_w_0())
+                        .when(p.experimental && !wide, |bar| {
+                            bar.child(
+                                label(format!("{:02} /", index + 1), CAPTION, p.ink)
+                                    .italic()
+                                    .font_weight(FontWeight::BLACK),
+                            )
+                        })
+                        .child(
+                            label(number, CAPTION, if p.experimental { p.ok } else { p.muted })
+                                .min_w_0(),
+                        )
                         .when(!wide, |bar| {
                             bar.child(label(created.clone(), CAPTION, p.muted).flex_none())
                         }),
@@ -215,13 +296,24 @@ impl Desktop {
                 .gap(px(10.))
                 .py(px(10.))
                 .px(px(8.))
-                .rounded(px(CONTROL_RADIUS))
+                .rounded(px(if p.experimental { 2. } else { CONTROL_RADIUS }))
                 .when(m.busy().is_none(), |button| {
                     button
                         .tab_index(0)
                         .cursor_pointer()
                         .hover(move |s| s.bg(p.hover))
-                        .focus_visible(move |s| s.bg(p.soft))
+                        .focus_visible(move |s| {
+                            if p.experimental {
+                                s.shadow(vec![
+                                    BoxShadow::new(px(0.), px(0.), p.focus)
+                                        .spread_radius(px(p.focus_width))
+                                        .inset(),
+                                ])
+                                .bg(p.selected)
+                            } else {
+                                s.bg(p.soft)
+                            }
+                        })
                         .active(move |s| s.bg(p.selected))
                         .on_click(Desktop::on_click(cx, Action::OpenRun(run.id.clone())))
                 })
@@ -235,14 +327,33 @@ impl Desktop {
                         .flex_none()
                         .rounded(px(8.))
                         .bg(tint.opacity(0.09))
+                        .when(p.experimental, |s| {
+                            s.rounded_none()
+                                .relative()
+                                .child(ink::ticket(tint, p.panel))
+                        })
                         .px(px(8.))
                         .py(px(3.))
                         .gap(px(5.))
-                        .when(run.read_only, |s| s.child(glyph("lock", 12., tint)))
+                        .when(run.read_only, |s| {
+                            s.child(glyph(
+                                "lock",
+                                12.,
+                                if p.experimental { p.panel } else { tint },
+                            ))
+                        })
                         .child(
-                            label(run.status_label.clone(), CAPTION, tint)
-                                .font_weight(FontWeight::MEDIUM)
-                                .min_w_0(),
+                            label(
+                                run.status_label.clone(),
+                                CAPTION,
+                                if p.experimental { p.panel } else { tint },
+                            )
+                            .font_weight(if p.experimental {
+                                FontWeight::BLACK
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .min_w_0(),
                         ),
                 )
                 .child(glyph("chevron-right", 14., p.faint))
@@ -256,11 +367,34 @@ impl Desktop {
                     .rounded(px(10.))
                     .bg(if selected {
                         p.soft
+                    } else if p.experimental && !current {
+                        p.panel.opacity(0.92)
                     } else {
                         row_selection(p, current)
                     })
-                    .when(selected, |s| s.child(motion::SelectionMark(p.focus)))
+                    .when(selected && !p.experimental, |s| {
+                        s.child(motion::SelectionMark(p.focus))
+                    })
+                    .when(p.experimental, |r| {
+                        r.rounded_none().border_b_1().border_color(p.line).when(
+                            selected || current,
+                            |s| {
+                                s.child(ink::ticket(
+                                    if selected { p.card } else { p.panel },
+                                    if selected { p.ok } else { p.accent_fill },
+                                ))
+                            },
+                        )
+                    })
                     .child(toggle)
+                    .when(p.experimental && wide, |r| {
+                        r.child(work_ticket(
+                            format!("{:02}", index + 1),
+                            20.,
+                            if selected { p.ok } else { p.ink },
+                            p,
+                        ))
+                    })
                     .child(open),
             );
         }
@@ -283,7 +417,10 @@ impl Desktop {
         let main = col()
             .flex_1()
             .min_h_0()
-            .child(filters)
+            .when(p.experimental, |s| {
+                s.relative().child(ink::stage("", false))
+            })
+            .child(filters.when(p.experimental, |s| s.bg(p.panel)))
             .child(motion::enter(
                 col().flex_1().min_h_0().child(list),
                 ("history-list", tracking.page),
@@ -324,7 +461,56 @@ impl Desktop {
                 col()
                     .gap_2()
                     .flex_shrink_0()
-                    .child(section("当前任务", p))
+                    .child(if p.experimental {
+                        row().child(ink::chapter("当前任务", p))
+                    } else {
+                        section("当前任务", p)
+                    })
+                    .when(p.experimental, |card| {
+                        let entry = m
+                            .snapshot
+                            .as_ref()
+                            .and_then(|flow| flow.roles.iter().find(|r| r.id == flow.entry));
+                        card.when_some(entry, |card, role| {
+                            let face = m.recording_face(&role.id);
+                            let size = if crate::avatars::cast_bust(face).is_some() {
+                                92.
+                            } else {
+                                54.
+                            };
+                            card.child(
+                                row()
+                                    .relative()
+                                    .flex_none()
+                                    .gap_1()
+                                    .p_2()
+                                    .child(ledger_art(p))
+                                    .child(crate::desktop::board::portrait(face, size))
+                                    .child(
+                                        col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .bg(p.panel)
+                                            .p_1()
+                                            .child(label("入口", CAPTION, p.ok))
+                                            .child(
+                                                label(role.name.clone(), BODY, p.ink)
+                                                    .font_weight(FontWeight::BLACK),
+                                            )
+                                            .child(label(
+                                                format!("@{}", role.id),
+                                                CAPTION,
+                                                p.muted,
+                                            )),
+                                    ),
+                            )
+                        })
+                        .child(label(
+                            timestamp(run.created_at),
+                            CAPTION,
+                            p.ok,
+                        ))
+                    })
                     .child(label(run.title.clone(), BODY, p.ink))
                     .child(label(run.id.clone(), 11., p.muted))
                     .child(row().child(self.work_button(
@@ -343,7 +529,13 @@ impl Desktop {
                     .gap_2()
                     .flex_wrap()
                     .flex_none()
-                    .child(section(format!("组合检查 · {count} / 8"), p).flex_grow(1.))
+                    .child(if p.experimental {
+                        row().gap_1().child(ink::chapter("组合检查", p)).child(
+                            label(format!("{count} / 8"), 16., p.ok).font_weight(FontWeight::BLACK),
+                        )
+                    } else {
+                        section(format!("组合检查 · {count} / 8"), p).flex_grow(1.)
+                    })
                     .when(count > 0, |r| {
                         r.child(self.work_button(
                             "clear-selection",

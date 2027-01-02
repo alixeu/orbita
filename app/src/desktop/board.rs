@@ -17,6 +17,8 @@ mod demo;
 pub(super) use demo::Demo;
 mod draw;
 mod layout;
+mod print;
+pub(super) use print::{cutout, lettering, portrait};
 mod scene;
 mod toolbar;
 use layout::{Camera, Rect, V, route};
@@ -63,8 +65,10 @@ pub(super) struct Board {
     sidebar: usize,
     camera: Camera,
     projection: Option<Projection>,
-    offsets: HashMap<Key, V>,
-    overview_offsets: HashMap<Key, V>,
+    // Drag deltas are relative to the active scene. Each layout keeps its
+    // classic and experimental positions even when the other layout is shown.
+    offsets: [HashMap<Key, V>; 2],
+    other_offsets: [HashMap<Key, V>; 2],
     drag: Option<Drag>,
     hits: Vec<(Key, Rect)>,
     transition: Option<Travel>,
@@ -93,7 +97,7 @@ impl Board {
             return self.travel(Camera::default());
         }
         if self.selected.as_ref() != Some(&key) {
-            self.offsets.clear();
+            self.offsets = Default::default();
         }
         self.selected = Some(key);
         self.frame_selection();
@@ -172,9 +176,7 @@ impl Board {
                     .iter()
                     .find(|n| Some(&n.key) == self.selected.as_ref())
                     .unwrap();
-                let offset = self.offsets.get(&selected.key).copied().unwrap_or_default();
-                let destination =
-                    size * 0.5 + (selected.rect.center + offset - scene.size * 0.5) * fit;
+                let destination = size * 0.5 + (selected.rect.center - scene.size * 0.5) * fit;
                 let delta = anchor - destination;
                 let limit = size.0.min(size.1) * 0.28;
                 Camera {
@@ -221,7 +223,7 @@ impl Board {
             .find(|(_, r)| r.contains(pos))
             .map(|(k, _)| k)
     }
-    fn update_drag(&mut self, event: &MouseMoveEvent) {
+    fn update_drag(&mut self, event: &MouseMoveEvent, experimental: bool) {
         if !event.dragging() {
             self.drag = None;
             return;
@@ -239,9 +241,10 @@ impl Board {
             Grab::Pan => self.camera.pan = self.camera.pan + delta,
             Grab::Move(key) => {
                 if let Some((_, rect)) = self.hits.iter().find(|(k, _)| k == key) {
+                    let offsets = &mut self.offsets[usize::from(experimental)];
                     let mut next = rect.center + delta;
                     let origin =
-                        rect.center - *self.offsets.get(key).unwrap_or(&V::default()) * self.scale;
+                        rect.center - *offsets.get(key).unwrap_or(&V::default()) * self.scale;
                     let size = self.bounds.get().size;
                     let center = V(size.width.into(), size.height.into()) * 0.5 + self.camera.pan;
                     let extent = (self.world * self.scale - rect.size) * 0.5;
@@ -254,8 +257,7 @@ impl Board {
                             && distance.0.abs() < clearance.0 + 6.
                             && distance.1.abs() < clearance.1 + 6.
                     }) {
-                        self.offsets
-                            .insert(key.clone(), (next - origin) * (1. / self.scale));
+                        offsets.insert(key.clone(), (next - origin) * (1. / self.scale));
                     } else {
                         return;
                     }
@@ -265,8 +267,14 @@ impl Board {
         }
         d.last = pos;
     }
+    fn reset_layouts(&mut self) {
+        self.all = true;
+        self.fit();
+        self.offsets = Default::default();
+        self.other_offsets = Default::default();
+    }
     fn switch_layout(&mut self) {
-        std::mem::swap(&mut self.offsets, &mut self.overview_offsets);
+        std::mem::swap(&mut self.offsets, &mut self.other_offsets);
         self.all = !self.all;
     }
     fn toggle(&mut self) {
@@ -314,10 +322,7 @@ impl Desktop {
             Key::Workflow => false,
         }) {
             b.selected = Some(Key::Role(d.entry().to_owned()));
-            b.all = true;
-            b.fit();
-            b.offsets.clear();
-            b.overview_offsets.clear();
+            b.reset_layouts();
         }
         let key = b.selected.clone().unwrap();
         let preference = self
@@ -345,10 +350,7 @@ impl Desktop {
                         .iter()
                         .any(|id| cache.draft.related_targets(id) != d.related_targets(id)))
             {
-                b.all = true;
-                b.fit();
-                b.offsets.clear();
-                b.overview_offsets.clear();
+                b.reset_layouts();
             }
             let mut scene = Scene::new(d, &groups, &key, b.all);
             if !b.all
@@ -368,6 +370,9 @@ impl Desktop {
         let projection = b.projection.as_ref().unwrap();
         let show_delivery = projection.issue.is_none() && key.role() == Some(d.entry());
         let mut scene = projection.scene.clone();
+        if p.experimental {
+            print::compose(&mut scene, b.all);
+        }
         let issue = toolbar::issue(d, projection.issue.clone(), p, cx);
         let space = V(
             metrics.width,
@@ -384,7 +389,14 @@ impl Desktop {
         let inspector = if show {
             Some(match key {
                 Key::Rule(i) => toolbar::hook_details(d, &groups[i], i, p, cx),
-                _ => self.inspector(show_delivery, cx),
+                _ => {
+                    let number = scene
+                        .nodes
+                        .iter()
+                        .find(|node| node.key == key)
+                        .and_then(|n| n.number);
+                    self.inspector(show_delivery, number, cx)
+                }
             })
         } else {
             None
@@ -414,6 +426,9 @@ impl Desktop {
                             .bg(p.panel)
                             .border_l_1()
                             .border_color(p.line)
+                            .when(p.experimental, |s| {
+                                s.border_l(px(3.)).border_color(p.accent_fill)
+                            })
                             .overflow_hidden()
                             .child(enter(
                                 div().size_full().child(side_panel),
@@ -546,6 +561,12 @@ impl Board {
         self.world = scene.size;
         // A sparse overview should not inflate a single portrait to fill the window.
         let fit = size.fit(scene.size).min(1.25);
+        let offsets = &self.offsets[usize::from(p.experimental)];
+        for node in &mut scene.nodes {
+            if let Some(delta) = offsets.get(&node.key) {
+                node.rect.center = node.rect.center + *delta;
+            }
+        }
         let emphasis = self.advance(scene, size, fit, w, cx);
         self.scale = fit * self.camera.zoom;
         // Preserve the overview's manual positions when focusing any node.
@@ -567,10 +588,7 @@ impl Board {
         self.hits.clear();
         for n in &mut scene.nodes {
             let r = &mut n.rect;
-            r.center = center
-                + (r.center - scene.size * 0.5
-                    + self.offsets.get(&n.key).copied().unwrap_or_default())
-                    * z;
+            r.center = center + (r.center - scene.size * 0.5) * z;
             r.size = r.size * z;
             self.hits.push((n.key.clone(), n.rect));
         }
@@ -668,7 +686,7 @@ impl Board {
             )
             .on_mouse_move(cx.listener(|s, e, _, cx| {
                 if s.board.drag.is_some() {
-                    s.board.update_drag(e);
+                    s.board.update_drag(e, s.palette.experimental);
                     cx.notify();
                 }
             }))
@@ -681,6 +699,7 @@ impl Board {
                     }
                 }),
             )
+            .when(p.experimental, |v| v.child(print::field(p)))
             .child(
                 canvas(
                     move |b, _, app| {
@@ -698,7 +717,7 @@ impl Board {
         for (i, n) in scene.nodes.iter().enumerate() {
             viewport = viewport.child(draw::card(
                 n,
-                i,
+                (i, z),
                 (n.key == key).then_some(emphasis),
                 all,
                 target.as_ref() == Some(&n.key),

@@ -16,6 +16,15 @@ impl Rect {
     pub fn cy(self) -> f32 {
         self.y + self.h / 2.
     }
+    pub fn scaled(self, (x, y): (f32, f32)) -> Self {
+        Self {
+            x: self.x * x,
+            y: self.y * y,
+            w: self.w * x,
+            h: self.h * y,
+        }
+    }
+
     fn bottom(self) -> f32 {
         self.y + self.h
     }
@@ -108,6 +117,18 @@ impl Layout {
         }
         forest.graph
     }
+    // Project the cached forest once for both the camera and its contents.
+    // Sparse graphs have room for a full portrait. In a dense lane, keep
+    // every side rail in its existing gutter and preserve the sibling gaps.
+    pub fn print_bounds(&self, rows: &[usize]) -> (f32, f32) {
+        match rows.len() {
+            1 => (2.3, 2.95),
+            2 if self.h > self.w * 0.6 => (1.76, 1.96),
+            _ if self.w <= 560. && self.h <= 340. => (1.46, 1.72),
+            _ => (1.15, 1.36),
+        }
+    }
+
     pub fn path(&self, i: usize) -> Vec<usize> {
         let mut path = Vec::new();
         let mut next = Some(i);

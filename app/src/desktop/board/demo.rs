@@ -3,6 +3,18 @@ use super::*;
 use orbita_app::engine::organization::{Organization, bundled, read};
 use prism_ui::SegmentedControl;
 
+mod cues;
+mod dossier;
+mod roster;
+mod stage;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    Cover,
+    Links,
+    Guide,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DemoSection {
     Organization,
@@ -11,6 +23,9 @@ enum DemoSection {
 
 pub(in crate::desktop) struct Demo {
     previous: Board,
+    experimental: bool,
+    is_bundled: bool,
+    detail: Detail,
     org: Organization,
     section: DemoSection,
     selected_role: usize,
@@ -21,10 +36,48 @@ pub(in crate::desktop) struct Demo {
 }
 
 impl Demo {
-    fn select_role(&mut self, index: usize, w: &Window) {
+    fn show_detail(&mut self, detail: Detail) {
+        self.detail = detail;
         self.inspector_scroll.set_offset(Default::default());
+    }
+
+    pub(super) fn face(&self, index: usize) -> usize {
+        if !self.is_bundled {
+            return index % crate::avatars::COUNT;
+        }
+        // Only the bundled organization assigns artwork by role ID.
+        match self.org.roles[index].id.as_str() {
+            "general_manager" => 244, // Makima
+            "strategy" => 10,
+            "product" => 89,
+            "designer" => 46, // Ryo
+            "researcher" => crate::avatars::KURISU,
+            "intelligence" => 150, // Loid
+            "analyst" => 169,
+            "architect" => crate::avatars::OKABE,
+            "engineer" => 43,
+            "senior" => 121,
+            "integration" => 42,
+            "ops" => 60,
+            "tester" => 44,
+            "performance" => 148,
+            "security" => 151, // Yor
+            "critic" => 116,
+            "independent_reviewer" => 247, // Aki
+            "writer" => 113,               // Frieren
+            _ => index % crate::avatars::COUNT,
+        }
+    }
+
+    fn select_role(&mut self, index: usize, w: &Window) {
+        self.show_detail(Detail::Cover);
         self.section = DemoSection::Organization;
         self.selected_role = index;
+        if self.experimental {
+            self.organization_scroll
+                .scroll_to_item(roster::row_index(&self.org, index));
+            return;
+        }
         let row = departments(&self.org)
             .chunks(organization_columns(w.viewport_size().width.into()))
             .position(|row| row.iter().any(|(_, members)| members.contains(&index)))
@@ -34,7 +87,7 @@ impl Demo {
     }
 
     fn select_hook(&mut self, index: usize) {
-        self.inspector_scroll.set_offset(Default::default());
+        self.show_detail(Detail::Cover);
         self.section = DemoSection::Hooks;
         self.selected_hook = index;
         self.hooks_scroll.scroll_to_item(index);
@@ -64,7 +117,7 @@ impl Desktop {
     }
 
     pub(in crate::desktop) fn enter_demo(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.show_demo(bundled(), w, cx);
+        self.show_demo(bundled(), true, w, cx);
     }
 
     pub(in crate::desktop) fn open_demo_yaml(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -91,7 +144,7 @@ impl Desktop {
                 Ok(Err(err)) => Err(err),
                 Err(_) => Err(anyhow::anyhow!("文件选择器意外关闭。")),
             };
-            let _ = weak.update_in(cx, |this, w, cx| this.show_demo(result, w, cx));
+            let _ = weak.update_in(cx, |this, w, cx| this.show_demo(result, false, w, cx));
         })
         .detach();
     }
@@ -103,6 +156,7 @@ impl Desktop {
     fn show_demo(
         &mut self,
         result: anyhow::Result<Organization>,
+        is_bundled: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -116,6 +170,9 @@ impl Desktop {
         self.cancel_prediction(cx);
         self.tick_timer = None;
         let mut demo = Demo {
+            experimental: self.palette.experimental,
+            is_bundled,
+            detail: Detail::Cover,
             previous: std::mem::take(&mut self.board),
             selected_role: org.entry,
             org,
@@ -129,6 +186,55 @@ impl Desktop {
         self.demo = Some(Box::new(demo));
         w.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    pub(in crate::desktop) fn demo_key(
+        &mut self,
+        event: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let Some(demo) = &mut self.demo else { return };
+        let down = match event.keystroke.key.as_str() {
+            "up" => false,
+            "down" => true,
+            _ => return,
+        };
+        let next = |index: usize, count: usize| {
+            if down {
+                (index + 1) % count
+            } else {
+                (index + count - 1) % count
+            }
+        };
+        match demo.section {
+            DemoSection::Organization => {
+                let roles = roster::member_order(&demo.org);
+                let position = roles
+                    .iter()
+                    .position(|&role| role == demo.selected_role)
+                    .unwrap();
+                demo.select_role(roles[next(position, roles.len())], w);
+            }
+            DemoSection::Hooks => demo.select_hook(next(demo.selected_hook, demo.org.hooks.len())),
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(in crate::desktop) fn dismiss_demo(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(demo) = &mut self.demo
+            && demo.experimental
+            && demo.detail != Detail::Cover
+        {
+            demo.show_detail(Detail::Cover);
+            cx.notify();
+            return;
+        }
+        self.exit_demo(w, cx);
     }
 
     pub(in crate::desktop) fn exit_demo(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -145,6 +251,9 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.palette.experimental {
+            return self.nexus_stage(w, cx);
+        }
         let desktop = cx.entity();
         let demo = self.demo.as_ref().unwrap();
         let p = self.palette;
@@ -409,21 +518,23 @@ fn role_inspector(org: &Organization, selected: usize, p: Palette, cx: &Context<
     let mut body = col()
         .flex_none()
         .gap_3()
-        .child(
-            row()
-                .items_start()
-                .gap_3()
-                .child(avatar(selected % crate::avatars::COUNT, 42.))
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(heading(role.name.clone(), p))
-                        .child(label(role.department.clone(), CAPTION, p.muted)),
-                ),
-        )
-        .child(divider(p))
+        .when(!p.experimental, |s| {
+            s.child(
+                row()
+                    .items_start()
+                    .gap_3()
+                    .child(avatar(selected % crate::avatars::COUNT, 42.))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(heading(role.name.clone(), p))
+                            .child(label(role.department.clone(), CAPTION, p.muted)),
+                    ),
+            )
+            .child(divider(p))
+        })
         .child(label(role.description.clone(), BODY, p.ink))
         .child(divider(p))
         .child(label(
@@ -454,6 +565,11 @@ fn role_inspector(org: &Organization, selected: usize, p: Palette, cx: &Context<
                 .border_1()
                 .border_color(p.line)
                 .bg(p.well)
+                .when(p.experimental, |s| {
+                    s.relative()
+                        .border_0()
+                        .child(ink::ticket(p.card, p.accent_fill))
+                })
                 .aria_label(target.clone())
                 .child(label(target.clone(), CAPTION, p.ink).truncate())
                 .on_click(cx.listener(move |s, _, w, cx| {

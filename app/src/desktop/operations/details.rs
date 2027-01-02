@@ -27,6 +27,19 @@ fn delivery_title(v: &Version) -> String {
     }
 }
 
+fn delivery_headline(p: Palette, v: &Version) -> Div {
+    let title = delivery_title(v);
+    if !p.experimental {
+        return heading(p, title);
+    }
+    let stamp = if v.delivery.is_some() {
+        "DOC".into()
+    } else {
+        format!("V{}", v.version)
+    };
+    record_title(p, stamp, title)
+}
+
 // Keep document text inert. Only style heading lines, leaving links, images,
 // code and any other markup as literal text. Batch adjacent lines for layout.
 fn document_text(p: Palette, path: &str, text: &str) -> Div {
@@ -34,7 +47,25 @@ fn document_text(p: Palette, path: &str, text: &str) -> Div {
         .border_l_2()
         .border_color(p.line)
         .pl_3()
-        .child(label(path.to_owned(), CAPTION, p.muted));
+        .when(p.experimental, |page| {
+            page.bg(p.panel).border_1().border_color(p.ink).p_3()
+        })
+        .child(if p.experimental {
+            row()
+                .gap_2()
+                .border_b_1()
+                .border_color(p.line)
+                .pb_2()
+                .child(glyph("file-text", 18., p.ink))
+                .child(
+                    label(path.to_owned(), 17., p.ink)
+                        .flex_1()
+                        .min_w_0()
+                        .font_weight(FontWeight::BOLD),
+                )
+        } else {
+            label(path.to_owned(), CAPTION, p.muted)
+        });
     let markdown = path.ends_with(".md") || path.ends_with(".markdown");
     let mut fence = None;
     let mut paragraph = String::new();
@@ -76,10 +107,10 @@ fn document_text(p: Palette, path: &str, text: &str) -> Div {
 fn evidence(p: Palette, delivery: &DocumentDelivery) -> Div {
     let Some(review) = &delivery.evaluation else {
         return group()
-            .child(heading(p, "独立复核"))
+            .child(chapter(p, "独立复核"))
             .child(prose(p, "暂无与此候选稿匹配的复核回执。"));
     };
-    let mut observations = group().child(heading(p, "宿主观察"));
+    let mut observations = group().child(chapter(p, "宿主观察"));
     for (name, count) in [("读取文件", &review.reads), ("列出文件", &review.listings)] {
         if count.total > 0 {
             observations = observations.child(fact(
@@ -101,7 +132,7 @@ fn evidence(p: Palette, delivery: &DocumentDelivery) -> Div {
     ));
     group()
         .child(divider(p))
-        .child(heading(
+        .child(chapter(
             p,
             if review.verified {
                 "独立复核 · 通过"
@@ -118,18 +149,24 @@ fn evidence(p: Palette, delivery: &DocumentDelivery) -> Div {
         ))
 }
 
-fn context(p: Palette, run: &Run) -> Div {
+fn context(p: Palette, run: &Run, overview: bool) -> Div {
     let c = &run.context;
-    let mut rows = group().child(heading(p, run.title.clone())).child(fact(
-        p,
-        "当前任务",
-        format!(
-            "{}  ·  修订 {}  ·  {}",
-            run.id,
-            c.revision,
-            run.status_label()
-        ),
-    ));
+    let mut rows = group()
+        .child(if p.experimental && overview {
+            record_title(p, "RUN".into(), run.title.clone())
+        } else {
+            heading(p, run.title.clone())
+        })
+        .child(fact(
+            p,
+            "当前任务",
+            format!(
+                "{}  ·  修订 {}  ·  {}",
+                run.id,
+                c.revision,
+                run.status_label()
+            ),
+        ));
     for (key, value) in [
         ("分支", run.branch.as_str()),
         ("候选提交", c.candidate.as_deref().unwrap_or_default()),
@@ -148,7 +185,7 @@ fn context(p: Palette, run: &Run) -> Div {
 impl Desktop {
     pub(super) fn task_details(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
-        let root = col().size_full();
+        let root = operations_stage(p, "TASK", false);
         let header = toolbar(p, "任务详情", Action::Go(Page::Run), cx);
         // Resolve the shortcut against the freshly loaded cards, never a saved row index.
         if self.model.busy().is_none()
@@ -436,7 +473,7 @@ impl Desktop {
             run.id,
             m.details.confirmation.is_some()
         );
-        let mut body = scroll(key.clone());
+        let mut body = scroll(key.clone()).when(p.experimental, |s| s.bg(p.panel));
         if let Selection::Version(i) = selection
             && results
                 .versions
@@ -445,7 +482,7 @@ impl Desktop {
         {
             body = body.bg(p.panel);
         } else {
-            body = body.child(context(p, run));
+            body = body.child(context(p, run, selection == Selection::Overview));
         }
         match selection {
             Selection::Overview => {
@@ -518,7 +555,7 @@ impl Desktop {
                 if !lines.is_empty() {
                     body = body.child(
                         group()
-                            .child(heading(p, "Token 用量与会话 · 含子任务"))
+                            .child(chapter(p, "Token 用量与会话 · 含子任务"))
                             .children(lines),
                     );
                 }
@@ -569,7 +606,7 @@ impl Desktop {
                     });
                     body = body.child(
                         group()
-                            .child(heading(p, delivery_title(v)))
+                            .child(delivery_headline(p, v))
                             .when(!v.summary.is_empty(), |el| {
                                 el.child(prose(p, v.summary.clone()))
                             }),
@@ -592,14 +629,16 @@ impl Desktop {
                                 .child(label("原始记录中的命令校验合计包含文件操作。下文按记录原样显示，已脱敏，长内容可能截断。", BODY, p.muted))
                                 .child(source_text(p, "复核原始记录与文件原文", &v.body))))
                         .child(divider(p))
-                        .child(context(p, run));
+                        .child(context(p, run, false));
                 } else if let Some(v) = results.versions.get(i) {
                     body = body.child(
                         group()
-                            .child(
+                            .child(if p.experimental {
+                                delivery_headline(p, v)
+                            } else {
                                 label(v.title.clone(), TITLE, p.ink)
-                                    .font_weight(FontWeight::SEMIBOLD),
-                            )
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
                             .when(!v.summary.is_empty(), |el| {
                                 el.child(prose(p, v.summary.clone()))
                             }),
@@ -622,7 +661,7 @@ impl Desktop {
                                     p,
                                     "version-diff",
                                     "查看候选差异",
-                                    false,
+                                    p.experimental,
                                     doc(Document::Files(index)),
                                     cx,
                                 ))
@@ -641,7 +680,17 @@ impl Desktop {
                 if let Some(action) = m.details.cards.get(i) {
                     let kind = action.input;
                     let needs_review = action.confirm || kind == Input::Workflow;
-                    body = body.child(section(p, &action.label, &action.detail));
+                    body = body.child(if p.experimental {
+                        group()
+                            .child(record_title(
+                                p,
+                                format!("{:02}", i + 1),
+                                action.label.clone(),
+                            ))
+                            .child(prose(p, action.detail.clone()))
+                    } else {
+                        section(p, &action.label, &action.detail)
+                    });
                     if let Some(input) = &m.details.confirmation {
                         body = body.child(
                             row()
@@ -710,10 +759,18 @@ impl Desktop {
                                         cx,
                                     )
                                     .child(
-                                        label(key.to_owned(), CAPTION, p.muted)
-                                            .max_w(relative(0.5))
-                                            .truncate()
-                                            .text_ellipsis_middle(),
+                                        label(
+                                            key.to_owned(),
+                                            CAPTION,
+                                            if selected && p.experimental {
+                                                p.panel
+                                            } else {
+                                                p.muted
+                                            },
+                                        )
+                                        .max_w(relative(0.5))
+                                        .truncate()
+                                        .text_ellipsis_middle(),
                                     )
                                     .aria_description(key.to_owned())
                                     .tooltip(thread_tooltip(format!("{title} · {key}"))),
@@ -749,7 +806,14 @@ impl Desktop {
                                 cx.listener(|this, _, w, cx| this.confirm_operation(w, cx)),
                             )
                         };
-                        body = body.child(row().flex_none().child(review));
+                        body = body.child(
+                            row()
+                                .flex_none()
+                                .when(p.experimental, |s| {
+                                    s.justify_end().border_t_1().border_color(p.line).pt_2()
+                                })
+                                .child(review),
+                        );
                     }
                 }
             }

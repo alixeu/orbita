@@ -75,6 +75,9 @@ impl Desktop {
                         let item =
                             menu_option(action_row(if code { "kind-code" } else { "kind-doc" }), p)
                                 .py(px(10.))
+                                .when(p.experimental, |s| {
+                                    s.border_l(px(4.)).border_color(p.accent_fill)
+                                })
                                 .gap(px(12.))
                                 .child(glyph(icon, 21., p.accent))
                                 .child(
@@ -155,11 +158,17 @@ impl Desktop {
                             p.muted,
                         ))
                         .child(
-                            row().gap_2().child(avatar(d.face(d.entry()), 30.)).child(
-                                heading(format!("{} 接收简报", d.label(d.entry())), 15., p)
-                                    .flex_1()
-                                    .min_w_0(),
-                            ),
+                            row()
+                                .gap_2()
+                                .child(avatar(
+                                    d.face(d.entry()),
+                                    if p.experimental { 46. } else { 30. },
+                                ))
+                                .child(
+                                    heading(format!("{} 接收简报", d.label(d.entry())), 15., p)
+                                        .flex_1()
+                                        .min_w_0(),
+                                ),
                         )
                         .child(label(d.prompt_summary(d.entry()).to_owned(), 14., p.ink));
                     for link in d.links().into_iter().filter(|l| l.hook.is_none()) {
@@ -169,7 +178,10 @@ impl Desktop {
                                 .items_start()
                                 .gap_3()
                                 .flex_none()
-                                .child(avatar(d.face(&link.to), 26.))
+                                .child(avatar(
+                                    d.face(&link.to),
+                                    if p.experimental { 36. } else { 26. },
+                                ))
                                 .child(
                                     col()
                                         .gap_1()
@@ -229,7 +241,21 @@ impl Desktop {
             .child(
                 row()
                     .flex_none()
-                    .child(heading(title, 18., p).min_w_0())
+                    .child(if p.experimental {
+                        row()
+                            .relative()
+                            .min_w_0()
+                            .px_4()
+                            .py_1()
+                            .child(ink::ticket(p.ink, p.accent_fill))
+                            .child(
+                                label(title, 21., p.panel)
+                                    .min_w_0()
+                                    .font_weight(FontWeight::BLACK),
+                            )
+                    } else {
+                        heading(title, 18., p).min_w_0()
+                    })
                     .child(grow())
                     .child(action(
                         cx,
@@ -308,22 +334,31 @@ impl Desktop {
             window,
             cx,
         ));
-        let mut tools = row().gap_2().child(edit(
-            cx,
-            row()
-                .id("select-scope")
-                .min_w_0()
-                .cursor_pointer()
-                .gap_1()
-                .flex_1()
-                .p_1()
-                .rounded(px(CONTROL_RADIUS))
-                .hover(move |s| s.bg(p.hover))
-                .focus_visible(move |s| s.bg(p.selected))
-                .child(label(title, BODY, p.ink).min_w_0().truncate())
-                .child(glyph("chevron-down", 14., p.muted)),
-            Edit::Prose(Write::Pick),
-        ));
+        let mut tools = row()
+            .gap_2()
+            .when(p.experimental, |s| s.flex_wrap())
+            .child(edit(
+                cx,
+                row()
+                    .id("select-scope")
+                    .min_w_0()
+                    .when(p.experimental, |s| s.min_w(px(126.)))
+                    .cursor_pointer()
+                    .gap_1()
+                    .flex_1()
+                    .p_1()
+                    .rounded(px(if p.experimental { 0. } else { CONTROL_RADIUS }))
+                    .when(p.experimental, |s| {
+                        s.border_b_2()
+                            .border_color(p.accent_fill)
+                            .active(move |s| s.bg(p.accent_fill))
+                    })
+                    .hover(move |s| s.bg(p.hover))
+                    .focus_visible(move |s| s.bg(p.selected))
+                    .child(label(title, BODY, p.ink).min_w_0().truncate())
+                    .child(glyph("chevron-down", 14., p.muted)),
+                Edit::Prose(Write::Pick),
+            ));
         if !inline {
             let model = self.chat_model();
             form = form.child(
@@ -707,6 +742,9 @@ fn diff(p: Palette, title: String, before: String, after: String) -> Div {
                     .items_start()
                     .gap_2()
                     .flex_none()
+                    .when(p.experimental, |s| {
+                        s.border_l_2().border_color(color).py_1()
+                    })
                     .child(
                         label(prefix, BODY, color)
                             .font_weight(FontWeight::SEMIBOLD)

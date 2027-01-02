@@ -34,29 +34,90 @@ impl Axis {
             .h_full()
             .overflow_hidden()
             .mr(px(12.))
-            .children(ticks.iter().map(|&x| {
-                div()
+            .map(|rail| {
+                if !p.experimental {
+                    return rail.children(ticks.iter().map(|&x| {
+                        div()
+                            .absolute()
+                            .left(px(x))
+                            .h_full()
+                            .w(px(1.))
+                            .bg(p.line.opacity(0.55))
+                    }));
+                }
+                let positions = ticks.to_vec();
+                rail.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |b, _, window, _| {
+                            let mut grid =
+                                PathBuilder::stroke(px(1.)).dash_array(&[px(3.), px(5.)]);
+                            for &x in &positions {
+                                let at = b.origin.x + px(x);
+                                grid.move_to(point(at, b.origin.y));
+                                grid.line_to(point(at, b.bottom()));
+                            }
+                            if let Ok(path) = grid.build() {
+                                let ink: Hsla = rgb(ink::BLACK).into();
+                                window.paint_path(path, ink.opacity(0.18));
+                            }
+                        },
+                    )
                     .absolute()
-                    .left(px(x))
-                    .h_full()
-                    .w(px(1.))
-                    .bg(p.line.opacity(0.55))
-            }))
+                    .inset_0(),
+                )
+            })
     }
 
     pub fn wait(self, track: Div, start: i64, end: i64, color: Hsla) -> Div {
+        self.wait_stripes(track, start, end, color, false)
+    }
+
+    pub fn wait_band(self, track: Div, start: i64, end: i64, color: Hsla, single: bool) -> Div {
+        let track = self.wait_stripes(track, start, end, color, true);
+        let Some((x, width)) = self.span(start, end) else {
+            return track;
+        };
+        let caption = format!("等待 {}", score::duration(end.saturating_sub(start)));
+        let label_width = (caption.chars().count() as f32 * 8. + 14.) * self.text_scale;
+        // Short waits can be adjacent. Never let a caption obscure the next.
+        if !single && width < label_width {
+            return track;
+        }
+        let left = x.min((self.width - label_width).max(0.));
+        track.child(
+            label(caption, 11., color)
+                .font_weight(FontWeight::BLACK)
+                .bg(rgb(ink::PAPER))
+                .absolute()
+                .left(px(left))
+                .w(px(label_width.min(self.width)))
+                .top(px((self.height + self.bar) / 2. + 6. * self.text_scale))
+                .truncate(),
+        )
+    }
+
+    fn wait_stripes(self, track: Div, start: i64, end: i64, color: Hsla, band: bool) -> Div {
         let Some((left, width)) = self.span(start, end) else {
             return track;
         };
         track.child(
             div()
                 .absolute()
-                .top(px((self.height - self.bar) / 2.))
+                .top(px(if band {
+                    (self.height + self.bar) / 2.
+                } else {
+                    (self.height - self.bar) / 2.
+                }))
                 .left(px(left))
                 .w(px(width))
-                .h(px(self.bar))
-                .bg(color.opacity(0.15))
-                .rounded(px(6.))
+                .h(px(if band { 6. * self.text_scale } else { self.bar }))
+                .bg(if band {
+                    rgb(0xffcb24).into()
+                } else {
+                    color.opacity(0.15)
+                })
+                .when(!band, |s| s.rounded(px(6.)))
                 .border_1()
                 .border_color(color.opacity(0.7))
                 .child(
@@ -76,7 +137,10 @@ impl Axis {
                                 x += 7.;
                             }
                             if let Ok(path) = stripe.build() {
-                                window.paint_path(path, color.opacity(0.48));
+                                window.paint_path(
+                                    path,
+                                    if band { color } else { color.opacity(0.48) },
+                                );
                             }
                         },
                     )
@@ -85,10 +149,24 @@ impl Axis {
         )
     }
 
-    pub fn wires(self, wires: Vec<Wire>, rows: usize, hot: Option<usize>) -> impl IntoElement {
+    pub fn wires(
+        self,
+        wires: Vec<Wire>,
+        rows: usize,
+        focus: Option<(usize, String)>,
+    ) -> impl IntoElement {
         canvas(
             |_, _, _| (),
-            move |b, _, window, _| {
+            move |b, _, window, cx| {
+                let print = ink::enabled(cx);
+                // One clock for all branches of the selected handoff. The
+                // pulse follows the painted curve, including its last stroke.
+                let hot = focus.as_ref().map(|(row, _)| *row);
+                let pulse = if print && let Some((_, id)) = &focus {
+                    motion::accent(SharedString::from(format!("handoff-{id}")), 510, window, cx)
+                } else {
+                    1.
+                };
                 let center = |row: usize| (row as f32 + 0.5) * self.height;
                 let pt = |x, y| b.origin + point(px(x), px(y));
                 for wire in wires {
@@ -109,9 +187,28 @@ impl Axis {
                     } else {
                         0.68
                     };
-                    let color = color.opacity(alpha);
-                    let mut path = PathBuilder::stroke(px(if active { 2.2 } else { 1.35 }));
+                    let color = if print {
+                        let ink: Hsla =
+                            rgb(if active { score::SCARLET } else { ink::BLACK }).into();
+                        ink.opacity(if active {
+                            1.
+                        } else if hot.is_some() {
+                            0.31
+                        } else {
+                            0.88
+                        })
+                    } else {
+                        color.opacity(alpha)
+                    };
+                    let mut path = PathBuilder::stroke(px(match (print, active) {
+                        (true, true) => 4.8,
+                        (true, false) => 2.6,
+                        (false, true) => 2.2,
+                        (false, false) => 1.35,
+                    }));
+                    let branch = matches!(kind, Kind::Branch);
                     let direction = (center(to) - center(from)).signum();
+                    let mut spark = None;
                     let tip = match kind {
                         Kind::Branch => {
                             let rail = 6. + (from % 4) as f32 * 5.;
@@ -135,7 +232,12 @@ impl Axis {
                             let a = self.x(sent);
                             let z = self.x(received);
                             let y = center(from) + direction * self.bar / 2.;
-                            let v = center(to) - direction * self.bar / 2.;
+                            let inset = if print {
+                                (self.bar * 0.5).max(25.)
+                            } else {
+                                self.bar * 0.5
+                            };
+                            let v = center(to) - direction * inset;
                             let (c1, c2) = if (z - a).abs() < 18. {
                                 // Keep both ends on the recorded tick even for same-second events.
                                 let bow = if a > self.width / 2. { -32. } else { 32. };
@@ -151,12 +253,68 @@ impl Axis {
                             }
                             let tip = pt(self.left + z, v);
                             path.move_to(pt(self.left + a, y));
-                            path.cubic_bezier_to(tip, pt(self.left + c1, y), pt(self.left + c2, v));
+                            if print {
+                                // Approach vertically so the arrow stays on the received tick.
+                                let start = pt(self.left + a, y);
+                                let first = pt(self.left + c1, y + 12. * direction);
+                                let last = pt(self.left + c2, v - 19. * direction);
+                                let end = pt(self.left + z, v - 10. * direction);
+                                path.cubic_bezier_to(end, first, last);
+                                path.line_to(tip);
+                                if active && pulse < 1. {
+                                    let lerp = |a: Point<Pixels>, b: Point<Pixels>, t: f32| {
+                                        a + (b - a) * t
+                                    };
+                                    spark = Some(if pulse > 0.9 {
+                                        lerp(end, tip, (pulse - 0.9) * 10.)
+                                    } else {
+                                        let t = pulse / 0.9;
+                                        let middle = lerp(first, last, t);
+                                        lerp(
+                                            lerp(lerp(start, first, t), middle, t),
+                                            lerp(middle, lerp(last, end, t), t),
+                                            t,
+                                        )
+                                    });
+                                }
+                            } else {
+                                path.cubic_bezier_to(
+                                    tip,
+                                    pt(self.left + c1, y),
+                                    pt(self.left + c2, v),
+                                );
+                            }
                             tip
                         }
                     };
                     if let Ok(path) = path.build() {
                         window.paint_path(path, color);
+                    }
+                    if let Some(center) = spark {
+                        let scale = (pulse * std::f32::consts::PI).sin();
+                        ink::star(window, center, scale * 15., pulse * 2., ink::BLACK);
+                        ink::star(window, center, scale * 10., pulse * 2., 0xffd435);
+                    }
+                    if print {
+                        let length = if active { 15. } else { 11. };
+                        let at = |back: f32, side: f32| {
+                            let (x, y) = if branch {
+                                (-back, side)
+                            } else {
+                                (side, -back * direction)
+                            };
+                            tip + point(px(length * x), px(length * y))
+                        };
+                        let mut head = PathBuilder::fill();
+                        head.move_to(tip);
+                        head.line_to(at(1., -0.53));
+                        head.line_to(at(0.76, 0.));
+                        head.line_to(at(1., 0.53));
+                        head.close();
+                        if let Ok(path) = head.build() {
+                            window.paint_path(path, color);
+                        }
+                        continue;
                     }
                     let radius = px(if active { 3.5 } else { 2.5 });
                     window.paint_quad(

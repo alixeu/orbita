@@ -96,7 +96,8 @@ impl Diagram {
                         let at = |x, y| bounds.origin + point(bounds.size.width * x, px(center(y)));
                         for ((x, y), (u, v), review) in edges {
                             let ink = if review { p.ok } else { p.accent };
-                            let mut path = PathBuilder::stroke(px(1.75));
+                            let stroke = if p.experimental { 2.75 } else { 1.75 };
+                            let mut path = PathBuilder::stroke(px(stroke));
                             if !review {
                                 path = path.dash_array(&[px(6.), px(4.)]);
                             }
@@ -126,7 +127,7 @@ impl Diagram {
                                 path.build().expect("example connection"),
                                 ink.opacity(0.74),
                             );
-                            let mut arrow = PathBuilder::stroke(px(1.75));
+                            let mut arrow = PathBuilder::stroke(px(stroke));
                             arrow.move_to(end - point(px(5.), px(4.)));
                             arrow.line_to(end);
                             arrow.line_to(end + point(px(-5.), px(4.)));
@@ -188,6 +189,13 @@ impl Diagram {
                                 BoxShadow::new(px(0.), px(0.), p.ink.opacity(0.24))
                                     .spread_radius(px(1.5)),
                             ])
+                            .when(p.experimental, |s| {
+                                s.rounded(px(0.)).shadow(vec![BoxShadow::new(
+                                    px(3.),
+                                    px(3.),
+                                    if i == 0 { p.accent_fill } else { p.ink },
+                                )])
+                            })
                             .child(avatar(*face, size)),
                     )
                     .child(label(name.clone(), BODY, p.ink).font_weight(FontWeight::MEDIUM)),

@@ -1,7 +1,8 @@
 use super::Tab;
+use crate::desktop::input::standalone;
 use crate::desktop::{
     Desktop, Page,
-    ui::{CAPTION, button, button_enabled, col, icon_button, label, row},
+    ui::{BODY, CAPTION, button, button_enabled, col, icon_button, label, row},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
@@ -176,12 +177,7 @@ impl Desktop {
         }
         self.flush_inputs(cx);
         let goal = self.model.value(crate::model::studio::GOAL).to_owned();
-        self.open_collection(Tab::Workflows, window, cx);
-        if self.model.page != Page::Library
-            || self.collection.editing
-            || self.collection.load_error.is_some()
-            || goal.trim().is_empty()
-        {
+        if !self.open_collection(Tab::Workflows, window, cx) || goal.trim().is_empty() {
             return;
         }
         let input = self
@@ -331,7 +327,7 @@ impl Desktop {
         let mut model_row = row()
             .flex_wrap()
             .gap_1()
-            .child(label(status, CAPTION, p.ink).min_w_0());
+            .child(label(status, CAPTION, if p.experimental { p.ok } else { p.ink }).min_w_0());
         let mut choices = col().gap_1();
         if !pending {
             model_row = model_row.child(
@@ -467,6 +463,18 @@ impl Desktop {
         {
             let mut entry = col()
                 .gap_1()
+                .when(p.experimental, |s| {
+                    s.flex_none()
+                        .min_w_0()
+                        .border_l_2()
+                        .border_color(if exchange.draft.is_some() {
+                            p.ink
+                        } else {
+                            p.accent_fill
+                        })
+                        .pl_3()
+                        .py_1()
+                })
                 .child(label(
                     format!(
                         "你 · {}",
@@ -531,7 +539,7 @@ impl Desktop {
             }
             history = history.child(entry.child(label(
                 orbita::pi::sessions::display_text(&exchange.reply()),
-                CAPTION,
+                if p.experimental { BODY } else { CAPTION },
                 p.ink,
             )));
         }
@@ -543,12 +551,14 @@ impl Desktop {
             .p_3()
             .rounded_lg()
             .bg(p.card)
+            .when(p.experimental, |s| s.rounded(px(0.)).bg(p.panel)
+                .gap_1().px_1().py_2())
             .child(
-                Textarea::new(&input)
+                standalone(Textarea::new(&input)
                     .aria_label(placeholder)
                     .disabled(pending)
                     .w_full()
-                    .flex_none(),
+                    .flex_none(), p),
             )
             .child(model_row)
             .child(choices)

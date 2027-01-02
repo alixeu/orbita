@@ -1,4 +1,5 @@
 use super::{Desktop, shell::search_field, ui::*};
+use crate::model::preferences::Preference;
 use crate::model::{Action, Page, studio::reference_spans};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
@@ -10,6 +11,7 @@ mod bridge;
 mod compose;
 mod editor;
 mod exchange;
+mod poster;
 
 fn unique_name(base: &str, used: impl Fn(&str) -> bool) -> String {
     let mut name = base.to_owned();
@@ -82,6 +84,14 @@ pub(super) enum Tab {
 }
 
 impl Tab {
+    // Stable order shared by the shelf navigation and its saved preference.
+    const ALL: [Self; 5] = [
+        Self::Roles,
+        Self::Tools,
+        Self::Hooks,
+        Self::Teams,
+        Self::Workflows,
+    ];
     fn label(self) -> &'static str {
         match self {
             Self::Roles => "角色",
@@ -111,14 +121,36 @@ pub(super) struct Collection {
 }
 
 impl Collection {
-    pub(super) fn load(root: &Path) -> Self {
+    pub(super) fn navigation_key(&self) -> (&'static str, usize) {
+        let view = if self.editing {
+            "library-editor"
+        } else if self.exchange.active() {
+            if self.exchange.importing() {
+                "library-import"
+            } else {
+                "library-export"
+            }
+        } else {
+            "library-tab"
+        };
+        (view, self.tab as usize)
+    }
+
+    pub(super) fn load(model: &crate::model::Model) -> Self {
         let mut library = Self::default();
-        library.reload(root);
+        if model.preference(Preference::Experimental) == 1 {
+            library.tab = Tab::ALL[model.preference(Preference::ExperimentalTab)];
+        }
+        library.reload(model.library.root());
         library
     }
     pub(super) fn has_draft(&self, cx: &App) -> bool {
         (self.editing && self.working != *self.original.as_ref().unwrap_or(&self.shelf))
             || self.compose.has_draft(cx)
+            || self
+                .exchange
+                .import_source()
+                .is_some_and(|input| !input.read(cx).value().trim().is_empty())
     }
     pub(super) fn reload(&mut self, root: &Path) {
         match collection::load(root) {
@@ -126,7 +158,7 @@ impl Collection {
                 if self.shelf != shelf {
                     self.compose.cancel();
                     self.deleting = false;
-                    self.exchange = Default::default();
+                    self.exchange.invalidate_preview();
                     if self.editing && self.original.is_none() {
                         self.original = Some(std::mem::take(&mut self.shelf));
                     }
@@ -136,7 +168,7 @@ impl Collection {
             }
             Err(err) => {
                 self.compose.cancel();
-                self.exchange = Default::default();
+                self.exchange.invalidate_preview();
                 // Never run a stale shortcut or offer an outdated roster after a read failure.
                 if self.editing && self.original.is_none() {
                     self.original = Some(std::mem::take(&mut self.shelf));
@@ -151,44 +183,74 @@ impl Collection {
 }
 
 impl Desktop {
-    pub(super) fn enter_collection(&mut self, browsing: bool) {
+    fn remember_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.experimental
+            && let Err(error) = self
+                .model
+                .set_preference(Preference::ExperimentalTab, self.collection.tab as usize)
+        {
+            self.error(error, window, cx);
+        }
+    }
+
+    pub(super) fn enter_collection(
+        &mut self,
+        browsing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let c = &mut self.collection;
         c.reload(self.model.library.root());
         c.deleting = false;
         if !browsing {
             if c.editing {
                 self.model.notice = "请先保存或取消当前草稿，再进入工作流库。".into();
+            } else if c.exchange.importing() {
+                self.model.notice = "请先完成或取消导入，再进入工作流库。".into();
             } else {
                 c.switch(Tab::Workflows);
             }
+        } else if self.palette.experimental
+            && c.tab == Tab::Workflows
+            && !c.editing
+            && !c.exchange.importing()
+        {
+            c.switch(Tab::Roles);
         }
+        self.remember_tab(window, cx);
     }
 
+    // Only start a new edit or composition if navigation actually succeeded.
     pub(super) fn open_collection(
         &mut self,
         tab: Tab,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.model.page == Page::Library {
             self.collection.reload(self.model.library.root());
         } else {
             self.dispatch(Action::Collection, window, cx);
             if self.model.page != Page::Library {
-                return;
+                return false;
             }
         }
         if self.collection.editing {
-            if self.collection.tab != tab {
-                self.model.notice = "请先保存或取消当前协作库草稿。".into();
-                cx.notify();
-            }
-            return;
+            self.model.notice = "请先保存或取消当前协作库草稿。".into();
+            cx.notify();
+            return false;
+        }
+        if self.collection.exchange.importing() {
+            self.model.notice = "请先完成或取消当前导入。".into();
+            cx.notify();
+            return false;
         }
         self.collection.switch(tab);
         self.model.notice.clear();
+        self.remember_tab(window, cx);
         window.focus(&self.focus, cx);
         cx.notify();
+        self.collection.load_error.is_none()
     }
 
     pub(super) fn select_asset(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -209,13 +271,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.open_collection(tab, window, cx);
-        if self.model.page != Page::Library || self.collection.load_error.is_some() {
-            return false;
-        }
-        if self.collection.editing {
-            self.model.notice = "请先保存或取消当前协作库草稿。".into();
-            cx.notify();
+        if !self.open_collection(tab, window, cx) {
             return false;
         }
         let c = &mut self.collection;
@@ -471,6 +527,22 @@ struct Item<'a> {
     id: &'a str,
     name: String,
     summary: String,
+    members: &'a [String],
+}
+
+pub(super) fn library_empty(title: String, hint: &'static str, compact: bool, p: Palette) -> Div {
+    col()
+        .flex_none()
+        .w_full()
+        .gap_2()
+        .p_4()
+        .bg(p.panel)
+        .child(label(title, if compact { 18. } else { 25. }, p.ink).font_weight(FontWeight::BLACK))
+        .child(label(hint, BODY, p.muted))
+}
+
+fn library_avatar(id: &str, size: f32) -> AnyElement {
+    avatar(crate::library::Library::fallback_face("library", id), size)
 }
 
 impl Item<'_> {
@@ -502,6 +574,7 @@ impl Collection {
                 .map(|r| Item {
                     id: &r.id,
                     name: r.label_in(s),
+                    members: &[],
                     summary: if r.description.is_empty() {
                         format!("{} 项能力 · {} 条 Hook", r.tools.len(), r.hooks.len())
                     } else {
@@ -516,6 +589,7 @@ impl Collection {
                     id: &t.id,
                     name: t.label_in(s),
                     summary: t.tool.clone(),
+                    members: &[],
                 })
                 .collect(),
             Tab::Teams => s
@@ -525,6 +599,7 @@ impl Collection {
                     id: &t.id,
                     name: t.label_in(s),
                     summary: format!("{} 位成员 · {}", t.members.len(), role_names(s, &t.members)),
+                    members: &t.members,
                 })
                 .collect(),
             Tab::Hooks => s
@@ -533,6 +608,7 @@ impl Collection {
                 .map(|h| Item {
                     id: &h.id,
                     name: h.label_in(s),
+                    members: &[],
                     summary: match &h.action {
                         HookAction::Composer {
                             enabled, shortcut, ..
@@ -651,13 +727,7 @@ impl Collection {
             }
             Tab::Teams => {
                 let t = s.teams.iter().find(|t| t.id == id).unwrap();
-                vec![
-                    ("团队说明", t.description.clone()),
-                    (
-                        "成员顺序 · 起草工作流时首位为入口",
-                        role_names(s, &t.members),
-                    ),
-                ]
+                vec![("团队说明", t.description.clone())]
             }
             Tab::Hooks => {
                 let h = s.hooks.iter().find(|h| h.id == id).unwrap();
@@ -685,6 +755,51 @@ impl Collection {
             Tab::Workflows => unreachable!(),
         }
     }
+}
+
+fn team_roster(shelf: &Shelf, members: &[String], p: Palette) -> Div {
+    let mut roster = col()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .gap_1()
+        .child(label("成员顺序 · 起草工作流时首位为入口", CAPTION, p.muted).flex_none());
+    if !p.experimental {
+        return roster.child(
+            label(role_names(shelf, members), BODY, p.ink)
+                .w_full()
+                .min_w_0()
+                .flex_none(),
+        );
+    }
+    for (index, id) in members.iter().enumerate() {
+        let role = shelf.roles.iter().find(|r| r.id == *id).unwrap();
+        let fill = if index == 0 { p.accent_fill } else { p.panel };
+        let number = row()
+            .relative()
+            .flex_none()
+            .justify_center()
+            .min_w(px(40.))
+            .px_3()
+            .py_1()
+            .child(ink::ticket(fill, p.ink))
+            .child(label(format!("{:02}", index + 1), BODY, p.ink).font_weight(FontWeight::BLACK));
+        roster = roster.child(
+            row()
+                .flex_none()
+                .gap_2()
+                .py_1()
+                .child(number)
+                .child(library_avatar(id, 36.))
+                .child(
+                    label(role.label_in(shelf), BODY, p.ink)
+                        .font_weight(FontWeight::BOLD)
+                        .min_w_0()
+                        .flex_1(),
+                ),
+        );
+    }
+    roster
 }
 
 fn role_names(s: &Shelf, ids: &[String]) -> String {
@@ -722,17 +837,52 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(super) fn library_sheet(&self, title: &'static str, content: Div, window: &Window) -> Div {
+        let width = (self.content_width(window) * 0.25).min(320.);
+        row()
+            .size_full()
+            .items_stretch()
+            .child(
+                col()
+                    .relative()
+                    .flex_none()
+                    .w(px(width))
+                    .justify_end()
+                    .overflow_hidden()
+                    .child(ink::stage(title, true))
+                    .child(ink::portrait(true, width)),
+            )
+            .child(content.flex_1().min_h_0().min_w_0().bg(self.palette.panel))
+    }
+
     pub(super) fn collection_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let tab = self.collection.tab;
-        let mut body = col().size_full().min_w_0().p_3().gap_2();
+        let cover = p.experimental && self.collection.load_error.is_none();
+        let browsing = cover && !self.collection.editing && !self.collection.exchange.active();
+        let mut body = col()
+            .min_w_0()
+            .gap_2()
+            .when(!cover, |s| s.size_full().p_3())
+            .when(cover && !browsing, |s| s.flex_1().bg(p.panel).p_2())
+            .when(browsing, |s| {
+                s.size_full()
+                    .relative()
+                    .bg(p.panel)
+                    .child(poster::ground(p))
+            });
         let mut browser = None;
         let mut nav = row()
             .w_full()
             .flex_wrap()
             .flex_none()
             .gap_1()
-            .child(heading("协作库", p).mr_2());
+            .when(browsing, |s| {
+                s.bg(p.panel).px_3().py_1().border_b_2().border_color(p.ink)
+            })
+            .when(!cover || self.collection.editing, |s| {
+                s.child(heading("协作库", p).mr_2())
+            });
         if self.collection.editing {
             nav = nav.child(label(
                 format!("{}草稿 · 尚未保存", tab.label()),
@@ -740,33 +890,43 @@ impl Desktop {
                 p.muted,
             ));
         } else {
-            for target in [
-                Tab::Roles,
-                Tab::Tools,
-                Tab::Hooks,
-                Tab::Teams,
-                Tab::Workflows,
-            ] {
-                nav = nav.child(
-                    button(
-                        format!("collection-{target:?}"),
-                        target.label(),
-                        p,
-                        tab == target,
-                    )
-                    .on_click(
-                        cx.listener(move |this, _, w, cx| this.open_collection(target, w, cx)),
-                    ),
-                );
+            for target in Tab::ALL {
+                let id = format!("collection-{target:?}");
+                let active = tab == target;
+                let control = if p.experimental {
+                    ticket_option(action_row(id), p, active, p.accent_fill, p.ink)
+                        .w_auto()
+                        .rounded(px(0.))
+                        .px(px(13.))
+                        .justify_center()
+                        .aria_label(target.label())
+                        .aria_selected(active)
+                        .child(label(target.label(), BODY, p.ink).font_weight(FontWeight::BLACK))
+                } else {
+                    button(id, target.label(), p, active)
+                };
+                nav = nav.child(control.on_click(cx.listener(move |this, _, w, cx| {
+                    this.open_collection(target, w, cx);
+                })));
             }
             if tab != Tab::Workflows && self.collection.load_error.is_none() {
                 if self.collection.exchange.active() {
-                    return body.child(nav).child(
+                    let exchange = body.child(nav).child(
                         col()
                             .min_h_0()
                             .flex_1()
                             .child(self.exchange_bar(window, cx)),
                     );
+                    return if cover {
+                        let title = if self.collection.exchange.importing() {
+                            "IN"
+                        } else {
+                            "OUT"
+                        };
+                        self.library_sheet(title, exchange, window)
+                    } else {
+                        exchange
+                    };
                 }
                 browser = Some(self.asset_browser(window, cx));
                 nav = nav
@@ -818,9 +978,39 @@ impl Desktop {
                     p.warn,
                 ));
             }
-            return body.child(self.asset_editor(window, cx));
+            let editor = body.child(self.asset_editor(window, cx));
+            if !cover {
+                return editor;
+            }
+            return self
+                .collection
+                .editor_sheet(editor, self.content_width(window), p);
         }
-        if tab != Tab::Tools {
+        if cover && tab == Tab::Workflows {
+            let width = self.content_width(window);
+            let generator = col()
+                .min_w_0()
+                .min_h_0()
+                .flex_1()
+                .child(self.workflow_cover(p))
+                .child(self.library_generator(window, cx));
+            let copies = col()
+                .w(px((width * 0.49).min(730.)))
+                .h_full()
+                .min_w_0()
+                .flex_none()
+                .child(self.workflow_library(window, cx));
+            return body.child(
+                row()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .gap_2()
+                    .child(copies)
+                    .child(generator),
+            );
+        }
+        if !cover && tab != Tab::Tools {
             body = body.child(
                 col()
                     .id("compose-area")
@@ -834,18 +1024,54 @@ impl Desktop {
             );
         }
         if let Some(browser) = browser {
-            body = body
-                .child(
-                    label(
-                        "本机各项目共用 · 只保存做法，请勿填入凭据或私密资料。选择不会启动任务。",
-                        CAPTION,
-                        p.muted,
-                    )
-                    .flex_none(),
-                )
-                .child(browser);
+            let notice = label(
+                "本机各项目共用 · 只保存做法，请勿填入凭据或私密资料。选择不会启动任务。",
+                CAPTION,
+                p.muted,
+            )
+            .flex_none();
+            body = if cover {
+                body.child(browser).child(notice.bg(p.panel).px_3().py_1())
+            } else {
+                body.child(notice).child(browser)
+            };
         }
         body
+    }
+
+    fn library_generator(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let flow = self.collection.tab == Tab::Workflows;
+        let max_height = self.content_height(window) * if flow { 0.49 } else { 0.34 };
+        col()
+            .relative()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .px_3()
+            .pb_2()
+            .pt_3()
+            .child(ink::ticket(p.panel, p.ink))
+            .child(
+                row()
+                    .gap_2()
+                    .flex_none()
+                    .px_1()
+                    .child(
+                        label(format!("起草{}", self.collection.tab.label()), 16., p.ink)
+                            .font_weight(FontWeight::BLACK),
+                    )
+                    .child(div().h(px(3.)).flex_1().bg(p.ok))
+                    .child(glyph("feather", 17., p.ok)),
+            )
+            .child(
+                col()
+                    .id("compose-area")
+                    .flex_none()
+                    .max_h(px(max_height))
+                    .overflow_y_scroll()
+                    .child(self.compose_bar(window, cx)),
+            )
     }
 
     fn asset_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -883,86 +1109,155 @@ impl Desktop {
             .min_h_0()
             .overflow_y_scroll()
             .gap_1();
-        for item in &items {
+        for (index, item) in items.iter().enumerate() {
             let id = item.id.to_owned();
             let active = selected.is_some_and(|s| s.id == id);
             let title = item.name.clone();
+            let ticket = p.experimental && active;
+            let title_color = if ticket {
+                rgb(ink::BLACK).into()
+            } else {
+                p.ink
+            };
             list = list.child(
-                menu_option(action_row(format!("asset-{id}")), p)
-                    .bg(row_selection(p, active))
-                    .py_2()
-                    .aria_label(item.name.clone())
-                    .tooltip(move |w, c| {
-                        gpui_component::tooltip::Tooltip::new(title.clone()).build(w, c)
-                    })
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                label(item.name.to_owned(), BODY, p.ink)
-                                    .flex_none()
-                                    .truncate(),
-                            )
-                            .child(
-                                label(
-                                    item.summary.lines().next().unwrap_or_default().to_owned(),
-                                    CAPTION,
-                                    p.muted,
-                                )
+                ticket_option(
+                    action_row(format!("asset-{id}")).when(p.experimental && !active, |s| {
+                        s.relative().child(ink::ticket(p.panel, p.panel))
+                    }),
+                    p,
+                    active,
+                    p.ink,
+                    p.accent_fill,
+                )
+                .bg(row_selection(p, active && !p.experimental))
+                .when(p.experimental, |s| {
+                    s.relative()
+                        .rounded(px(0.))
+                        .px(px(14.))
+                        .gap_2()
+                        .aria_selected(active)
+                        .when(active, |s| s.child(glyph("chevron-right", 17., p.panel)))
+                        .when_some(poster::face(&c.shelf, tab, item.id), |s, face| {
+                            s.child(avatar(face, if active { 44. } else { 35. }))
+                        })
+                })
+                .py_2()
+                .aria_label(item.name.clone())
+                .tooltip(move |w, c| {
+                    gpui_component::tooltip::Tooltip::new(title.clone()).build(w, c)
+                })
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            label(item.name.to_owned(), BODY, title_color)
+                                .when(p.experimental, |s| s.font_weight(FontWeight::BOLD))
+                                .flex_none()
                                 .truncate(),
-                            ),
+                        )
+                        .child(
+                            label(
+                                item.summary.lines().next().unwrap_or_default().to_owned(),
+                                CAPTION,
+                                if ticket { title_color } else { p.muted },
+                            )
+                            .truncate(),
+                        ),
+                )
+                .when(p.experimental, |s| {
+                    s.child(
+                        label(
+                            format!("{:02}", index + 1),
+                            19.,
+                            if active { p.panel } else { p.ok },
+                        )
+                        .font_weight(FontWeight::BLACK)
+                        .italic()
+                        .flex_none(),
                     )
-                    .on_click(
-                        cx.listener(move |this, _, w, cx| this.select_asset(id.clone(), w, cx)),
-                    ),
+                })
+                .on_click(cx.listener(move |this, _, w, cx| this.select_asset(id.clone(), w, cx))),
             );
         }
-        let left = col()
-            .w(px((self.content_width(window) * 0.29).clamp(160., 270.)))
+        let mut left = col()
+            .w(px(if p.experimental {
+                (self.content_width(window) * 0.405).clamp(290., 560.)
+            } else {
+                (self.content_width(window) * 0.29).clamp(160., 270.)
+            }))
+            .when(p.experimental, |s| s.pl_3())
             .h_full()
             .flex_none()
             .gap_2()
+            .when(p.experimental, |s| {
+                s.child(
+                    row()
+                        .relative()
+                        .flex_none()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .child(ink::ticket(p.panel, p.ink))
+                        .child(label(tab.label(), 16., p.ink).font_weight(FontWeight::BLACK))
+                        .child(
+                            label(format!("{:02}", items.len()), 18., p.ok)
+                                .italic()
+                                .font_weight(FontWeight::BLACK),
+                        )
+                        .child(div().flex_1().h(px(2.)).bg(p.line)),
+                )
+            })
             .child(search_field(&search, "搜索协作库", p))
             .child(list);
         let right = if let Some(item) = selected {
-            self.asset_details(item, cx)
+            self.asset_details(item, window, cx)
         } else {
-            col()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(label(
-                    if query.is_empty() {
-                        format!("还没有{}", tab.label())
-                    } else {
-                        "没有匹配的条目".into()
-                    },
-                    BODY,
-                    p.ink,
-                ))
-                .child(label(
-                    if !query.is_empty() {
-                        "试试其他名称或清空搜索。"
-                    } else {
-                        match tab {
-                            Tab::Roles => "从工作说明开始，保存后即可用于聊天。",
-                            Tab::Tools => "选择实际工具，为角色写下使用指引。",
-                            Tab::Hooks => "为输入框指定处理角色，或定义工作流规则。",
-                            Tab::Teams => "组合已有角色，也可以用一句话起草新成员。",
-                            _ => unreachable!(),
-                        }
-                    },
-                    BODY,
-                    p.muted,
-                ))
-                .into_any_element()
+            let title = if query.is_empty() {
+                format!("还没有{}", tab.label())
+            } else {
+                "没有匹配的条目".into()
+            };
+            let hint = if !query.is_empty() {
+                "试试其他名称或清空搜索。"
+            } else {
+                match tab {
+                    Tab::Roles => "从工作说明开始，保存后即可用于聊天。",
+                    Tab::Tools => "选择实际工具，为角色写下使用指引。",
+                    Tab::Hooks => "为输入框指定处理角色，或定义工作流规则。",
+                    Tab::Teams => "组合已有角色，也可以用一句话起草新成员。",
+                    _ => unreachable!(),
+                }
+            };
+            let empty = col().flex_1().min_w_0().items_center();
+            if p.experimental && query.is_empty() {
+                let compact =
+                    self.content_height(window) < 676. || self.content_width(window) < 950.;
+                empty
+                    .id("empty-shelf")
+                    .h_full()
+                    .overflow_y_scroll()
+                    .child(div().flex_1())
+                    .child(poster::empty_cover(tab, compact, p))
+                    .child(library_empty(title, hint, compact, p))
+                    .child(div().flex_1().flex_grow(2.))
+                    .into_any_element()
+            } else {
+                empty
+                    .when(p.experimental, |s| s.bg(p.panel).p_3())
+                    .justify_center()
+                    .gap_2()
+                    .child(label(title, BODY, p.ink))
+                    .child(label(hint, BODY, p.muted))
+                    .into_any_element()
+            }
         };
         // Sharing and deletion must refer to the detail currently visible after filtering.
         self.collection.selected = selected.map(|item| item.id.to_owned());
+        if p.experimental && tab != Tab::Tools {
+            left = left.child(self.library_generator(window, cx));
+        }
         row()
             .items_start()
             .flex_1()
@@ -974,11 +1269,13 @@ impl Desktop {
                 14.
             }))
             .child(left)
-            .child(div().flex_none().w(px(1.)).h_full().bg(p.line))
+            .when(!p.experimental, |s| {
+                s.child(div().flex_none().w(px(1.)).h_full().bg(p.line))
+            })
             .child(right)
     }
 
-    fn asset_details(&self, item: &Item<'_>, cx: &Context<Self>) -> AnyElement {
+    fn asset_details(&self, item: &Item<'_>, window: &Window, cx: &Context<Self>) -> AnyElement {
         let p = self.palette;
         let c = &self.collection;
         let tab = c.tab;
@@ -991,7 +1288,18 @@ impl Desktop {
             .overflow_y_scroll()
             .gap_3()
             .pr_2()
-            .pb_4();
+            .pb_4()
+            .when(p.experimental, |s| {
+                let height = (self.content_height(window) * 0.39).clamp(168., 340.);
+                s.bg(p.panel)
+                    .px_3()
+                    .border_l_2()
+                    .border_color(p.ink)
+                    .when(!c.deleting, |s| {
+                        s.child(poster::asset_cover(item, c, height, p))
+                    })
+                    .when(c.deleting, |s| s.pt_2())
+            });
         let edit = id.clone();
         let duplicate = id.clone();
         content = content.child(
@@ -999,22 +1307,36 @@ impl Desktop {
                 .flex_none()
                 .flex_wrap()
                 .gap_2()
+                .when(p.experimental, |s| {
+                    s.bg(p.panel).pb_2().border_b_2().border_color(p.ink)
+                })
                 .child(
                     heading(item.name.to_owned(), p)
+                        .when(p.experimental, |s| {
+                            s.text_size(px(26.)).line_height(px(32.)).italic().px_1()
+                        })
                         .min_w(px(90.))
                         .flex_1()
                         .truncate(),
                 )
-                .child(button("asset-edit", "编辑", p, false).on_click(cx.listener(
-                    move |this, _, w, cx| {
-                        this.edit_asset(tab, Some(edit.clone()), w, cx);
-                    },
-                )))
+                .child(
+                    button("asset-edit", "编辑", p, p.experimental).on_click(cx.listener(
+                        move |this, _, w, cx| {
+                            this.edit_asset(tab, Some(edit.clone()), w, cx);
+                        },
+                    )),
+                )
                 .child(button("asset-copy", "复制", p, false).on_click(cx.listener(
                     move |this, _, w, cx| this.duplicate_asset(tab, duplicate.clone(), w, cx),
                 )))
                 .child(
                     icon_button("asset-remove", "trash-2", p)
+                        .when(p.experimental, |s| {
+                            s.bg(p.selected)
+                                .rounded(px(0.))
+                                .border_b_2()
+                                .border_color(p.accent)
+                        })
                         .aria_label(format!("删除{}", item.name))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.select_asset(id.clone(), w, cx);
@@ -1036,7 +1358,24 @@ impl Desktop {
                         .flex_none()
                         .flex_wrap()
                         .gap_2()
-                        .child(label(message, BODY, p.danger).flex_1().min_w_0())
+                        .when(p.experimental, |s| {
+                            let title = if refs.is_empty() {
+                                "删除确认"
+                            } else {
+                                "引用中，无法删除"
+                            };
+                            s.bg(p.soft)
+                                .p_3()
+                                .border_l_4()
+                                .border_color(p.accent_fill)
+                                .child(row().w_full().child(ink::chapter(title, p)))
+                        })
+                        .child(
+                            label(message, BODY, p.danger)
+                                .flex_1()
+                                .min_w_0()
+                                .when(p.experimental, |s| s.w_full().flex_none().text_color(p.ink)),
+                        )
                         .child(button("asset-keep", "取消", p, false).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.collection.deleting = false;
@@ -1045,8 +1384,8 @@ impl Desktop {
                         )))
                         .when(refs.is_empty(), |r| {
                             r.child(
-                                button("asset-delete", "确认删除", p, false)
-                                    .text_color(p.danger)
+                                button("asset-delete", "确认删除", p, p.experimental)
+                                    .when(!p.experimental, |s| s.text_color(p.danger))
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         this.delete_asset(&id, w, cx)
                                     })),
@@ -1062,7 +1401,9 @@ impl Desktop {
             );
         }
         let mut details = c.details(item);
-        if !refs.is_empty() {
+        if !refs.is_empty()
+            && !(p.experimental && c.deleting && c.selected.as_deref() == Some(item.id))
+        {
             details.push(("使用位置", refs.join("、")));
         }
         for (title, text) in details {
@@ -1073,10 +1414,37 @@ impl Desktop {
                         .min_w_0()
                         .flex_none()
                         .gap_1()
-                        .child(label(title, CAPTION, p.muted).flex_none())
-                        .child(label(text, BODY, p.ink).w_full().min_w_0().flex_none()),
+                        .child(if p.experimental {
+                            row()
+                                .flex_none()
+                                .gap_2()
+                                .child(
+                                    row()
+                                        .relative()
+                                        .px_3()
+                                        .py_1()
+                                        .child(ink::ticket(p.ink, p.accent_fill))
+                                        .child(
+                                            label(title, BODY, p.panel)
+                                                .font_weight(FontWeight::BLACK),
+                                        ),
+                                )
+                                .child(div().flex_1().h(px(2.)).bg(p.line))
+                        } else {
+                            label(title, CAPTION, p.muted).flex_none()
+                        })
+                        .child(
+                            label(text, BODY, p.ink)
+                                .w_full()
+                                .min_w_0()
+                                .flex_none()
+                                .when(p.experimental, |s| s.pl_2().py_1()),
+                        ),
                 );
             }
+        }
+        if tab == Tab::Teams {
+            content = content.child(team_roster(&c.shelf, item.members, p));
         }
         content.into_any_element()
     }

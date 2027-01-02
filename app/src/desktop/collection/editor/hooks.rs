@@ -30,7 +30,113 @@ fn stack() -> Div {
     col().min_w_0().flex_none().gap(px(8.))
 }
 fn title(text: &str, p: Palette) -> Div {
-    label(text.to_owned(), BODY, p.ink).font_weight(FontWeight::MEDIUM)
+    if !p.experimental {
+        return label(text.to_owned(), BODY, p.ink).font_weight(FontWeight::MEDIUM);
+    }
+    super::section(text.to_owned(), p).mt_1()
+}
+
+// Keep the route tied to the draft, including incomplete recipients.
+fn route(shelf: &Shelf, current: &HookAction, p: Palette) -> Div {
+    let role_name = |id: &str| {
+        shelf
+            .roles
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.label_in(shelf))
+            .unwrap_or_else(|| "待选角色".into())
+    };
+    let (source, action, result) = match current {
+        HookAction::Composer { role, note, .. } => (
+            "选区或草稿".to_owned(),
+            role_name(role),
+            if *note {
+                "仅旁注"
+            } else {
+                "预览后替换"
+            }
+            .to_owned(),
+        ),
+        HookAction::Workflow { event, rule } => {
+            let when = Event::ALL
+                .into_iter()
+                .find(|stage| stage.name() == event)
+                .map(crate::desktop::rules::event_name)
+                .unwrap_or(event);
+            let source = match rule["tool"].as_str() {
+                Some(tool) => format!("{when} · {}", rules::tool_label(tool)),
+                None => when.to_owned(),
+            };
+            let (action, result) = match rule["handler"].as_str().unwrap_or_default() {
+                rules::SEND => (
+                    "会话消息".into(),
+                    role_name(rule["recipient"].as_str().unwrap_or_default()),
+                ),
+                handler => {
+                    let action = if handler == rules::LOCAL {
+                        "本地通知".into()
+                    } else {
+                        handler
+                            .strip_prefix("agent:")
+                            .map_or_else(|| handler.to_owned(), role_name)
+                    };
+                    let mode = if rule["async"] == true {
+                        "异步执行"
+                    } else {
+                        "同步执行"
+                    };
+                    (action, mode.into())
+                }
+            };
+            (source, action, result)
+        }
+    };
+    let step = |title, text: String, highlight: bool| {
+        let fill = if highlight { p.ok } else { p.ink };
+        col()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .px_5()
+            .py_2()
+            .justify_center()
+            .child(ink::print(move |w, o, x, y| {
+                ink::polygon(
+                    w,
+                    o,
+                    fill,
+                    &[
+                        (0., 1.),
+                        (x - 15., 0.),
+                        (x, y * 0.45),
+                        (x - 16., y - 2.),
+                        (0., y),
+                        (13., y * 0.5),
+                    ],
+                );
+            }))
+            .child(label(title, CAPTION, p.panel).font_weight(FontWeight::BOLD))
+            .child(
+                label(text, 16., p.panel)
+                    .font_weight(FontWeight::BLACK)
+                    .min_w_0(),
+            )
+    };
+    row()
+        .items_stretch()
+        .min_w_0()
+        .flex_none()
+        .child(step("触发", source, false))
+        .child(step("处理", action, true))
+        .child(step(
+            match current {
+                HookAction::Composer { .. } => "输出",
+                HookAction::Workflow { rule, .. } if rule["handler"] == rules::SEND => "接收角色",
+                HookAction::Workflow { .. } => "执行",
+            },
+            result,
+            false,
+        ))
 }
 
 impl Desktop {
@@ -43,7 +149,13 @@ impl Desktop {
         change: impl Fn(&mut Self, &str) + 'static,
     ) -> Stateful<Div> {
         let p = self.palette;
-        menu_option(action_row(format!("hook-{key}")), p)
+        let control = action_row(format!("hook-{key}")).when(p.experimental, |s| {
+            s.relative().child(ink::ticket(
+                if active { p.ok } else { p.control },
+                if active { p.ink } else { p.line },
+            ))
+        });
+        menu_option(control, p)
             .aria_label(text.to_owned())
             .aria_selected(active)
             .w_auto()
@@ -51,8 +163,29 @@ impl Desktop {
             .min_h(px(29.))
             .px(px(9.))
             .py(px(4.))
-            .bg(if active { p.soft } else { p.well })
-            .child(label(text.to_owned(), BODY, if active { p.accent } else { p.ink }).min_w_0())
+            .when(!p.experimental, |s| {
+                s.bg(if active { p.soft } else { p.well })
+            })
+            .when(p.experimental, |s| {
+                s.min_h(px(34.)).px(px(13.)).gap_1().when(active, |s| {
+                    s.child(label("✓", BODY, p.panel).font_weight(FontWeight::BLACK))
+                })
+            })
+            .child(
+                label(
+                    text.to_owned(),
+                    BODY,
+                    if active && p.experimental {
+                        p.panel
+                    } else if active {
+                        p.accent
+                    } else {
+                        p.ink
+                    },
+                )
+                .min_w_0()
+                .when(p.experimental, |s| s.font_weight(FontWeight::BOLD)),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(id) = this.collection.selected.clone() {
                     change(this, &id);
@@ -70,7 +203,11 @@ impl Desktop {
         let p = self.palette;
         let current = action(&mut self.collection.working, id).clone();
         let composer = matches!(current, HookAction::Composer { .. });
-        let mut locations = options();
+        let mut locations =
+            options().when(p.experimental, |s| s.child(ink::chapter("使用位置", p)));
+        let preview = p
+            .experimental
+            .then(|| route(&self.collection.working, &current, p));
         let bound = self
             .collection
             .working
@@ -121,7 +258,7 @@ impl Desktop {
                 let mut picker = options();
                 for r in &self.collection.working.roles {
                     let rid = r.id.clone();
-                    picker = picker.child(self.hook_choice(
+                    let choice = self.hook_choice(
                         &format!("role-{rid}"),
                         &r.label_in(&self.collection.working),
                         rid == role,
@@ -133,7 +270,10 @@ impl Desktop {
                                 role.clone_from(&rid)
                             }
                         },
-                    ));
+                    );
+                    picker = picker.child(choice.when(p.experimental && r.id != role, |s| {
+                        s.child(super::super::library_avatar(&r.id, 28.))
+                    }));
                 }
                 let mut content = stack()
                     .child(title("处理角色", p))
@@ -222,6 +362,7 @@ impl Desktop {
                 content = content
                     .child(title("处理要求", p))
                     .child(instructions)
+                    .when(p.experimental, |s| s.child(title("输出方式", p)))
                     .child(result)
                     .child(title("快捷键 · ⌥⌘ + 字母", p))
                     .child(key);
@@ -266,8 +407,9 @@ impl Desktop {
             }
         };
         stack()
-            .child(title("使用位置", p))
+            .when(!p.experimental, |s| s.child(title("使用位置", p)))
             .child(locations)
+            .children(preview)
             .when(bound, |view| {
                 view.child(label(
                     "如需改为输入框动作，请先在角色页解除绑定。",

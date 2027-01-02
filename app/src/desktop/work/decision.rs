@@ -12,6 +12,7 @@ impl Desktop {
         let Some(form) = self.model.form.as_ref() else {
             return col()
                 .size_full()
+                .when(p.experimental, |s| s.child(work_stage("REPLY").h(px(130.))))
                 .child(empty(
                     "circle-check",
                     "没有待答问题",
@@ -70,7 +71,14 @@ impl Desktop {
             ));
         let mut requests = inspector("requests", p)
             .gap(px(6.))
-            .child(section(format!("待答请求 · {}", form.requests.len()), p).mb_2());
+            .when(p.experimental, |s| {
+                s.bg(p.panel).border_l(px(3.)).border_color(p.accent_fill)
+            })
+            .child(if p.experimental {
+                work_ticket(format!("待答请求 · {}", form.requests.len()), 18., p.ink, p)
+            } else {
+                section(format!("待答请求 · {}", form.requests.len()), p).mb_2()
+            });
         for (i, draft) in form.requests.iter().enumerate() {
             let id = draft.decision.id.clone();
             let title = draft
@@ -85,7 +93,11 @@ impl Desktop {
                     .aria_label(format!("{title} · {id}"))
                     .aria_selected(i == form.request)
                     .when(i == form.request, |item| {
-                        item.child(motion::SelectionMark(p.accent))
+                        if p.experimental {
+                            item.relative().child(ink::ticket(p.panel, p.accent_fill))
+                        } else {
+                            item.child(motion::SelectionMark(p.accent))
+                        }
                     })
                     .tooltip(move |w, c| Tooltip::new(id.clone()).build(w, c))
                     .child(
@@ -94,7 +106,11 @@ impl Desktop {
                             .flex_1()
                             .gap_1()
                             .child(section(title, p))
-                            .child(label(short_id, 11., p.muted)),
+                            .child(label(
+                                short_id,
+                                11.,
+                                if p.experimental { p.ok } else { p.muted },
+                            )),
                     )
                     .child(glyph("chevron-right", 14., p.faint))
                     .on_click(Desktop::on_click(cx, Action::Request(i))),
@@ -114,11 +130,39 @@ impl Desktop {
                 requests,
             );
         }
-        let mut questions = scroll(format!("answers-{}", decision.id)).pt(px(8.));
+        let mut questions =
+            scroll(format!("answers-{}", decision.id))
+                .pt(px(8.))
+                .when(p.experimental, |s| {
+                    let compact = self.content_height(window) < 676.;
+                    s.child(
+                        work_stage("REPLY")
+                            .items_start()
+                            .pt(px(if compact { 42. } else { 72. }))
+                            .px_3()
+                            .pb_3()
+                            .child(work_ticket(
+                                format!(
+                                    "待答请求  {:02} / {:02}",
+                                    form.request + 1,
+                                    form.requests.len()
+                                ),
+                                if compact { 18. } else { 24. },
+                                p.ink,
+                                p,
+                            )),
+                    )
+                });
         for (q, question) in decision.questions.iter().enumerate() {
             let mut item = col()
                 .gap(px(6.))
                 .flex_shrink_0()
+                .when(p.experimental, |s| {
+                    s.bg(p.panel)
+                        .p_3()
+                        .border_l(px(4.))
+                        .border_color(p.accent_fill)
+                })
                 .child(
                     row()
                         .gap_2()
@@ -130,7 +174,12 @@ impl Desktop {
                             )
                             .flex_none(),
                         )
-                        .child(section(question.header.clone(), p).flex_1().min_w_0())
+                        .child(
+                            section(question.header.clone(), p)
+                                .flex_1()
+                                .min_w_0()
+                                .when(p.experimental, |d| d.text_color(p.accent)),
+                        )
                         .child(label(
                             if question.multiple {
                                 "多选"
@@ -144,6 +193,11 @@ impl Desktop {
                 .child(
                     label(question.text.clone(), 16., p.ink)
                         .font_weight(FontWeight::MEDIUM)
+                        .when(p.experimental, |s| {
+                            s.font_weight(FontWeight::BLACK)
+                                .text_size(rems(19. / BODY))
+                                .line_height(rems(27. / BODY))
+                        })
                         .mb_1(),
                 );
             for (i, option) in question.options.iter().enumerate() {
@@ -158,15 +212,49 @@ impl Desktop {
                     choice(format!("option-{q}-{i}"), checked, p)
                         .aria_selected(checked)
                         .items_start()
-                        .child(glyph(icon, 17., if checked { p.accent } else { p.faint }))
+                        .when(checked && p.experimental, |s| {
+                            s.relative().child(ink::ticket(p.ink, p.accent_fill))
+                        })
+                        .child(glyph(
+                            icon,
+                            17.,
+                            if checked && p.experimental {
+                                p.panel
+                            } else if checked {
+                                p.accent
+                            } else {
+                                p.faint
+                            },
+                        ))
                         .child(
                             col()
                                 .gap_1()
                                 .flex_1()
                                 .min_w_0()
-                                .child(label(option.clone(), BODY, p.ink))
+                                .child(
+                                    label(
+                                        option.clone(),
+                                        BODY,
+                                        if checked && p.experimental {
+                                            p.panel
+                                        } else {
+                                            p.ink
+                                        },
+                                    )
+                                    .when(checked && p.experimental, |s| {
+                                        s.font_weight(FontWeight::BLACK)
+                                    }),
+                                )
                                 .when_some(question.description(option), |d, desc| {
-                                    d.child(label(desc.to_owned(), CAPTION, p.muted))
+                                    d.child(label(
+                                        desc.to_owned(),
+                                        CAPTION,
+                                        if checked && p.experimental {
+                                            p.panel
+                                        } else {
+                                            p.muted
+                                        },
+                                    ))
                                 }),
                         )
                         .on_click(Desktop::on_click(cx, Action::Toggle(q, i))),
@@ -184,29 +272,36 @@ impl Desktop {
             }
             questions = questions.when(q > 0, |s| s.child(separator(p))).child(item);
         }
-        let main = col().flex_1().min_h_0().child(questions).child(
-            footer(p)
-                .child(
-                    label(
-                        "仅提交本次请求中已回答的问题，留空的问题将继续等待。",
-                        12.,
-                        p.muted,
+        let main = col()
+            .flex_1()
+            .min_h_0()
+            .when(p.experimental, |s| {
+                s.relative().child(ink::stage("", false))
+            })
+            .child(questions)
+            .child(
+                footer(p)
+                    .child(
+                        label(
+                            "仅提交本次请求中已回答的问题，留空的问题将继续等待。",
+                            12.,
+                            p.muted,
+                        )
+                        .flex_1()
+                        .min_w_0(),
                     )
-                    .flex_1()
-                    .min_w_0(),
-                )
-                .child(self.work_control(
-                    "submit-answers",
-                    if chat {
-                        "提交并继续对话"
-                    } else {
-                        "提交回答"
-                    },
-                    true,
-                    self.model.decision_ready().then_some(Action::Submit),
-                    cx,
-                )),
-        );
+                    .child(self.work_control(
+                        "submit-answers",
+                        if chat {
+                            "提交并继续对话"
+                        } else {
+                            "提交回答"
+                        },
+                        true,
+                        self.model.decision_ready().then_some(Action::Submit),
+                        cx,
+                    )),
+            );
         layout(
             header,
             motion::enter(

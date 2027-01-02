@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::input::standalone;
 use crate::desktop::live::{caption, compact_id};
 use gpui_component::input::{Textarea, TextareaState};
 use orbita_app::chat::TurnWork;
@@ -215,12 +216,20 @@ impl Desktop {
         } else {
             title.into()
         };
+        let activity =
+            p.experimental && matches!(part, Disclosure::Work(_) | Disclosure::Tool(_, _));
         let button = menu_option(action_row(format!("chat-{thread}-{part:?}")), p)
             .aria_expanded(open)
             .aria_label(title.clone())
             .gap_1()
             .px_1()
-            .when(open, |item| item.bg(p.selected))
+            .when(open, |item| {
+                item.bg(if activity {
+                    rgb(0x10383b).into()
+                } else {
+                    p.selected
+                })
+            })
             .child(glyph(
                 if open {
                     "chevron-down"
@@ -232,6 +241,9 @@ impl Desktop {
             ))
             .child(
                 label(title, BODY, if open { p.ink } else { p.muted })
+                    .when(activity, |s| {
+                        s.text_color(rgb(MINT)).font_weight(FontWeight::BOLD)
+                    })
                     .flex_1()
                     .min_w_0()
                     .truncate(),
@@ -258,7 +270,13 @@ impl Desktop {
             summary.push_str(&format!(" · {} 次工具调用", work.tools.len()));
         }
         let (open, toggle) = self.disclosure(id, Disclosure::Work(i), summary, cx);
-        let block = col().min_w_0().flex_none().child(toggle);
+        let block = col()
+            .min_w_0()
+            .flex_none()
+            .when(p.experimental, |b| {
+                b.border_l_4().border_color(rgb(MINT)).bg(p.panel)
+            })
+            .child(toggle);
         if !open {
             return block;
         }
@@ -268,7 +286,8 @@ impl Desktop {
             .ml_2()
             .pl_3()
             .border_l_1()
-            .border_color(p.accent.opacity(0.35));
+            .border_color(p.accent.opacity(0.35))
+            .when(p.experimental, |b| b.border_color(rgb(0x317a79)));
         if !work.progress.is_empty() {
             detail = detail.child(label(work.progress.clone(), BODY, p.muted).flex_none());
         }
@@ -382,6 +401,11 @@ impl Desktop {
                 false,
                 enabled,
             )
+            .when(p.experimental && enabled, |b| {
+                b.bg(p.panel)
+                    .text_color(rgb(MINT))
+                    .font_weight(FontWeight::BOLD)
+            })
             .when(enabled, |b| {
                 b.on_click(cx.listener(move |this, _, w, cx| {
                     let range = if let Some(editor) = &editor {
@@ -449,7 +473,10 @@ impl Desktop {
                     .w_full()
                     .truncate(),
                 )
-                .child(Textarea::new(state).readonly(true).w_full().min_w_0())
+                .child(standalone(
+                    Textarea::new(state).readonly(true).w_full().min_w_0(),
+                    p,
+                ))
             })
             .child(
                 row()
@@ -589,24 +616,43 @@ impl Desktop {
             };
             let (open, preview) =
                 self.disclosure(&thread.id, Disclosure::Incoming(i), caption(&text, 128), cx);
-            let link = menu_option(action_row(format!("origin-{i}")), p)
-                .w_auto()
-                .flex_1()
-                .gap_2()
-                .child(glyph(
-                    if msg.author == "workflow" {
-                        "workflow"
-                    } else {
-                        "messages-square"
-                    },
-                    15.,
-                    p.accent,
-                ))
-                .child(label(title, BODY, p.accent).min_w_0().truncate())
-                .child(glyph("chevron-right", 14., p.accent))
-                .when_some(receipt, |link, detail| {
-                    link.tooltip(move |w, c| Tooltip::new(detail.clone()).build(w, c))
-                });
+            // Replies retain their recorded sender but no avatar snapshot.
+            // The current team can reuse both the role ID and display name.
+            let accent = if p.experimental { p.ink } else { p.accent };
+            let link = menu_option(
+                action_row(format!("origin-{i}")).when(p.experimental, |r| {
+                    r.relative()
+                        .child(team::cut_panel(p.accent_fill, p.ink, 28.))
+                }),
+                p,
+            )
+            .w_auto()
+            .flex_1()
+            .gap_2()
+            .when(p.experimental, |r| r.pr(px(34.)).min_h(px(56.)))
+            .child(glyph(
+                if msg.author == "workflow" {
+                    "workflow"
+                } else {
+                    "messages-square"
+                },
+                if p.experimental { 24. } else { 15. },
+                accent,
+            ))
+            .child(
+                label(title, BODY, accent)
+                    .when(p.experimental, |s| {
+                        s.text_size(rems(18. / BODY))
+                            .line_height(rems(24. / BODY))
+                            .font_weight(FontWeight::BLACK)
+                    })
+                    .min_w_0()
+                    .truncate(),
+            )
+            .child(glyph("chevron-right", 14., accent))
+            .when_some(receipt, |link, detail| {
+                link.tooltip(move |w, c| Tooltip::new(detail.clone()).build(w, c))
+            });
             let link = if self.model.busy().is_none() {
                 link.on_click(cx.listener(move |this, _, window, cx| {
                     if matches!(action, Action::Conversation(_)) {
@@ -623,6 +669,9 @@ impl Desktop {
                 .rounded(px(12.))
                 .border_1()
                 .border_color(p.line)
+                .when(p.experimental, |b| {
+                    b.rounded_none().border_0().bg(p.panel).gap_2()
+                })
                 .p_2()
                 .child(row().child(link).child(copy))
                 .when(!direct, |block| block.child(preview))
@@ -653,8 +702,36 @@ impl Desktop {
         };
         let heading = row()
             .gap_2()
-            .when(user, |h| h.child(glyph(icon, 15., color)))
-            .when(!user, |h| {
+            .when(p.experimental, |h| {
+                let (fill, shadow, foreground) = if user {
+                    (p.ink, p.panel, p.panel)
+                } else {
+                    (rgb(SCARLET).into(), p.ink, p.on_accent)
+                };
+                h.child(
+                    row()
+                        .relative()
+                        .gap_1()
+                        .px_3()
+                        .min_h(px(42.))
+                        .py_1()
+                        .pr_5()
+                        .min_w_0()
+                        .child(team::cut_panel(fill, shadow, 16.))
+                        .child(glyph(icon, 19., foreground))
+                        .child(
+                            label(author.to_owned(), if user { 16. } else { 19. }, foreground)
+                                .italic()
+                                .font_weight(FontWeight::BLACK)
+                                .min_w_0()
+                                .truncate(),
+                        ),
+                )
+            })
+            .when(!p.experimental && user, |h| {
+                h.child(glyph(icon, 15., color))
+            })
+            .when(!p.experimental && !user, |h| {
                 h.child(author_icon(
                     icon,
                     if msg.author == "interrupted" {
@@ -665,7 +742,9 @@ impl Desktop {
                     p.soft,
                 ))
             })
-            .child(label(author.to_owned(), BODY, color).font_weight(FontWeight::SEMIBOLD))
+            .when(!p.experimental, |h| {
+                h.child(label(author.to_owned(), BODY, color).font_weight(FontWeight::SEMIBOLD))
+            })
             .when_some(msg.from.as_deref(), |row, id| {
                 row.child(label(format!("#{}", compact_id(id)), CAPTION, p.muted))
             })
@@ -694,6 +773,33 @@ impl Desktop {
                     .bg(p.soft)
                     .px_4()
                     .py_2()
+                    .when(p.experimental, |b| {
+                        b.relative()
+                            .rounded_none()
+                            .bg(transparent_black())
+                            .pl(px(32.))
+                            .pb_4()
+                            .gap_1()
+                            .child(ink::print(|w, o, x, y| {
+                                for (offset, color) in
+                                    [(7., SCARLET), (3., ink::PAPER), (0., 0x211e24)]
+                                {
+                                    ink::polygon(
+                                        w,
+                                        o + point(px(-offset), px(offset)),
+                                        rgb(color).into(),
+                                        &[
+                                            (26., 6.),
+                                            (x, 0.),
+                                            (x - 5., y - 12.),
+                                            (10., y - 8.),
+                                            (20., y * 0.45),
+                                            (7., y * 0.55),
+                                        ],
+                                    );
+                                }
+                            }))
+                    })
                     .child(heading)
                     .when_some(quote, |b, (source, _)| {
                         b.child(label(source, CAPTION, p.muted).min_w_0().truncate())
@@ -716,6 +822,24 @@ impl Desktop {
                     .child(transcript_text(text, p)),
             );
         }
-        body.child(heading).child(transcript_text(text, p))
+        let answer = transcript_text(text, p).when(p.experimental, |paper| {
+            col()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .pl_4()
+                .pr(px(42.))
+                .py_4()
+                .child(team::cut_panel(rgb(ink::PAPER).into(), p.accent_fill, 34.))
+                .child(
+                    paper
+                        .text_color(rgb(ink::BLACK))
+                        .font_weight(FontWeight::MEDIUM),
+                )
+        });
+        body.when(p.experimental, |b| b.gap_2())
+            .child(heading)
+            .child(answer)
     }
 }

@@ -49,6 +49,12 @@ impl Render for BackgroundPrompt {
             .child(
                 ui::label(self.message.clone(), 17., p.ink)
                     .font_weight(FontWeight::SEMIBOLD)
+                    .when(p.experimental, |s| {
+                        s.font_weight(FontWeight::BLACK)
+                            .relative()
+                            .pb(px(12.))
+                            .child(ui::ink::rule())
+                    })
                     .flex_none(),
             )
             .children(self.detail.clone().map(|detail| {
@@ -124,18 +130,18 @@ impl Desktop {
         } else {
             "全部停止"
         };
-        let square =
-            div()
-                .size(px(11.))
-                .rounded(px(2.))
-                .bg(if enabled { p.danger } else { p.disabled });
+        let square = div()
+            .size(px(11.))
+            .rounded(px(if p.experimental { 0. } else { 2. }))
+            .bg(if enabled { p.danger } else { p.disabled });
         let button = if enabled {
             ui::menu_option(ui::action_row("live-stop-workflow"), p)
         } else {
             ui::action_row("live-stop-workflow").role(Role::Button)
         }
         .size(px(30.))
-        .rounded(px(9.))
+        .rounded(px(if p.experimental { 2. } else { 9. }))
+        .when(p.experimental, |s| s.min_h_0().px_0())
         .border_1()
         .border_color(p.danger.opacity(0.32))
         .bg(p.danger.opacity(0.09))

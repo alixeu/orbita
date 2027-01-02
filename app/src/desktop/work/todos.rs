@@ -132,18 +132,44 @@ impl RenderOnce for TodoActions {
                     color,
                 ))
                 .when(focused, |r| r.bg(p.selected).rounded(px(6.)).p_1())
+                .when(p.experimental, |r| {
+                    r.rounded_none().flex_wrap().child(
+                        label(format!("{:02}", todo.index + 1), 16., p.ok)
+                            .italic()
+                            .font_weight(FontWeight::BLACK),
+                    )
+                })
                 .child(
-                    label(format!("{}. {}", todo.index + 1, todo.step), BODY, p.ink)
-                        .flex_1()
-                        .min_w_0(),
+                    label(
+                        if p.experimental {
+                            todo.step.to_string()
+                        } else {
+                            format!("{}. {}", todo.index + 1, todo.step)
+                        },
+                        BODY,
+                        p.ink,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .when(p.experimental, |s| s.min_w(px(112.))),
                 )
-                .child(label(status, CAPTION, color).flex_none())
+                .child(if p.experimental {
+                    work_ticket(status, CAPTION, color, p)
+                } else {
+                    label(status, CAPTION, color).flex_none()
+                })
                 .when_some(attempt, |r, id| {
                     r.child(label(format!("#{id}"), CAPTION, p.muted))
                 });
             let line = col()
                 .flex_none()
                 .gap_1()
+                .when(p.experimental, |s| {
+                    s.bg(p.panel)
+                        .p_2()
+                        .border_l(px(3.))
+                        .border_color(if focused { p.accent_fill } else { color })
+                })
                 .child(line)
                 .when(!details.is_empty(), |v| {
                     v.child(

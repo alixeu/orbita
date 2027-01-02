@@ -8,7 +8,8 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette;
-        let compact = self.content_height(window) < 676.;
+        let height = self.content_height(window);
+        let compact = height < 676. || (p.experimental && self.content_width(window) < 990.);
         let model = &self.model;
         let source = match &model.launch.source {
             Source::Todo { thread, step, .. } => format!("会话事项 · {step} · {thread}"),
@@ -42,7 +43,15 @@ impl Desktop {
                     },
                 )),
             )
-            .child(label(source, CAPTION, p.muted).min_w_0().truncate());
+            .child(label(source, CAPTION, p.muted).min_w_0().truncate())
+            .when(p.experimental && model.library.workflow.is_some(), |r| {
+                r.child(div().flex_1()).child(self.work_link(
+                    "launch-pick",
+                    "更换模板",
+                    Action::Go(Page::Pick),
+                    cx,
+                ))
+            });
         let checked = model.preflight_valid();
         let publish = model.launch.publish;
         let has_project = model.library.project().is_some();
@@ -53,6 +62,7 @@ impl Desktop {
                 col()
                     .flex_1()
                     .min_h_0()
+                    .when(p.experimental, |s| s.child(work_stage("BRIEF").h(px(130.))))
                     .child(empty(
                         "workflow",
                         "请选择工作流",
@@ -70,7 +80,11 @@ impl Desktop {
             );
         };
         let unsaved = model.studio.dirty() && model.studio.key() == model.library.active();
-        let mut side = inspector("launch-info", p).child(self.project_picker(cx));
+        let mut side = inspector("launch-info", p)
+            .when(p.experimental, |s| {
+                s.bg(p.panel).border_color(p.accent_fill).border_l(px(3.))
+            })
+            .child(self.project_picker(cx));
         if has_project {
             side = side.child(
                 col()
@@ -85,9 +99,16 @@ impl Desktop {
                     .child(self.work_link("configure", "创建 .loop.toml", Action::Configure, cx)),
             );
         }
-        side = side
-            .child(separator(p))
-            .child(section(format!("协作角色 · {}", flow.roles.len()), p));
+        side = side.child(separator(p)).child(if p.experimental {
+            row()
+                .flex_none()
+                .flex_wrap()
+                .child(ink::chapter("CREW", p))
+                .gap_2()
+                .child(section(format!("协作角色 · {}", flow.roles.len()), p))
+        } else {
+            section(format!("协作角色 · {}", flow.roles.len()), p)
+        });
         for role in &flow.roles {
             let tag = if role.id == flow.entry {
                 "入口"
@@ -96,6 +117,47 @@ impl Desktop {
             } else {
                 ""
             };
+            if p.experimental {
+                let face = model.library.face(&role.id);
+                let size = if crate::avatars::cast_bust(face).is_none() {
+                    46.
+                } else if compact {
+                    64.
+                } else {
+                    84.
+                };
+                side = side.child(
+                    row()
+                        .relative()
+                        .flex_none()
+                        .gap_1()
+                        .pr_2()
+                        .py_1()
+                        .child(ink::ticket(
+                            if role.id == flow.entry {
+                                p.accent_fill
+                            } else {
+                                p.card
+                            },
+                            p.ink,
+                        ))
+                        .child(crate::desktop::board::portrait(face, size))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .py_1()
+                                .child(work_ticket(role.name.clone(), 16., p.ink, p))
+                                .child(
+                                    label(format!("{tag} @{}", role.id), CAPTION, p.ok)
+                                        .bg(p.panel)
+                                        .px_1(),
+                                ),
+                        ),
+                );
+                continue;
+            }
             side = side.child(
                 row()
                     .gap_2()
@@ -114,23 +176,115 @@ impl Desktop {
         let mut form = scroll("launch-form")
             .pt(px(8.))
             .gap(px(if compact { 12. } else { SECTION_GAP }))
-            .child(
-                row()
-                    .gap_3()
-                    .flex_shrink_0()
-                    .child(
-                        col()
-                            .min_w_0()
-                            .flex_1()
-                            .child(heading(flow.name.clone(), p))
-                            .child(label(
-                                format!("已保存的工作流 · 入口 @{}", flow.entry),
-                                12.,
-                                p.muted,
-                            )),
-                    )
-                    .child(self.work_link("launch-pick", "更换模板", Action::Go(Page::Pick), cx)),
-            )
+            .when(p.experimental, |s| s.bg(p.panel.opacity(0.38)))
+            .when(p.experimental, |s| {
+                let size = if compact {
+                    150.
+                } else {
+                    (height * 0.36).clamp(230., 340.)
+                };
+                let face = model.library.face(&flow.entry);
+                let portrait =
+                    crate::desktop::board::cutout(face, size * 1.16, -size * 0.08, -size * 0.025);
+                let size = if portrait.is_some() {
+                    size
+                } else if compact {
+                    116.
+                } else {
+                    158.
+                };
+                s.child(
+                    col()
+                        .relative()
+                        .flex_none()
+                        .overflow_hidden()
+                        .child(ledger_art(p))
+                        .min_h(px(size))
+                        .pt_2()
+                        .pb_3()
+                        .pl_3()
+                        .pr(px(size))
+                        .justify_end()
+                        .child(div().absolute().right_0().bottom_0().child(
+                            if let Some(portrait) = portrait {
+                                div()
+                                    .relative()
+                                    .size(px(size))
+                                    .child(portrait)
+                                    .into_any_element()
+                            } else {
+                                col()
+                                    .relative()
+                                    .w(px(size))
+                                    .p_2()
+                                    .items_center()
+                                    .child(ink::ticket(p.panel, p.ink))
+                                    .child(avatar(face, if compact { 48. } else { 68. }))
+                                    .child(ledger_type(
+                                        "ENTRY",
+                                        if compact { 22. } else { 30. },
+                                        p.ok,
+                                    ))
+                                    .into_any_element()
+                            },
+                        ))
+                        .child(
+                            col()
+                                .flex_none()
+                                .items_start()
+                                .child(
+                                    ledger_type(
+                                        if checked { "READY" } else { "BRIEF" },
+                                        if compact { 32. } else { 52. },
+                                        p.ink,
+                                    )
+                                    .bg(p.panel)
+                                    .px_2(),
+                                )
+                                .child(work_ticket(
+                                    flow.name.clone(),
+                                    if compact { 24. } else { 32. },
+                                    if checked { p.ok } else { p.ink },
+                                    p,
+                                ))
+                                .child(
+                                    label(
+                                        format!("已保存的工作流 · 入口 @{}", flow.entry),
+                                        BODY,
+                                        p.ink,
+                                    )
+                                    .max_w_full()
+                                    .bg(p.panel)
+                                    .px_2()
+                                    .py_1(),
+                                ),
+                        ),
+                )
+            })
+            .when(!p.experimental, |s| {
+                s.child(
+                    row()
+                        .gap_3()
+                        .flex_shrink_0()
+                        .child(
+                            col()
+                                .min_w_0()
+                                .flex_1()
+                                .child(heading(flow.name.clone(), p))
+                                .child(label(
+                                    format!("已保存的工作流 · 入口 @{}", flow.entry),
+                                    12.,
+                                    p.muted,
+                                )),
+                        )
+                        .child(self.work_link(
+                            "launch-pick",
+                            "更换模板",
+                            Action::Go(Page::Pick),
+                            cx,
+                        )),
+                )
+            })
             .when(unsaved, |body| {
                 body.child(
                     label(
@@ -146,7 +300,13 @@ impl Desktop {
                     .flex_wrap()
                     .gap_2()
                     .flex_shrink_0()
-                    .child(section("本次简报", p).flex_grow(1.))
+                    .child(if p.experimental {
+                        row()
+                            .flex_grow(1.)
+                            .child(work_ticket("本次简报", 16., p.ink, p))
+                    } else {
+                        section("本次简报", p).flex_grow(1.)
+                    })
                     .when(restored, |r| {
                         r.child(label("已恢复暂存内容", 12., p.accent))
                     })
@@ -203,7 +363,19 @@ impl Desktop {
             col()
                 .flex_none()
                 .gap(px(6.))
-                .child(self.field(Key::Brief, "写明目标、范围与验收标准…", true, window, cx))
+                .child({
+                    let field =
+                        self.field(Key::Brief, "写明目标、范围与验收标准…", true, window, cx);
+                    if p.experimental {
+                        div()
+                            .border_2()
+                            .border_color(p.ink)
+                            .child(field)
+                            .into_any_element()
+                    } else {
+                        field
+                    }
+                })
                 .child(label(
                     if reply {
                         "仅在本主题内回复，不执行命令、不写入文件、不发布，也不产生正式交付。"
@@ -284,6 +456,13 @@ impl Desktop {
         };
         let controls = footer(p)
             .when(checked, |bar| bar.bg(tint.opacity(0.07)))
+            .when(p.experimental, |bar| {
+                bar.bg(p.panel).border_t(px(3.)).border_color(if checked {
+                    tint
+                } else {
+                    p.accent_fill
+                })
+            })
             .child(glyph(
                 if checked {
                     "circle-check"
@@ -295,11 +474,18 @@ impl Desktop {
             ))
             .child(label(hint, BODY, tint).flex_1().min_w_0())
             .child(action);
-        let main = col().flex_1().min_h_0().child(form).child(if checked {
-            motion::enter(controls, "preflight-result", motion::Entrance::Row)
-        } else {
-            controls.into_any_element()
-        });
+        let main = col()
+            .flex_1()
+            .min_h_0()
+            .when(p.experimental, |s| {
+                s.relative().child(ink::stage("", false))
+            })
+            .child(form)
+            .child(if checked {
+                motion::enter(controls, "preflight-result", motion::Entrance::Row)
+            } else {
+                controls.into_any_element()
+            });
         layout(header, main, side)
     }
 }

@@ -2,6 +2,88 @@ use super::{review::Scope, *};
 use orbita::pi::sessions::display_text;
 use orbita_app::engine::Event;
 
+fn role_pass(p: Palette, face: usize, name: String, id: String) -> Div {
+    let bust = crate::avatars::cast_bust(face);
+    let width = if bust.is_some() { 225. } else { 100. };
+    let height = if bust.is_some() { 194. } else { 116. };
+    let art = div()
+        .relative()
+        .flex_none()
+        .w(px(width))
+        .h(px(height))
+        .child(ink::print(move |win, o, w, h| {
+            ink::polygon(
+                win,
+                o,
+                p.ink,
+                &[(0., 0.), (w, 0.), (w, h), (w * 0.25, h), (w * 0.4, h * 0.4)],
+            );
+            ink::polygon(win, o, p.accent_fill, &[(0., h), (w, h * 0.12), (w, h)]);
+            ink::screen(win, o + point(px(w), px(h)), -w * 0.76, -h * 0.67, p.panel);
+        }));
+    let art = if let Some(bust) = bust {
+        art.child(
+            img(bust)
+                .absolute()
+                .top(px(-5.))
+                .right(px(-12.))
+                .size(px(251.)),
+        )
+    } else {
+        art.child(
+            div()
+                .absolute()
+                .top(px(21.))
+                .right(px(14.))
+                .bg(p.ink)
+                .p_1()
+                .child(avatar(face, 64.)),
+        )
+    };
+    row()
+        .relative()
+        .overflow_hidden()
+        .bg(p.panel)
+        .flex_none()
+        .min_w_0()
+        .child(
+            col()
+                .min_w_0()
+                .flex_1()
+                .gap_2()
+                .pl_3()
+                .py_3()
+                .child(
+                    label("ROLE", 16., p.ok)
+                        .italic()
+                        .font_weight(FontWeight::BLACK),
+                )
+                .child(
+                    label(name, 32., p.ink)
+                        .line_height(rems(2.7))
+                        .font_weight(FontWeight::BLACK)
+                        .italic(),
+                )
+                .child(
+                    row().child(
+                        row()
+                            .relative()
+                            .min_w_0()
+                            .px_3()
+                            .py_1()
+                            .child(ink::ticket(p.ok, p.ink))
+                            .child(
+                                label(format!("@{id}"), BODY, p.panel)
+                                    .min_w_0()
+                                    .font_weight(FontWeight::BOLD),
+                            ),
+                    ),
+                ),
+        )
+        .child(art)
+        .child(ink::rule())
+}
+
 fn event_date(event: &Event) -> String {
     chrono::DateTime::from_timestamp(event.at, 0)
         .map(|d| {
@@ -28,14 +110,16 @@ fn event_entry(
     projection: Option<&String>,
     actions: Option<Div>,
 ) -> Div {
-    let mut content = group()
-        .child(heading(p, event.title.clone()))
-        .child(label(
+    let mut content = if p.experimental {
+        timeline_entry(p, format!("#{}", event.id), event.title.clone(), metadata)
+    } else {
+        group().child(heading(p, event.title.clone())).child(label(
             format!("事件 {} · {metadata}", event.id),
             CAPTION,
             p.muted,
         ))
-        .children(actions);
+    }
+    .children(actions);
     let detail = projection.unwrap_or(&event.detail);
     if !detail.is_empty() {
         content = content.child(prose(p, detail.clone()));
@@ -184,18 +268,28 @@ impl Desktop {
                     })),
             )
         });
-        let root = col().size_full().child(header);
+        let root = operations_stage(p, "LOG", true).child(header);
         let mut body = scroll(format!(
             "source-{}-{}",
             history.anchor, page.history.session
         ))
         .track_scroll(&page.scroll);
         for event in &history.events {
-            let mut entry = group();
+            let mut entry = group().when(p.experimental, |s| {
+                s.max_w(px(840.))
+                    .bg(p.panel)
+                    .border_t_2()
+                    .border_color(p.ink)
+                    .px_3()
+                    .py_2()
+            });
             if event.id == history.anchor {
                 entry = entry
                     .border_l_2()
                     .border_color(p.accent)
+                    .when(p.experimental, |s| {
+                        s.border_l_4().border_color(p.accent_fill)
+                    })
                     .pl(px(12.))
                     .child(label("定位到的消息", CAPTION, p.accent));
             }
@@ -322,30 +416,32 @@ impl Desktop {
             return root.child(unavailable());
         };
         let key = format!("document-{}-{document:?}", run.id);
-        let mut body = scroll(key.clone()).child(
-            row()
-                .gap_2()
-                .flex_none()
-                .child(glyph("lock-keyhole", 14., p.muted))
-                .child(
-                    label(format!("只读 · {} · {}", run.id, run.title), 12., p.muted)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .id("document-owner")
-                        .tooltip(thread_tooltip(format!("{} · {}", run.id, run.title))),
-                )
-                .when(viewer.is_some_and(|v| v.documents.len() > 1), |el| {
-                    el.child(command(
-                        p,
-                        "close-document",
-                        "关闭记录",
-                        false,
-                        Action::CloseAgent,
-                        cx,
-                    ))
-                }),
-        );
+        let mut body = scroll(key.clone())
+            .when(p.experimental, |s| s.bg(p.panel))
+            .child(
+                row()
+                    .gap_2()
+                    .flex_none()
+                    .child(glyph("lock-keyhole", 14., p.muted))
+                    .child(
+                        label(format!("只读 · {} · {}", run.id, run.title), 12., p.muted)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .id("document-owner")
+                            .tooltip(thread_tooltip(format!("{} · {}", run.id, run.title))),
+                    )
+                    .when(viewer.is_some_and(|v| v.documents.len() > 1), |el| {
+                        el.child(command(
+                            p,
+                            "close-document",
+                            "关闭记录",
+                            false,
+                            Action::CloseAgent,
+                            cx,
+                        ))
+                    }),
+            );
         match document {
             Document::Files(i) | Document::File(i, _) => {
                 let Some((_, review)) = viewer
@@ -415,7 +511,14 @@ impl Desktop {
                 };
                 body = body.child(
                     group()
-                        .child(
+                        .child(if p.experimental {
+                            role_pass(
+                                p,
+                                m.recording_face(&role.id),
+                                role.name.clone(),
+                                role.id.clone(),
+                            )
+                        } else {
                             row()
                                 .flex_none()
                                 .gap_3()
@@ -426,8 +529,8 @@ impl Desktop {
                                         .min_w_0()
                                         .child(heading(p, role.name.clone()))
                                         .child(label(format!("@{}", role.id), CAPTION, p.muted)),
-                                ),
-                        )
+                                )
+                        })
                         .child(prose(p, display_text(&role.description))),
                 );
                 if !role.model.is_empty() {

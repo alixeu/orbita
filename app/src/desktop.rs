@@ -17,6 +17,7 @@ mod work;
 
 use crate::model::{
     Action, Model, Page,
+    preferences::Preference,
     studio::{Command as Studio, View},
 };
 use gpui::{prelude::*, *};
@@ -100,7 +101,8 @@ impl Desktop {
         });
         let last_page = model.page;
         let mut this = Self {
-            collection: collection::Collection::load(model.library.root()),
+            collection: collection::Collection::load(&model),
+            palette: ui::palette(cx),
             model,
             composer_branch_cache: ComposerBranchCache::default(),
             composer_branch_request: 0,
@@ -109,7 +111,6 @@ impl Desktop {
             focus,
             popup: cx.focus_handle(),
             chat_info_previous: None,
-            palette: ui::palette(cx),
             board: Default::default(),
             demo: None,
             build: Default::default(),
@@ -206,14 +207,25 @@ impl Desktop {
     }
 
     fn apply_theme(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        use crate::model::preferences::Preference;
-        let glass = self.model.preference(Preference::Glass);
+        let experimental = self.model.preference(Preference::Experimental) == 1;
+        if ui::ink::enabled(cx) != experimental {
+            cx.set_global(ui::ink::Enabled(experimental));
+        }
+        if !experimental || self.model.page != Page::Run {
+            self.live.replay = None;
+        }
+        let glass = if experimental {
+            2
+        } else {
+            self.model.preference(Preference::Glass)
+        };
         let scale = [15. / 16., 1., 17. / 16.][self.model.preference(Preference::Text)];
         let settings = PrismSettings {
-            color_mode: match self.appearance {
-                Some(true) => ColorMode::Dark,
-                Some(false) => ColorMode::Light,
-                None => ColorMode::System,
+            brand: experimental.then(|| prism_ui::Rgba::hex(ui::ink::RED)),
+            color_mode: match (experimental, self.appearance) {
+                (true, _) | (_, Some(true)) => ColorMode::Dark,
+                (_, Some(false)) => ColorMode::Light,
+                (_, None) => ColorMode::System,
             },
             performance_policy: if glass == 1 {
                 PerformancePolicy::Performance
@@ -221,6 +233,11 @@ impl Desktop {
                 PerformancePolicy::Balanced
             },
             reduce_transparency: (glass == 2).then_some(true),
+            reduce_motion: if cx.try_global::<BackgroundFrames>().is_some() {
+                (!experimental).then_some(true)
+            } else {
+                cx.prism().settings().reduce_motion
+            },
             text_size: ui::BODY * scale,
             ..*cx.prism().settings()
         };
@@ -336,7 +353,7 @@ impl Desktop {
         if self.model.page == Page::Library
             && (page != Page::Library || browsing || workflow_library)
         {
-            self.enter_collection(browsing);
+            self.enter_collection(browsing, window, cx);
         } else if page == Page::Library && self.model.page != page {
             self.collection.compose.cancel();
         }
@@ -547,6 +564,13 @@ fn appkit_view(window: &Window) -> objc2::rc::Retained<objc2_app_kit::NSView> {
     unsafe { objc2::rc::Retained::retain(handle.ns_view.cast().as_ptr()).unwrap() }
 }
 
+// The accessory window has no display link when fully covered. Finite
+// animation clocks share its existing coalesced paint request. Ordinary
+// windows have no such override and settle immediately while occluded.
+type FrameRequest = dyn Fn(&Window, &App);
+struct BackgroundFrames(Box<FrameRequest>);
+impl Global for BackgroundFrames {}
+
 #[cfg(target_os = "macos")]
 fn background_frames(window: &mut Window, cx: &mut App, interval: Duration) {
     use objc2_app_kit::NSAccessibility;
@@ -590,6 +614,7 @@ fn background_frames(window: &mut Window, cx: &mut App, interval: Duration) {
             })
             .detach();
     };
+    cx.set_global(BackgroundFrames(Box::new(request.clone())));
     request(window, cx);
     let on_visibility = request.clone();
     window
@@ -650,7 +675,6 @@ pub fn run(home: std::path::PathBuf) {
             prism_ui::init(
                 PrismSettings {
                     language: VisualLanguage::LiquidGlass,
-                    // A covered window may get only one frame for a selection.
                     reduce_motion: (!options.focus).then_some(true),
                     ..Default::default()
                 },

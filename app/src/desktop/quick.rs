@@ -353,11 +353,8 @@ impl Desktop {
             } else {
                 format!("⌥⌘{}", shortcut.to_ascii_uppercase())
             };
-            let action = format!(
-                "{} · {kind} · {}",
-                hook.label_in(shelf),
-                role.label_in(shelf)
-            );
+            let role_name = role.label_in(shelf);
+            let action = format!("{} · {kind} · {role_name}", hook.label_in(shelf));
             let safe = orbita::pi::sessions::display_text(prompt);
             let line = safe.split_whitespace().collect::<Vec<_>>().join(" ");
             let mut chars = line.chars();
@@ -368,17 +365,58 @@ impl Desktop {
             let title = format!("{action} · {model}\n处理要求　{summary}");
             let option = menu_option(action_row(format!("quick-{}", hook.id)), p)
                 .aria_label(format!("{title} {key}"))
+                .when(p.experimental, |s| {
+                    let initial = role_name.trim().chars().take(1).collect::<String>();
+                    s.bg(p.bg).child(
+                        row()
+                            .relative()
+                            .flex_none()
+                            .size(px(34.))
+                            .justify_center()
+                            .child(ink::ticket(p.ink, p.accent_fill))
+                            .child(
+                                label(initial, 17., p.panel)
+                                    .font_weight(FontWeight::BLACK)
+                                    .italic(),
+                            ),
+                    )
+                })
                 .gap_2()
                 .py_1()
                 .child(
                     col()
                         .min_w_0()
                         .flex_1()
-                        .child(label(action, BODY, p.ink).truncate())
-                        .child(label(model.to_owned(), CAPTION, p.muted).truncate()),
+                        .child(
+                            label(action, BODY, p.ink)
+                                .when(p.experimental, |s| s.font_weight(FontWeight::BOLD))
+                                .truncate(),
+                        )
+                        .child(
+                            label(
+                                model.to_owned(),
+                                CAPTION,
+                                if p.experimental && ready {
+                                    p.ok
+                                } else {
+                                    p.muted
+                                },
+                            )
+                            .truncate(),
+                        ),
                 )
                 .tooltip(move |w, c| Tooltip::new(title.clone()).build(w, c))
-                .child(label(key, CAPTION, p.accent));
+                .child(if p.experimental && !key.is_empty() {
+                    row()
+                        .relative()
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .child(ink::ticket(p.ink, p.accent_fill))
+                        .child(label(key, CAPTION, p.panel).font_weight(FontWeight::BOLD))
+                } else {
+                    label(key, CAPTION, p.accent)
+                });
             let enabled = source.is_some() && ready;
             let option = if enabled {
                 let hook = hook.clone();
@@ -415,7 +453,34 @@ impl Desktop {
             .rounded(px(10.))
             .bg(p.well)
             .p_2()
-            .child(label(hint, CAPTION, p.muted))
+            .when(p.experimental, |s| {
+                s.rounded_none()
+                    .border_1()
+                    .border_color(p.ink)
+                    .relative()
+                    .pb(px(12.))
+                    .child(ink::rule())
+            })
+            .child(if p.experimental {
+                row()
+                    .gap_2()
+                    .child(
+                        row()
+                            .relative()
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .child(ink::ticket(p.accent_fill, p.ink))
+                            .child(
+                                label("HOOK", BODY, p.ink)
+                                    .font_weight(FontWeight::BLACK)
+                                    .italic(),
+                            ),
+                    )
+                    .child(label(hint, CAPTION, p.muted).min_w_0().flex_1())
+            } else {
+                label(hint, CAPTION, p.muted)
+            })
             .when(count > 0, |v| v.child(list))
             .when_some(default_error, |v, error| {
                 v.child(
@@ -438,7 +503,7 @@ impl Desktop {
                 row()
                     .gap_2()
                     .child(
-                        button("quick-new", "新建 Hook", p, false)
+                        button("quick-new", "新建 Hook", p, p.experimental)
                             .h(px(26.))
                             .px_2()
                             .on_click(cx.listener(|this, _, w, c| {
@@ -498,14 +563,35 @@ impl Desktop {
                 .on_click(cx.listener(|this, _, w, c| this.dismiss_quick(w, c)))
         };
         let header = |title: String| {
-            row().gap_2().min_w_0().child(
-                label(title.clone(), CAPTION, p.muted)
-                    .id("quick-result-title")
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .tooltip(move |w, c| Tooltip::new(title.clone()).build(w, c)),
-            )
+            row()
+                .gap_2()
+                .min_w_0()
+                .when(p.experimental, |s| {
+                    s.child(
+                        row()
+                            .relative()
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .child(ink::ticket(p.ink, p.accent_fill))
+                            .child(
+                                label("HOOK", BODY, p.panel)
+                                    .font_weight(FontWeight::BLACK)
+                                    .italic(),
+                            ),
+                    )
+                })
+                .child(
+                    label(title.clone(), CAPTION, p.muted)
+                        .when(p.experimental, |s| {
+                            s.font_weight(FontWeight::BOLD).text_color(p.ink)
+                        })
+                        .id("quick-result-title")
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .tooltip(move |w, c| Tooltip::new(title.clone()).build(w, c)),
+                )
         };
         let panel = col()
             .w_full()
@@ -513,6 +599,9 @@ impl Desktop {
             .gap_1()
             .rounded(px(10.))
             .bg(p.well)
+            .when(p.experimental, |s| {
+                s.rounded_none().border_l_4().border_color(p.accent_fill)
+            })
             .p_2();
         match &self.quick.phase {
             Phase::Idle => return div().hidden().into_any_element(),
@@ -559,7 +648,12 @@ impl Desktop {
                             CAPTION,
                             p.accent,
                         ))
-                        .child(label(orbita::pi::sessions::display_text(text), BODY, p.ink)),
+                        .child(
+                            label(orbita::pi::sessions::display_text(text), BODY, p.ink)
+                                .when(p.experimental, |s| {
+                                    s.bg(p.bg).border_l_2().border_color(p.ok).pl_2()
+                                }),
+                        ),
                 )
             }
             Phase::Applied(edit) => panel.child(
